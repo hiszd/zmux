@@ -102,7 +102,7 @@ pub(crate) enum HorizontalAlignment {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) struct UiSlice {
   pub index: u16,
-  pub slice_width: u16,
+  pub width: u16,
   pub node_id: u64,
 }
 
@@ -225,6 +225,8 @@ pub(crate) enum UiNodeKind {
   Align {
     child_id: u64,
     horizontal: HorizontalAlignment,
+    style: StyleSource,
+    fill_width: bool,
   },
 }
 
@@ -379,6 +381,8 @@ impl UiTree {
     &mut self,
     child_id: u64,
     horizontal: HorizontalAlignment,
+    style: StyleSource,
+    fill_width: bool,
   ) -> Result<u64, String> {
     let id = self.next_id()?;
     self.validate_children(id, &[UiChild {
@@ -394,6 +398,8 @@ impl UiTree {
       kind: UiNodeKind::Align {
         child_id,
         horizontal,
+        style,
+        fill_width,
       },
       parent: None,
       element_root: None,
@@ -471,6 +477,8 @@ impl UiTree {
     self.prune_unowned_node(id)
   }
 
+  pub(crate) fn contains_node(&self, id: u64) -> bool { self.nodes.contains_key(&id) }
+
   pub(crate) fn remove_element(&mut self, id: u64) -> bool {
     let Some(index) = self.elements.iter().position(|element| element.id == id) else {
       return false;
@@ -544,11 +552,11 @@ impl UiTree {
     let mut occupied = vec![false; usize::from(slices)];
     let mut children = Vec::with_capacity(items.len());
     for item in items {
-      if item.index == 0 || item.slice_width == 0 {
-        return Err("slice index and slice_width must be positive".to_owned());
+      if item.index == 0 || item.width == 0 {
+        return Err("slice index and width must be positive".to_owned());
       }
       let start = usize::from(item.index - 1);
-      let end = start + usize::from(item.slice_width);
+      let end = start + usize::from(item.width);
       if end > occupied.len() {
         return Err("slice item extends beyond the configured slice count".to_owned());
       }
@@ -906,6 +914,50 @@ impl UiTree {
       return Err(error);
     }
     self.prune_unowned_node(old_id);
+    Ok(true)
+  }
+
+  pub(crate) fn set_alignment_style(
+    &mut self,
+    id: u64,
+    style: StyleSource,
+  ) -> Result<bool, String> {
+    let node = self
+      .nodes
+      .get_mut(&id)
+      .ok_or_else(|| "alignment handle is no longer valid".to_owned())?;
+    let UiNodeKind::Align { style: current, .. } = &mut node.kind else {
+      return Err("style can only be set on an Align node".to_owned());
+    };
+    if *current == style {
+      return Ok(false);
+    }
+    *current = style;
+    self.layout_dirty = true;
+    Ok(true)
+  }
+
+  pub(crate) fn set_alignment_fill_width(
+    &mut self,
+    id: u64,
+    fill_width: bool,
+  ) -> Result<bool, String> {
+    let node = self
+      .nodes
+      .get_mut(&id)
+      .ok_or_else(|| "alignment handle is no longer valid".to_owned())?;
+    let UiNodeKind::Align {
+      fill_width: current,
+      ..
+    } = &mut node.kind
+    else {
+      return Err("fill can only be set on an Align node".to_owned());
+    };
+    if *current == fill_width {
+      return Ok(false);
+    }
+    *current = fill_width;
+    self.layout_dirty = true;
     Ok(true)
   }
 
@@ -1585,8 +1637,21 @@ impl UiTree {
         let mut measures = Vec::with_capacity(children.len());
         for child in &children {
           let intrinsic = self.intrinsic_size(child.node_id).unwrap_or_default();
+          let size = if axis == LayoutAxis::Horizontal
+            && child.size == ChildSize::Auto
+            && matches!(
+              self.nodes.get(&child.node_id).map(|node| &node.kind),
+              Some(UiNodeKind::Align {
+                fill_width: true,
+                ..
+              })
+            ) {
+            ChildSize::Fill
+          } else {
+            child.size
+          };
           measures.push(ChildMeasure {
-            size: child.size,
+            size,
             intrinsic: match axis {
               LayoutAxis::Horizontal => intrinsic.width,
               LayoutAxis::Vertical => intrinsic.height,
@@ -1615,8 +1680,8 @@ impl UiTree {
       UiNodeKind::Slices { slices, items } => {
         for item in items {
           let start = (u32::from(area.width) * u32::from(item.index - 1)) / u32::from(slices);
-          let end = (u32::from(area.width) * u32::from(item.index - 1 + item.slice_width))
-            / u32::from(slices);
+          let end =
+            (u32::from(area.width) * u32::from(item.index - 1 + item.width)) / u32::from(slices);
           let child_area = Rect::new(
             area.x.saturating_add(start as u16),
             area.y,
@@ -1629,6 +1694,7 @@ impl UiTree {
       UiNodeKind::Align {
         child_id,
         horizontal,
+        ..
       } => {
         let intrinsic = self.intrinsic_size(child_id).unwrap_or_default();
         let width = intrinsic.width.min(area.width);
@@ -1678,8 +1744,20 @@ impl UiTree {
           }
         }
       }
-      UiNodeKind::Align { child_id, .. } => {
+      UiNodeKind::Align {
+        child_id,
+        style,
+        fill_width,
+        ..
+      } => {
+        let inherited_style = inherited_style.patch(styles.resolve_source(style));
         if let Some(child_area) = self.node_rects.get(child_id).copied() {
+          let styled_area = if *fill_width { area } else { child_area };
+          for y in styled_area.y..styled_area.y.saturating_add(styled_area.height) {
+            for x in styled_area.x..styled_area.x.saturating_add(styled_area.width) {
+              buffer[(x, y)].set_symbol(" ").set_style(inherited_style);
+            }
+          }
           self.render_node(*child_id, child_area, inherited_style, styles, buffer);
         }
       }

@@ -256,12 +256,18 @@ impl Drop for UiHandleLease {
   fn drop(&mut self) { let _ = self.sender.send(self.release); }
 }
 
+struct UiNodeEventHandlers {
+  setter: Function,
+  handlers: HashMap<String, Vec<Function>>,
+}
+
 #[derive(Clone)]
 struct UiApiContext {
   tree: Rc<RefCell<UiTree>>,
   handles: Table,
   leases: Table,
   release_sender: Sender<UiHandleRelease>,
+  node_event_handlers: Rc<RefCell<HashMap<u64, UiNodeEventHandlers>>>,
   commands: Rc<RefCell<VecDeque<RuntimeCommand>>>,
   config_loading: Rc<Cell<bool>>,
   in_callback: Rc<Cell<bool>>,
@@ -278,6 +284,7 @@ pub struct LuaConfig {
   reload_requested: Cell<bool>,
   ui_tree: Rc<RefCell<UiTree>>,
   styles: Rc<RefCell<StyleRegistry>>,
+  node_event_handlers: Rc<RefCell<HashMap<u64, UiNodeEventHandlers>>>,
   ui_handles: Table,
   _ui_leases: Table,
   ui_releases: RefCell<Receiver<UiHandleRelease>>,
@@ -402,6 +409,23 @@ impl LuaConfig {
         await_completion: handler.await_completion,
       })
       .collect()
+  }
+
+  pub fn ui_node_event_handlers(&self, name: &str) -> Vec<(u64, Function, Function)> {
+    self.reap_ui_releases();
+    let name = canonical_event_name(name).unwrap_or(name);
+    let tree = self.ui_tree.borrow();
+    let mut handlers = self.node_event_handlers.borrow_mut();
+    handlers.retain(|id, _| tree.contains_node(*id));
+    let mut callbacks = Vec::new();
+    for (id, node) in handlers.iter() {
+      if let Some(node_callbacks) = node.handlers.get(name) {
+        for callback in node_callbacks {
+          callbacks.push((*id, node.setter.clone(), callback.clone()));
+        }
+      }
+    }
+    callbacks
   }
 
   pub fn set_launch_session(&self, session_name: Option<&str>) -> LuaResult<()> {
@@ -558,6 +582,18 @@ impl LuaConfig {
   ) -> LuaResult<Vec<RuntimeCommand>> {
     let value = self.event_value(event)?;
     self.invoke_callback(&callback.function, value)
+  }
+
+  pub fn invoke_ui_node_event_handler(
+    &self,
+    setter: &Function,
+    callback: &Function,
+    event: &AppEvent,
+  ) -> LuaResult<Vec<RuntimeCommand>> {
+    let handle = self.lua.create_table()?;
+    handle.set("set", setter.clone())?;
+    let value = self.event_value(event)?;
+    self.invoke_callback(callback, (handle, value))
   }
 
   pub fn invoke_key_callback(&self, callback: &Function) -> LuaResult<Vec<RuntimeCommand>> {
@@ -1048,6 +1084,7 @@ fn load_config_with_source_path(
   let in_event_callback = Rc::new(Cell::new(false));
   let ui_tree = Rc::new(RefCell::new(UiTree::default()));
   let styles = Rc::new(RefCell::new(StyleRegistry::default()));
+  let node_event_handlers = Rc::new(RefCell::new(HashMap::new()));
   let ui_handles = create_weak_table(&lua, "v")?;
   let ui_leases = create_weak_table(&lua, "k")?;
   let (ui_release_sender, ui_releases) = std::sync::mpsc::channel();
@@ -1187,6 +1224,7 @@ fn load_config_with_source_path(
     handles: ui_handles.clone(),
     leases: ui_leases.clone(),
     release_sender: ui_release_sender,
+    node_event_handlers: Rc::clone(&node_event_handlers),
     commands: Rc::clone(&commands),
     config_loading: Rc::clone(&config_loading),
     in_callback: Rc::clone(&in_event_callback),
@@ -1375,6 +1413,7 @@ fn load_config_with_source_path(
       reload_requested: Cell::new(false),
       ui_tree,
       styles,
+      node_event_handlers,
       ui_handles,
       _ui_leases: ui_leases,
       ui_releases: RefCell::new(ui_releases),
@@ -1395,7 +1434,8 @@ fn register_ui_api(lua: &Lua, ui: &Table, context: &UiApiContext) -> LuaResult<(
         .get::<Value>("style")
         .and_then(parse_optional_style_source)?
         .unwrap_or_default();
-      let handle = make_text_handle(lua, &context, text, style)?;
+      let events = options.get::<Value>("events")?;
+      let handle = make_text_handle(lua, &context, text, style, events)?;
       finish_ui_mutation(true, &context.config_loading, &context.commands);
       Ok(handle)
     })?
@@ -1736,7 +1776,7 @@ fn parse_ui_children(children: &Table) -> LuaResult<Vec<UiChild>> {
           "Layout children must be UI node handles or child specs",
         ));
       };
-      if let Some(handle) = spec.get::<Option<Table>>("node")? {
+      if let Some(handle) = spec.get::<Option<Table>>("content")? {
         Ok(UiChild {
           node_id: ui_node_id(&handle)?,
           size: parse_child_size(spec.get::<Value>("size")?)?,
@@ -1760,17 +1800,17 @@ fn parse_slice_items(items: &Table) -> LuaResult<Vec<UiSlice>> {
         .get::<Option<u16>>("index")?
         .filter(|index| *index > 0)
         .ok_or_else(|| mlua::Error::external("slice items require a positive 1-based 'index'"))?;
-      let slice_width = item
-        .get::<Option<u16>>("slice_width")?
+      let width = item
+        .get::<Option<u16>>("width")?
         .filter(|width| *width > 0)
-        .ok_or_else(|| mlua::Error::external("slice items require a positive 'slice_width'"))?;
-      let node = item
-        .get::<Option<Table>>("node")?
-        .ok_or_else(|| mlua::Error::external("slice items require a UI node in 'node'"))?;
+        .ok_or_else(|| mlua::Error::external("slice items require a positive 'width'"))?;
+      let content = item
+        .get::<Option<Table>>("content")?
+        .ok_or_else(|| mlua::Error::external("slice items require a UI node in 'content'"))?;
       Ok(UiSlice {
         index,
-        slice_width,
-        node_id: ui_node_id(&node)?,
+        width,
+        node_id: ui_node_id(&content)?,
       })
     })
     .collect()
@@ -1888,11 +1928,72 @@ fn parse_drawer_border(value: Value) -> LuaResult<DrawerBorder> {
   }
 }
 
+fn parse_ui_node_events(value: Value) -> LuaResult<HashMap<String, Vec<Function>>> {
+  let Value::Table(events) = value else {
+    return if matches!(value, Value::Nil) {
+      Ok(HashMap::new())
+    } else {
+      Err(mlua::Error::external("UI node 'events' must be a table"))
+    };
+  };
+  let mut handlers = HashMap::new();
+  for pair in events.pairs::<Value, Value>() {
+    let (key, value) = pair?;
+    let Value::String(names) = key else {
+      return Err(mlua::Error::external("UI node event names must be strings"));
+    };
+    let Value::Function(callback) = value else {
+      return Err(mlua::Error::external("UI node event handlers must be functions"));
+    };
+    let names = names.to_string_lossy();
+    let mut registered_names = Vec::new();
+    for name in names.split(',').map(str::trim) {
+      if name.is_empty() {
+        return Err(mlua::Error::external(
+          "UI node event names cannot be empty; separate names with commas",
+        ));
+      }
+      let event = canonical_event_name(name)
+        .ok_or_else(|| mlua::Error::external(format!("unknown event: {name}")))?;
+      if !registered_names.contains(&event) {
+        registered_names.push(event);
+      }
+    }
+    for event in registered_names {
+      handlers
+        .entry(event.to_owned())
+        .or_insert_with(Vec::new)
+        .push(callback.clone());
+    }
+  }
+  Ok(handlers)
+}
+
+fn register_ui_node_events(
+  context: &UiApiContext,
+  id: u64,
+  setter: &Function,
+  events: Value,
+) -> LuaResult<()> {
+  let handlers = parse_ui_node_events(events)?;
+  if !handlers.is_empty() {
+    context
+      .node_event_handlers
+      .borrow_mut()
+      .insert(id, UiNodeEventHandlers {
+        setter: setter.clone(),
+        handlers,
+      });
+  }
+  Ok(())
+}
+
 fn make_text_handle(
   lua: &Lua,
   context: &UiApiContext,
   text: String,
   style: StyleSource,
+  events: Value,
 ) -> LuaResult<Table> {
   let id = context
     .tree
@@ -1931,7 +2032,8 @@ fn make_text_handle(
       Ok(())
     })?
   };
-  handle.set("set", set)?;
+  handle.set("set", set.clone())?;
+  register_ui_node_events(context, id, &set, events)?;
   track_ui_handle(lua, &context.leases, &context.release_sender, &handle, UiHandleKind::Node, id)?;
   Ok(handle)
 }
@@ -1942,9 +2044,13 @@ fn create_layout_constructor(
   axis: LayoutAxis,
 ) -> LuaResult<Function> {
   let context = context.clone();
-  lua.create_function(move |lua, children: Table| {
+  lua.create_function(move |lua, (children, options): (Table, Option<Table>)| {
     ensure_ui_mutation_context(&context.config_loading, &context.in_callback)?;
     let children = parse_ui_children(&children)?;
+    let events = options
+      .map(|options| options.get::<Value>("events"))
+      .transpose()?
+      .unwrap_or(Value::Nil);
     let id = context
       .tree
       .borrow_mut()
@@ -1974,7 +2080,8 @@ fn create_layout_constructor(
         Ok(())
       })?
     };
-    handle.set("set", set)?;
+    handle.set("set", set.clone())?;
+    register_ui_node_events(&context, id, &set, events)?;
     track_ui_handle(
       lua,
       &context.leases,
@@ -1997,6 +2104,7 @@ fn create_slices_constructor(lua: &Lua, context: &UiApiContext) -> LuaResult<Fun
       .get::<Option<Table>>("items")?
       .ok_or_else(|| mlua::Error::external("Slices nodes require an 'items' array"))?;
     let items = parse_slice_items(&items)?;
+    let events = options.get::<Value>("events")?;
     let id = context
       .tree
       .borrow_mut()
@@ -2031,7 +2139,8 @@ fn create_slices_constructor(lua: &Lua, context: &UiApiContext) -> LuaResult<Fun
         Ok(())
       })?
     };
-    handle.set("set", set)?;
+    handle.set("set", set.clone())?;
+    register_ui_node_events(&context, id, &set, events)?;
     track_ui_handle(
       lua,
       &context.leases,
@@ -2057,10 +2166,16 @@ fn create_align_constructor(lua: &Lua, context: &UiApiContext) -> LuaResult<Func
         .get::<Option<String>>("horizontal")?
         .unwrap_or_else(|| "left".to_owned()),
     )?;
+    let style = options
+      .get::<Value>("style")
+      .and_then(parse_optional_style_source)?
+      .unwrap_or_default();
+    let fill_width = options.get::<Option<bool>>("fill")?.unwrap_or(false);
+    let events = options.get::<Value>("events")?;
     let id = context
       .tree
       .borrow_mut()
-      .create_align(ui_node_id(&child)?, horizontal)
+      .create_align(ui_node_id(&child)?, horizontal, style, fill_width)
       .map_err(mlua::Error::external)?;
     let handle = lua.create_table()?;
     handle.set("__zmux_ui_node", id)?;
@@ -2090,13 +2205,27 @@ fn create_align_constructor(lua: &Lua, context: &UiApiContext) -> LuaResult<Func
               .set_alignment(id, parse_horizontal_alignment(&horizontal.to_string_lossy())?)
               .map_err(mlua::Error::external)?
           }
+          "style" => tree
+            .borrow_mut()
+            .set_alignment_style(id, parse_optional_style_source(value)?.unwrap_or_default())
+            .map_err(mlua::Error::external)?,
+          "fill" => {
+            let Value::Boolean(fill_width) = value else {
+              return Err(mlua::Error::external("Align 'fill' property must be a boolean"));
+            };
+            tree
+              .borrow_mut()
+              .set_alignment_fill_width(id, fill_width)
+              .map_err(mlua::Error::external)?
+          }
           _ => return Err(mlua::Error::external(format!("unknown Align property '{property}'"))),
         };
         finish_ui_mutation(changed, &config_loading, &commands);
         Ok(())
       })?
     };
-    handle.set("set", set)?;
+    handle.set("set", set.clone())?;
+    register_ui_node_events(&context, id, &set, events)?;
     track_ui_handle(
       lua,
       &context.leases,
@@ -3992,6 +4121,76 @@ mod tests {
   }
 
   #[test]
+  fn ui_nodes_dispatch_embedded_application_event_callbacks() {
+    let config = load_config(
+      r#"
+        local ui = cmd.ui
+        local style = cmd.style
+        local text = ui.text({
+          text = "",
+          events = {
+            ["LeaderModeChanged, ClientLoaded"] = function(self, event)
+              node_text_called = true
+              self.set("text", global.leader_mode and "LEADER" or "")
+            end,
+          },
+        })
+        ui.align({
+          content = text,
+          events = {
+            ["LeaderModeChanged, ClientLoaded"] = function(self, event)
+              node_align_called = event.name == "LeaderModeChanged"
+              self.set("style", style.ref(global.leader_mode and "Bar.LeaderActive" or "Bar.Leader"))
+            end,
+          },
+        })
+      "#,
+    )
+    .expect("UI node event callbacks should load");
+    let callbacks = config.lua.ui_node_event_handlers("LeaderModeChanged");
+    assert_eq!(callbacks.len(), 2);
+    assert_eq!(config.lua.ui_node_event_handlers("ClientLoaded").len(), 2);
+    let event = AppEvent {
+      name: "LeaderModeChanged".to_owned(),
+      active: Some(true),
+      ..AppEvent::default()
+    };
+    config
+      .lua
+      .lua
+      .globals()
+      .get::<Table>("global")
+      .expect("global state table")
+      .set("leader_mode", true)
+      .expect("set leader state for callback test");
+    for (_, setter, callback) in callbacks {
+      assert_eq!(
+        config
+          .lua
+          .invoke_ui_node_event_handler(&setter, &callback, &event)
+          .expect("invoke UI node event callback"),
+        vec![RuntimeCommand::Redraw]
+      );
+    }
+    assert!(
+      config
+        .lua
+        .lua
+        .globals()
+        .get::<bool>("node_text_called")
+        .expect("Text event callback")
+    );
+    assert!(
+      config
+        .lua
+        .lua
+        .globals()
+        .get::<bool>("node_align_called")
+        .expect("Align event callback")
+    );
+  }
+
+  #[test]
   fn bars_accept_nested_slices_alignment_and_mutable_content() {
     let config = load_config(
       r#"
@@ -4008,9 +4207,9 @@ mod tests {
         local content = ui.slices({
           slices = 3,
           items = {
-            { index = 1, slice_width = 1, node = left },
-            { index = 2, slice_width = 1, node = center },
-            { index = 3, slice_width = 1, node = right },
+            { index = 1, width = 1, content = left },
+            { index = 2, width = 1, content = center },
+            { index = 3, width = 1, content = right },
           },
         })
         saved_mutable_bar = cmd.ui.create({
@@ -4056,18 +4255,23 @@ mod tests {
     let config = load_config(
       r#"
         local ui = cmd.ui
+        local centered = ui.align({
+          content = ui.text({ text = "C" }),
+          horizontal = "center",
+          style = { fg = "green" },
+        })
+        cmd.event.on("TabSelected", function()
+          centered.set("style", { fg = "yellow" })
+        end)
         local content = ui.slices({
           slices = 3,
           items = {
-            { index = 1, slice_width = 1, node = ui.text({
+            { index = 1, width = 1, content = ui.text({
               text = "L",
               style = { fg = "red", remove = { "bold" } },
             }) },
-            { index = 2, slice_width = 1, node = ui.align({
-              content = ui.text({ text = "C" }),
-              horizontal = "center",
-            }) },
-            { index = 3, slice_width = 1, node = ui.align({
+            { index = 2, width = 1, content = centered },
+            { index = 3, width = 1, content = ui.align({
               content = ui.text({ text = "R" }),
               horizontal = "right",
             }) },
@@ -4100,8 +4304,132 @@ mod tests {
     assert_eq!(buffer[(0, 0)].style().fg, Some(Color::Red));
     assert_eq!(buffer[(0, 0)].style().bg, Some(Color::Blue));
     assert!(!buffer[(0, 0)].style().add_modifier.contains(Modifier::BOLD));
-    assert_eq!(buffer[(5, 0)].style().fg, Some(Color::White));
+    assert_eq!(buffer[(5, 0)].style().fg, Some(Color::Green));
+    assert_eq!(buffer[(5, 0)].style().bg, Some(Color::Blue));
     assert!(buffer[(5, 0)].style().add_modifier.contains(Modifier::BOLD));
+
+    let callbacks = config.lua.event_handlers("TabSelected");
+    assert_eq!(
+      config
+        .lua
+        .invoke_event_handler(&callbacks[0], &AppEvent::default())
+        .expect("set Align style from a callback"),
+      vec![RuntimeCommand::Redraw]
+    );
+    let mut updated = Buffer::empty(area);
+    config
+      .lua
+      .render_ui_bars(area, Rect::new(0, 1, 12, 0), &mut updated);
+    assert_eq!(updated[(5, 0)].style().fg, Some(Color::Yellow));
+    assert_eq!(updated[(5, 0)].style().bg, Some(Color::Blue));
+  }
+
+  #[test]
+  fn fill_align_occupies_remaining_row_space_and_paints_its_background() {
+    use ratatui::{
+      buffer::Buffer,
+      layout::Rect,
+      style::Color,
+    };
+
+    let config = load_config(
+      r#"
+        local ui = cmd.ui
+        local aligned = ui.align({
+          content = ui.text({ text = "R" }),
+          horizontal = "right",
+          fill = true,
+          style = { bg = "blue" },
+        })
+        local content = ui.row({ ui.text({ text = "L" }), aligned })
+        cmd.event.on("TabSelected", function()
+          aligned.set("fill", false)
+        end)
+        cmd.ui.create({
+          type = "bar",
+          position = "top",
+          content = content,
+          style = { bg = "black" },
+          visible = true,
+        })
+      "#,
+    )
+    .expect("fill Align configuration");
+
+    let area = Rect::new(0, 0, 12, 1);
+    let mut buffer = Buffer::empty(area);
+    config
+      .lua
+      .render_ui_bars(area, Rect::new(0, 1, 12, 0), &mut buffer);
+
+    assert_eq!(buffer[(0, 0)].symbol(), "L");
+    assert_eq!(buffer[(11, 0)].symbol(), "R");
+    assert_eq!(buffer[(0, 0)].style().bg, Some(Color::Black));
+    assert_eq!(buffer[(1, 0)].style().bg, Some(Color::Blue));
+    assert_eq!(buffer[(6, 0)].style().bg, Some(Color::Blue));
+    assert_eq!(buffer[(11, 0)].style().bg, Some(Color::Blue));
+
+    let callbacks = config.lua.event_handlers("TabSelected");
+    assert_eq!(
+      config
+        .lua
+        .invoke_event_handler(&callbacks[0], &AppEvent::default())
+        .expect("disable Align fill from a callback"),
+      vec![RuntimeCommand::Redraw]
+    );
+    let mut compact = Buffer::empty(area);
+    config
+      .lua
+      .render_ui_bars(area, Rect::new(0, 1, 12, 0), &mut compact);
+    assert_eq!(compact[(1, 0)].symbol(), "R");
+    assert_eq!(compact[(1, 0)].style().bg, Some(Color::Blue));
+    assert_eq!(compact[(2, 0)].style().bg, Some(Color::Black));
+  }
+
+  #[test]
+  fn non_filling_align_style_stays_within_the_child_area() {
+    use ratatui::{
+      buffer::Buffer,
+      layout::Rect,
+      style::Color,
+    };
+
+    let config = load_config(
+      r#"
+        local ui = cmd.ui
+        local aligned = ui.align({
+          content = ui.text({ text = "R" }),
+          horizontal = "right",
+          fill = false,
+          style = { bg = "blue" },
+        })
+        local content = ui.row({
+          ui.text({ text = "L" }),
+          { content = aligned, size = "fill" },
+        })
+        cmd.ui.create({
+          type = "bar",
+          position = "top",
+          content = content,
+          style = { bg = "black" },
+          visible = true,
+        })
+      "#,
+    )
+    .expect("non-filling Align configuration");
+
+    let area = Rect::new(0, 0, 12, 1);
+    let mut buffer = Buffer::empty(area);
+    config
+      .lua
+      .render_ui_bars(area, Rect::new(0, 1, 12, 0), &mut buffer);
+
+    assert_eq!(buffer[(0, 0)].symbol(), "L");
+    assert_eq!(buffer[(11, 0)].symbol(), "R");
+    assert_eq!(buffer[(0, 0)].style().bg, Some(Color::Black));
+    assert_eq!(buffer[(1, 0)].style().bg, Some(Color::Black));
+    assert_eq!(buffer[(10, 0)].style().bg, Some(Color::Black));
+    assert_eq!(buffer[(11, 0)].style().bg, Some(Color::Blue));
   }
 
   #[test]
@@ -4191,8 +4519,8 @@ mod tests {
         ui.slices({
           slices = 4,
           items = {
-            { index = 1, slice_width = 3, node = ui.text({ text = "a" }) },
-            { index = 3, slice_width = 2, node = ui.text({ text = "b" }) },
+            { index = 1, width = 3, content = ui.text({ text = "a" }) },
+            { index = 3, width = 2, content = ui.text({ text = "b" }) },
           },
         })
       "#,
@@ -4205,7 +4533,7 @@ mod tests {
         ui.slices({
           slices = 4,
           items = {
-            { index = 4, slice_width = 2, node = ui.text({ text = "x" }) },
+            { index = 4, width = 2, content = ui.text({ text = "x" }) },
           },
         })
       "#,

@@ -117,7 +117,7 @@
 ---@alias ZmuxTextProperty "text"|"style"
 ---@alias ZmuxLayoutProperty "children"
 ---@alias ZmuxSlicesProperty "slices"|"items"
----@alias ZmuxAlignProperty "content"|"horizontal"
+---@alias ZmuxAlignProperty "content"|"horizontal"|"style"|"fill"
 
 ---@class ZmuxUiKey
 ---@field key string Neovim-notation key that triggered the binding.
@@ -129,28 +129,35 @@
 ---@class ZmuxUiNodeHandle Lua keeps detached nodes alive while this handle is reachable; a parent Layout or Element owns attached nodes.
 ---@field set fun(property: ZmuxTextProperty|ZmuxLayoutProperty|ZmuxSlicesProperty|ZmuxAlignProperty, value: string|ZmuxStyleSource|ZmuxLayoutChild[]|ZmuxSlicesItems|integer|ZmuxUiNodeHandle|ZmuxHorizontalAlignment) Set a typed property; mutations automatically schedule a redraw.
 
+---@alias ZmuxUiNodeEvents table<string, fun(node: ZmuxUiNodeHandle, event: ZmuxEvent)> Event callbacks invoked with this node and the application event; a key may contain one event name or multiple comma-separated names.
+
+---@class ZmuxUiNodeEventOptions
+---@field events? ZmuxUiNodeEvents Event handlers for application events.
+
 ---@class ZmuxTextOptions
 ---@field text string Initial text; newlines create additional unwrapped lines.
 ---@field style? ZmuxStyleSource Initial text style or named style group.
+---@field events? ZmuxUiNodeEvents Event handlers called as callback(text_handle, event).
 
 ---@class ZmuxTextHandle: ZmuxUiNodeHandle
 ---@field set fun(property: ZmuxTextProperty, value: string|ZmuxStyleSource) Set text or its style.
 
----@alias ZmuxLayoutChild ZmuxUiNodeHandle|{node: ZmuxUiNodeHandle, size?: ZmuxUiSize}
+---@alias ZmuxLayoutChild ZmuxUiNodeHandle|{content: ZmuxUiNodeHandle, size?: ZmuxUiSize}
 
 ---@class ZmuxLayoutHandle: ZmuxUiNodeHandle
 ---@field set fun(property: ZmuxLayoutProperty, value: ZmuxLayoutChild[]) Replace this Layout's children.
 
 ---@class ZmuxSlicesItem
 ---@field index integer One-based first slice occupied by this item.
----@field slice_width integer Number of consecutive slices occupied.
----@field node ZmuxUiNodeHandle UI node rendered within the assigned slice range.
+---@field width integer Slice width, measured in the number of slices occupied.
+---@field content ZmuxUiNodeHandle Content rendered within the assigned slice range.
 
 ---@alias ZmuxSlicesItems ZmuxSlicesItem[]
 
 ---@class ZmuxSlicesOptions
 ---@field slices integer Positive number of equal-width horizontal slices.
 ---@field items ZmuxSlicesItems Slice ranges may be empty but cannot overlap or exceed the slice count.
+---@field events? ZmuxUiNodeEvents Event handlers called as callback(slices_handle, event).
 
 ---@class ZmuxSlicesHandle: ZmuxUiNodeHandle
 ---@field set fun(property: ZmuxSlicesProperty, value: ZmuxSlicesItems|integer) Replace the slice count or its items.
@@ -158,9 +165,12 @@
 ---@class ZmuxAlignOptions
 ---@field content ZmuxUiNodeHandle Child tree positioned within the full allocated area.
 ---@field horizontal? ZmuxHorizontalAlignment Horizontal position; defaults to "left".
+---@field style? ZmuxStyleSource Style painted across the allocated area when fill is true, otherwise only across the child area; inherited by the child tree.
+---@field fill? boolean Whether a parent row should allocate its remaining width to this Align; defaults to false.
+---@field events? ZmuxUiNodeEvents Event handlers called as callback(align_handle, event).
 
 ---@class ZmuxAlignHandle: ZmuxUiNodeHandle
----@field set fun(property: ZmuxAlignProperty, value: ZmuxUiNodeHandle|ZmuxHorizontalAlignment) Replace the child tree or its alignment.
+---@field set fun(property: ZmuxAlignProperty, value: ZmuxUiNodeHandle|ZmuxHorizontalAlignment|ZmuxStyleSource|boolean) Set the child tree, alignment, style, or fill behavior.
 
 ---@class ZmuxBarOptions
 ---@field type "bar"
@@ -256,8 +266,8 @@
 ---@field redraw fun() Request a client redraw.
 ---@field create fun(options: ZmuxUiElementOptions): ZmuxUiElementHandle Create a Bar, Drawer, Modal, Popover, Bottom Panel, or Toast.
 ---@field text fun(options: ZmuxTextOptions): ZmuxTextHandle Create a Text node.
----@field row fun(children: ZmuxLayoutChild[]): ZmuxLayoutHandle Create a horizontal Layout.
----@field column fun(children: ZmuxLayoutChild[]): ZmuxLayoutHandle Create a vertical Layout.
+---@field row fun(children: ZmuxLayoutChild[], options?: ZmuxUiNodeEventOptions): ZmuxLayoutHandle Create a horizontal Layout.
+---@field column fun(children: ZmuxLayoutChild[], options?: ZmuxUiNodeEventOptions): ZmuxLayoutHandle Create a vertical Layout.
 ---@field slices fun(options: ZmuxSlicesOptions): ZmuxSlicesHandle Partition an area into proportional horizontal slices and assign item ranges.
 ---@field align fun(options: ZmuxAlignOptions): ZmuxAlignHandle Position a child tree within the full area allocated by its parent.
 

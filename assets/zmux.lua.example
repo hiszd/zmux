@@ -46,8 +46,8 @@ local leader = ui.text({ text = "", style = style.ref("Bar.LeaderIndicator") })
 local top_content = ui.slices({
     slices = 3,
     items = {
-        { index = 1, slice_width = 2, node = tabs },
-        { index = 3, slice_width = 1, node = ui.align({ content = leader, horizontal = "right" }) },
+        { index = 1, width = 2, content = tabs },
+        { index = 3, width = 1, content = ui.align({ content = leader, horizontal = "right" }) },
     },
 })
 
@@ -58,8 +58,8 @@ local session_info = ui.text({ text = "" })
 local bottom_content = ui.slices({
     slices = 3,
     items = {
-        { index = 1, slice_width = 2, node = status },
-        { index = 3, slice_width = 1, node = ui.align({ content = session_info, horizontal = "right" }) },
+        { index = 1, width = 2, content = status },
+        { index = 3, width = 1, content = ui.align({ content = session_info, horizontal = "right" }) },
     },
 })
 

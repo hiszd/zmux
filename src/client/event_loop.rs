@@ -2709,6 +2709,52 @@ fn dispatch_ui_events(
       pending.extend(command_effects.events.drain(..));
       effects.merge(command_effects);
     }
+    for (node_id, setter, callback) in context.lua.ui_node_event_handlers(&event.name) {
+      traced_lua(
+        context.trace,
+        "lua.sync_state UI node event callback",
+        context.lua.sync_state(&context.session.snapshot_for_lua(
+          context.dispatcher.is_leader(),
+          context.outer_size.0,
+          context.outer_size.1,
+        )),
+      )?;
+      let callback_context =
+        format!("lua.ui_node_event_callback event={} node={node_id}", event.name);
+      context.trace.mark(&format!("{callback_context} start"));
+      let commands = match context
+        .lua
+        .invoke_ui_node_event_handler(&setter, &callback, &event)
+      {
+        Ok(commands) => commands,
+        Err(error) => {
+          context.trace.error(&callback_context, &error);
+          return Err(error.into());
+        }
+      };
+      context
+        .trace
+        .mark(&format!("{callback_context} complete commands={}", commands.len()));
+      let options = traced_lua(
+        context.trace,
+        "lua.sync_options UI node event callback",
+        context.lua.sync_options(),
+      )?;
+      let pane = ui::pane_size(context.outer_size.0, context.outer_size.1, &options);
+      let next_viewport = Viewport {
+        rows: pane.0.max(1),
+        columns: pane.1.max(1),
+      };
+      if next_viewport != *context.viewport {
+        *context.viewport = next_viewport;
+        context.session.resize(next_viewport);
+        send_tracked_request(context, &mut effects, ClientRequest::Resize(next_viewport))?;
+        effects.redraw = true;
+      }
+      let mut command_effects = execute_runtime_commands(commands, context)?;
+      pending.extend(command_effects.events.drain(..));
+      effects.merge(command_effects);
+    }
   }
   Ok(effects)
 }

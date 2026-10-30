@@ -33,13 +33,13 @@ local style = cmd.style
 local tabs = ui.row({})
 local leader_text = ui.text({
 	text = "",
-	style = style.ref("Bar.LeaderIndicator"),
+	style = style.ref("Bar.Leader"),
 })
 local top_content = ui.slices({
 	slices = 3,
 	items = {
-		{ index = 1, slice_width = 2, node = tabs },
-		{ index = 3, slice_width = 1, node = ui.align({ content = leader_text, horizontal = "right" }) },
+		{ index = 1, width = 2, content = tabs },
+		{ index = 3, width = 1, content = ui.align({ content = leader_text, horizontal = "right" }) },
 	},
 })
 local status_text = ui.text({ text = "" })
@@ -48,8 +48,8 @@ local session_text = ui.align({ content = session_label, horizontal = "right" })
 local bottom_content = ui.slices({
 	slices = 3,
 	items = {
-		{ index = 1, slice_width = 2, node = status_text },
-		{ index = 3, slice_width = 1, node = session_text },
+		{ index = 1, width = 2, content = status_text },
+		{ index = 3, width = 1, content = session_text },
 	},
 })
 local bars = {
@@ -94,15 +94,22 @@ local function update_tabs()
 end
 cmd.event.on({
 	"ClientLoaded",
-	"SessionCreated", "SessionSelected", "SessionClosed",
-	"WorkspaceCreated", "WorkspaceClosed", "WorkspaceSelected",
-	"TabCreated", "TabClosed", "TabSelected", "TerminalTitleChanged",
+	"SessionCreated",
+	"SessionSelected",
+	"SessionClosed",
+	"WorkspaceCreated",
+	"WorkspaceClosed",
+	"WorkspaceSelected",
+	"TabCreated",
+	"TabClosed",
+	"TabSelected",
+	"TerminalTitleChanged",
 }, update_tabs)
 
 -- The leader indicator and top Bar background depend only on leader mode.
 local function update_leader()
 	leader_text.set("text", g.leader_mode and " LEADER " or "")
-	bars.top.set("style", style.ref(g.leader_mode and "Bar.Leader" or "Bar"))
+	bars.top.set("style", style.ref(g.leader_mode and "Bar.LeaderActive" or "Bar.Leader"))
 end
 cmd.event.on({ "ClientLoaded", "LeaderModeChanged" }, update_leader)
 
@@ -120,9 +127,16 @@ local function update_status()
 end
 cmd.event.on({
 	"ClientLoaded",
-	"LastErrorChanged", "SessionCreated", "SessionSelected", "SessionClosed",
-	"WorkspaceSelected", "TabCreated", "TabClosed", "TabSelected",
-	"TerminalTitleChanged", "ProcessExited",
+	"LastErrorChanged",
+	"SessionCreated",
+	"SessionSelected",
+	"SessionClosed",
+	"WorkspaceSelected",
+	"TabCreated",
+	"TabClosed",
+	"TabSelected",
+	"TerminalTitleChanged",
+	"ProcessExited",
 }, update_status)
 
 -- Session labels change on session selection; dimensions change on terminal resize.
@@ -131,7 +145,11 @@ local function update_session_info()
 	session_label.set("text", string.format(" Session %s · %dx%d ", session, g.terminal.columns, g.terminal.rows))
 end
 cmd.event.on({
-	"ClientLoaded", "SessionCreated", "SessionSelected", "SessionClosed", "TerminalResized",
+	"ClientLoaded",
+	"SessionCreated",
+	"SessionSelected",
+	"SessionClosed",
+	"TerminalResized",
 }, update_session_info)
 
 -- PreAttach hooks run after the TUI is initialized and before the Client attaches.
@@ -226,8 +244,6 @@ end, { desc = "Choose a style theme" })
 cmd.key.bind("<C-x>", function()
 	cmd.server.stop()
 end, { desc = "Stop the background process" })
-
-local ui = cmd.ui
 
 local message = ui.text({ text = "Hello from your custom drawer!" })
 local drawer = ui.create({

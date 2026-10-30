@@ -149,9 +149,35 @@ The PTY border can be customized with `opt.ui.pty.border` using a Ratatui border
 
 Bars are retained UI Elements created with `cmd.ui.create({ type = "bar", position = "top", content = node, style = style, visible = true })` (use `position = "bottom"` for a bottom Bar). A Bar occupies one row, and at most two can be created at either edge; visible Bars reserve rows in creation order from the edge inward. Hiding a Bar releases its row. Bar content must fit within one row; attempting to create or update a Bar with taller content raises a Lua error. The Bar style fills its entire row, including empty cells, and is inherited by descendant Text nodes. A child inline style overrides only the fields it specifies; use `remove = { "bold" }` to remove an inherited inline modifier. A style-group reference resolves dynamically. A Bar handle can replace its root content with `bar.set("content", node)`, update its style with `bar.set("style", style)`, and control visibility with `bar.set("visible", bool)`, `show()`, `hide()`, or `toggle()`.
 
-`ui.slices({ slices = N, items = { { index = 1, slice_width = 4, node = child } } })` divides its allocated width into N proportional slices. `index` is one-based; each item occupies `slice_width` consecutive slices. Gaps are allowed, but ranges cannot overlap or exceed N. Extra terminal columns are distributed proportionally across slices, and each child is clipped to its assigned range. `ui.align({ content = child, horizontal = "left"|"center"|"right" })` gives its child the full area allocated by its parent and positions the child within it. Both are ordinary nestable Layout nodes; in a `row`, use the existing child `size = "fill"` option when an alignment node should receive the remaining width.
+`ui.slices({ slices = N, items = { { index = 1, width = 4, content = child } } })` divides its allocated width into N proportional slices. `index` is one-based; each item's `width` is its number of consecutive slices. Gaps are allowed, but ranges cannot overlap or exceed N. Extra terminal columns are distributed proportionally across slices, and each child is clipped to its assigned range. `ui.align({ content = child, horizontal = "left"|"center"|"right", fill = true, style = style })` positions its child within the allocated area. In a `row`, `fill = true` makes Align claim the remaining width even when its content is narrower; it is false by default. The Align style paints the allocated area when `fill` is true, or only the child area when false, and is inherited by its descendants. Update these properties with `align.set("fill", bool)` and `align.set("style", style)`. Both are ordinary nestable Layout nodes; a row child can also use `size = "fill"` to request remaining space.
 
-UI Elements and `Text`, `row`, `column`, `slices`, and `align` Layout nodes can be created while loading config or inside runtime event, key, picker-completion, and focused-UI key callbacks. UI handles follow Lua reachability: an Element is disposed after its handle becomes unreachable and Lua collects it; hiding an Element does not release it. Layouts and Elements keep their attached child nodes alive, while a detached node remains reusable as long as Lua retains its handle. Keep a handle in a Lua variable or table for as long as you intend to use it. The built-in Workspace Drawer has been removed; this minimal example creates a custom informational drawer:
+UI Elements and `Text`, `row`, `column`, `slices`, and `align` Layout nodes can be created while loading config or inside runtime event, key, picker-completion, and focused-UI key callbacks. UI handles follow Lua reachability: an Element is disposed after its handle becomes unreachable and Lua collects it; hiding an Element does not release it. Layouts and Elements keep their attached child nodes alive, while a detached node remains reusable as long as Lua retains its handle. Keep a handle in a Lua variable or table for as long as you intend to use it. Text, Layout, Slices, and Align nodes accept an `events` map from event names to callbacks. A key can name one event or multiple comma-separated events; names are whitespace-trimmed and each must be a supported event. Each callback receives `(node, event)` and can mutate that node with `node.set(...)`; global `cmd.event.on` handlers run before node-bound callbacks for the same event. For example:
+
+```lua
+local ui = cmd.ui
+local style = cmd.style
+local leader = ui.text({
+    text = "",
+    style = style.ref("Bar.Leader"),
+    events = {
+        ["LeaderModeChanged, ClientLoaded"] = function(self, event)
+            self.set("text", global.leader_mode and "LEADER" or "")
+        end,
+    },
+})
+local indicator = ui.align({
+    content = leader,
+    horizontal = "right",
+    style = style.ref("Bar.Leader"),
+    events = {
+        ["LeaderModeChanged, ClientLoaded"] = function(self, event)
+            self.set("style", style.ref(global.leader_mode and "Bar.LeaderActive" or "Bar.Leader"))
+        end,
+    },
+})
+```
+
+`row` and `column` keep their child-array first argument and accept an optional second options table, such as `ui.row(children, { events = { TabSelected = callback } })`. The built-in Workspace Drawer has been removed; this minimal example creates a custom informational drawer:
 
 ```lua
 local ui = cmd.ui
