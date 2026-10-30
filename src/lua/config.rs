@@ -2532,12 +2532,12 @@ fn canonical_event_name(name: &str) -> Option<&'static str> {
     "ClientLoaded" => "ClientLoaded",
     "ConfigLoaded" => "ConfigLoaded",
     "SessionCreated" => "SessionCreated",
-    "SessionSelected" => "SessionSelected",
+    "SessionChanged" => "SessionChanged",
     "SessionClosed" => "SessionClosed",
     "LastErrorChanged" => "LastErrorChanged",
     "WorkspaceCreated" => "WorkspaceCreated",
     "WorkspaceClosed" => "WorkspaceClosed",
-    "WorkspaceSelected" => "WorkspaceSelected",
+    "WorkspaceChanged" => "WorkspaceChanged",
     "TabCreated" => "TabCreated",
     "TabClosed" => "TabClosed",
     "TabSelected" => "TabSelected",
@@ -3004,6 +3004,8 @@ mod tests {
   #[test]
   fn event_handlers_can_listen_to_multiple_events() {
     assert!(load_config("cmd.event.on('tab_selected', function() end)").is_err());
+    assert!(load_config("cmd.event.on('SessionSelected', function() end)").is_err());
+    assert!(load_config("cmd.event.on('WorkspaceSelected', function() end)").is_err());
     let config = load_config(
       r#"
         cmd.event.on({"SessionCreated", "SessionClosed"}, function(event)
@@ -3024,6 +3026,13 @@ mod tests {
           ..AppEvent::default()
         })
         .expect("run multi-event handler");
+    }
+
+    let config =
+      load_config("cmd.event.on({'SessionChanged', 'WorkspaceChanged'}, function() end)")
+        .expect("renamed active-context event config");
+    for name in ["SessionChanged", "WorkspaceChanged"] {
+      assert_eq!(config.lua.event_handlers(name).len(), 1);
     }
   }
 

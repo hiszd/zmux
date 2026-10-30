@@ -1170,18 +1170,22 @@ enum ClientEvent {
 /// Creates the synthetic lifecycle events emitted after the initial handshake.
 ///
 /// A newly created session receives creation events for its workspace and tabs;
-/// every session receives selection events for the active workspace and tab.
+/// every session receives change events for its active session and workspace, plus
+/// a selection event for its active tab.
 fn initial_session_events(session: &SessionSnapshot, created: bool) -> Vec<UiEvent> {
-  let mut events = vec![UiEvent {
-    name: if created {
-      "SessionCreated"
-    } else {
-      "SessionSelected"
-    }
-    .to_owned(),
+  let mut events = Vec::new();
+  if created {
+    events.push(UiEvent {
+      name: "SessionCreated".to_owned(),
+      session_number: Some(session.number.clone()),
+      ..UiEvent::default()
+    });
+  }
+  events.push(UiEvent {
+    name: "SessionChanged".to_owned(),
     session_number: Some(session.number.clone()),
     ..UiEvent::default()
-  }];
+  });
   let Some(active_workspace) = session
     .workspaces
     .iter()
@@ -1215,7 +1219,7 @@ fn initial_session_events(session: &SessionSnapshot, created: bool) -> Vec<UiEve
     }
   }
   events.push(UiEvent {
-    name: "WorkspaceSelected".to_owned(),
+    name: "WorkspaceChanged".to_owned(),
     session_number: Some(session.number.clone()),
     workspace_id: Some(active_workspace.id),
     workspace_index,
@@ -1922,7 +1926,7 @@ fn diff_session_state(old: &SessionSnapshot, new: &SessionSnapshot) -> Vec<UiEve
       ..UiEvent::default()
     });
     events.push(UiEvent {
-      name: "SessionSelected".to_owned(),
+      name: "SessionChanged".to_owned(),
       session_number: Some(new.number.clone()),
       ..UiEvent::default()
     });
@@ -2029,7 +2033,7 @@ fn diff_session_state(old: &SessionSnapshot, new: &SessionSnapshot) -> Vec<UiEve
       .iter()
       .find(|workspace| workspace.id == new.active_workspace_id);
     events.push(UiEvent {
-      name: "WorkspaceSelected".to_owned(),
+      name: "WorkspaceChanged".to_owned(),
       session_number: Some(new.number.clone()),
       workspace_id: Some(new.active_workspace_id),
       workspace_index: workspace.and_then(|workspace| {
@@ -2918,10 +2922,12 @@ mod tests {
     WorkspaceField,
     WorkspaceModal,
     client_ready_events,
+    diff_session_state,
     dispatch_ui_events,
     execute_runtime_commands,
     handle_input,
     handle_server_message,
+    initial_session_events,
     process_pre_attach_commands,
   };
   use crate::{
@@ -2946,6 +2952,69 @@ mod tests {
         .collect::<Vec<_>>(),
       vec!["ConfigLoaded", "ClientLoaded"]
     );
+  }
+
+  #[test]
+  fn initial_session_events_report_active_context_changes() {
+    let snapshot = SessionSnapshot {
+      number: "1".to_owned(),
+      workspaces: vec![WorkspaceSnapshot {
+        id: 7,
+        name: "work".to_owned(),
+        explicit_name: None,
+        working_directory: std::path::PathBuf::from("/work"),
+        tabs: Vec::new(),
+        active_tab_id: 0,
+      }],
+      active_workspace_id: 7,
+    };
+
+    let created_names: Vec<String> = initial_session_events(&snapshot, true)
+      .into_iter()
+      .map(|event| event.name)
+      .collect();
+    assert!(created_names.contains(&"SessionCreated".to_owned()));
+    assert!(created_names.contains(&"SessionChanged".to_owned()));
+    assert!(created_names.contains(&"WorkspaceChanged".to_owned()));
+
+    let attached_names: Vec<String> = initial_session_events(&snapshot, false)
+      .into_iter()
+      .map(|event| event.name)
+      .collect();
+    assert!(attached_names.contains(&"SessionChanged".to_owned()));
+    assert!(attached_names.contains(&"WorkspaceChanged".to_owned()));
+  }
+
+  #[test]
+  fn state_diff_reports_session_and_active_workspace_id_changes() {
+    let snapshot = |number: &str, workspace_id| SessionSnapshot {
+      number: number.to_owned(),
+      workspaces: vec![WorkspaceSnapshot {
+        id: workspace_id,
+        name: "work".to_owned(),
+        explicit_name: None,
+        working_directory: std::path::PathBuf::from("/work"),
+        tabs: Vec::new(),
+        active_tab_id: 0,
+      }],
+      active_workspace_id: workspace_id,
+    };
+
+    let session_changed = diff_session_state(&snapshot("1", 7), &snapshot("2", 8));
+    let session_change_names: Vec<&str> = session_changed
+      .iter()
+      .map(|event| event.name.as_str())
+      .collect();
+    assert!(session_change_names.contains(&"SessionChanged"));
+    assert!(session_change_names.contains(&"WorkspaceChanged"));
+
+    let same_workspace_id = diff_session_state(&snapshot("1", 7), &snapshot("2", 7));
+    let same_id_names: Vec<&str> = same_workspace_id
+      .iter()
+      .map(|event| event.name.as_str())
+      .collect();
+    assert!(same_id_names.contains(&"SessionChanged"));
+    assert!(!same_id_names.contains(&"WorkspaceChanged"));
   }
 
   #[test]

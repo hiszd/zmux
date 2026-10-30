@@ -89,6 +89,8 @@ Lua's `require("module.name")` search path starts with the directory containing 
 
 Commands are registered under `cmd`, options under `opt`, and Rust supplies the server-authoritative `g`/`global` snapshot. Register event handlers with `cmd.event.on`, passing either one UpperCamelCase event name or an array of names to share a callback; commands requested by key and event callbacks are applied after the callback returns. The embedded Lua API defaults implement the generic fuzzy picker `cmd.ui.pick(items, callback)`, which users can replace by assigning their own function to `cmd.ui.pick`. It calls back with the selected item on Enter or `nil` on Escape. `LastErrorChanged` is emitted when `g.last_error` is set or cleared, so a status element can update only when that value changes.
 
+`SessionChanged` and `WorkspaceChanged` are emitted whenever the active session or workspace ID changes, regardless of why it changed. The corresponding `Created` and `Closed` events report lifecycle changes and do not imply that the active selection changed.
+
 Startup customization uses the `PreAttach` lifecycle event. CLI preflight starts the Server and creates or resolves the requested Session using the loaded Lua options. The TUI is initialized next; `PreAttach` handlers then run before the Client attaches, with raw command-line arguments in `args` and the resolved launch settings in `launch`. Mark a handler with `{ await = true }` when attachment must wait for its UI interaction, such as `cmd.ui.pick` or `cmd.session.switch()`. `ConfigLoaded` runs after Client attachment and after each successful reload. `ClientLoaded` runs once after startup commands have settled and before the first normal frame.
 
 ```lua
@@ -209,7 +211,7 @@ Runtime-created Elements need a retained Lua handle for as long as they should r
 
 ```lua
 local active_dialog
-cmd.event.on("WorkspaceSelected", function()
+cmd.event.on("WorkspaceChanged", function()
     if active_dialog then
         active_dialog.hide()
         active_dialog = nil

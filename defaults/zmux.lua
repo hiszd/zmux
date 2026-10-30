@@ -94,12 +94,8 @@ local function update_tabs()
 end
 cmd.event.on({
 	"ClientLoaded",
-	"SessionCreated",
-	"SessionSelected",
-	"SessionClosed",
-	"WorkspaceCreated",
-	"WorkspaceClosed",
-	"WorkspaceSelected",
+	"SessionChanged",
+	"WorkspaceChanged",
 	"TabCreated",
 	"TabClosed",
 	"TabSelected",
@@ -128,10 +124,8 @@ end
 cmd.event.on({
 	"ClientLoaded",
 	"LastErrorChanged",
-	"SessionCreated",
-	"SessionSelected",
-	"SessionClosed",
-	"WorkspaceSelected",
+	"SessionChanged",
+	"WorkspaceChanged",
 	"TabCreated",
 	"TabClosed",
 	"TabSelected",
@@ -139,16 +133,14 @@ cmd.event.on({
 	"ProcessExited",
 }, update_status)
 
--- Session labels change on session selection; dimensions change on terminal resize.
+-- Session labels change when the active session changes; dimensions change on terminal resize.
 local function update_session_info()
 	local session = g.session and g.session.number or "?"
 	session_label.set("text", string.format(" Session %s · %dx%d ", session, g.terminal.columns, g.terminal.rows))
 end
 cmd.event.on({
 	"ClientLoaded",
-	"SessionCreated",
-	"SessionSelected",
-	"SessionClosed",
+	"SessionChanged",
 	"TerminalResized",
 }, update_session_info)
 

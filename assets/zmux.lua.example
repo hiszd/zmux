@@ -104,9 +104,7 @@ local function update_tabs()
     tabs.set("children", children)
 end
 cmd.event.on({
-    "ClientLoaded",
-    "SessionCreated", "SessionSelected", "SessionClosed",
-    "WorkspaceCreated", "WorkspaceClosed", "WorkspaceSelected",
+    "ClientLoaded", "SessionChanged", "WorkspaceChanged",
     "TabCreated", "TabClosed", "TabSelected", "TerminalTitleChanged",
 }, update_tabs)
 
@@ -130,19 +128,17 @@ local function update_status()
     bottom_bar.set("style", style.ref(g.last_error and "Bar.Error" or "Bar.Status"))
 end
 cmd.event.on({
-    "ClientLoaded",
-    "LastErrorChanged", "SessionCreated", "SessionSelected", "SessionClosed",
-    "WorkspaceSelected", "TabCreated", "TabClosed", "TabSelected",
-    "TerminalTitleChanged", "ProcessExited",
+    "ClientLoaded", "LastErrorChanged", "SessionChanged", "WorkspaceChanged",
+    "TabCreated", "TabClosed", "TabSelected", "TerminalTitleChanged", "ProcessExited",
 }, update_status)
 
--- Session number changes on session events; terminal dimensions change on resize.
+-- Session number changes on SessionChanged; terminal dimensions change on resize.
 local function update_session_info()
     local session = g.session and g.session.number or "?"
     session_info.set("text", string.format(" Session %s · %dx%d ", session, g.terminal.columns, g.terminal.rows))
 end
 cmd.event.on({
-    "ClientLoaded", "SessionCreated", "SessionSelected", "SessionClosed", "TerminalResized",
+    "ClientLoaded", "SessionChanged", "TerminalResized",
 }, update_session_info)
 
 -- Add bindings after the configured prefix. LuaLS completions are available
