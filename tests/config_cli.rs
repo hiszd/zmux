@@ -219,3 +219,17 @@ fn config_check_reports_invalid_config_and_fails() {
   assert!(stderr.contains("opt.config_version"));
   assert!(!stderr.contains("this config must not run"));
 }
+
+#[test]
+fn interactive_client_rejects_nested_launches() {
+  let output = zmux()
+    .args(["attach", "nested"])
+    .env("ZMUX_INSIDE_CLIENT", "1")
+    .output()
+    .expect("run nested client command");
+
+  assert!(!output.status.success());
+  assert!(
+    String::from_utf8_lossy(&output.stderr).contains("nested zmux clients are not supported")
+  );
+}

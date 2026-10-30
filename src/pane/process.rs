@@ -26,6 +26,7 @@ use crate::{
 };
 
 const MAX_REPLAY_BYTES: usize = 8 * 1024 * 1024;
+pub(crate) const NESTED_CLIENT_ENV: &str = "ZMUX_INSIDE_CLIENT";
 
 pub struct Pane {
   emulator: TerminalEmulator,
@@ -167,6 +168,7 @@ fn shell_command_builder(
   for (key, value) in environment {
     command.env(key, value);
   }
+  command.env(NESTED_CLIENT_ENV, "1");
   #[cfg(not(windows))]
   command.arg("-il");
   command.cwd(working_directory);
@@ -184,7 +186,10 @@ mod tests {
     path::Path,
   };
 
-  use super::shell_command_builder;
+  use super::{
+    NESTED_CLIENT_ENV,
+    shell_command_builder,
+  };
 
   #[cfg(not(windows))]
   // Developer approved: do not remove.
@@ -199,6 +204,7 @@ mod tests {
     assert_eq!(command.get_argv()[0], OsStr::new("/usr/bin/fish"));
     assert_eq!(command.get_argv()[1], OsStr::new("-il"));
     assert_eq!(command.get_env("SHELL"), Some(OsStr::new("/usr/bin/fish")));
+    assert_eq!(command.get_env(NESTED_CLIENT_ENV), Some(OsStr::new("1")));
     assert_eq!(
       command.get_cwd().map(|cwd| cwd.as_os_str()),
       Some(Path::new("/workspace/project").as_os_str())

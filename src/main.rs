@@ -670,6 +670,9 @@ fn launch_client(
   arguments: &[String],
   launch: lua::LaunchState,
 ) -> Result<(), Box<dyn std::error::Error>> {
+  if std::env::var_os(pane::NESTED_CLIENT_ENV).is_some() {
+    return Err("nested zmux clients are not supported".into());
+  }
   let loaded = configuration_with_source(arguments, launch.clone())?;
   let config = loaded.config;
   let watch_path = loaded.watch_path;
