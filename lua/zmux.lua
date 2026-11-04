@@ -97,6 +97,21 @@
 ---@field on fun(name: ZmuxEventName|ZmuxEventName[], callback: fun(event: ZmuxEvent), opts?: ZmuxEventOptions) Register a callback for one or more application events.
 
 ---@alias ZmuxPickerItem string|{label?: string, text?: string, value?: any}
+---@alias ZmuxNotificationLevel "info"|"success"|"warn"|"err"
+---@alias ZmuxNotificationContent string|ZmuxUiNodeHandle
+
+---@class ZmuxNotificationCallOptions
+---@field level? ZmuxNotificationLevel Notification style; defaults to "info".
+---@field duration? integer Visible duration in milliseconds; overrides the configured level duration.
+
+---@class ZmuxNotificationDurations
+---@field info? integer Info notification duration in milliseconds; defaults to 3000.
+---@field success? integer Success notification duration in milliseconds; defaults to the info duration.
+---@field warn? integer Warning notification duration in milliseconds; defaults to the info duration.
+---@field err? integer Error notification duration in milliseconds; defaults to the info duration.
+
+---@class ZmuxNotificationOptions
+---@field durations? ZmuxNotificationDurations Per-level notification durations in milliseconds.
 
 ---@class ZmuxKeyApi
 ---@field bind fun(keys: string, callback: fun()|nil, opts?: ZmuxKeymapOptions) Bind a neovim-notation key sequence after the configured prefix; pass nil to unbind.
@@ -237,14 +252,15 @@
 ---@field position? ZmuxToastPosition Screen corner or center edge; defaults to "top_right".
 ---@field duration? integer Visible duration in milliseconds; defaults to 3000.
 ---@field title? string Optional border title.
----@field border? ZmuxDrawerBorder Ratatui border preset. Defaults to "plain".
----@field border_style? ZmuxStyleSource Border style group or style table.
+---@field border? ZmuxDrawerBorder Ratatui border preset. Defaults to "quadrant_outside".
+---@field border_style? ZmuxStyleSource Border style group or style table; defaults to the `Toast.Border` theme group.
+---@field style? ZmuxStyleSource Base style applied to the window background and inherited by descendants; defaults to `Toast.Background`.
 ---@field content ZmuxUiNodeHandle Nested content tree.
 ---@field visible? boolean Initial visibility. Defaults to false.
 
 ---@alias ZmuxUiElementOptions ZmuxBarOptions|ZmuxDrawerOptions|ZmuxModalOptions|ZmuxPopoverOptions|ZmuxBottomPanelOptions|ZmuxToastOptions
 
----@class ZmuxUiElementHandle This UI Element is disposed after its handle becomes unreachable and Lua collects it; hiding it does not release it.
+---@class ZmuxUiElementHandle This UI Element is disposed after its handle becomes unreachable and Lua collects it; a visible Toast remains until it expires, and hiding an element does not release it.
 ---@field set fun(property: ZmuxUiElementProperty, value: ZmuxUiElementPropertyValue|nil) Set a typed property or clear an input callback; visual changes automatically schedule a redraw.
 ---@field show fun() Show this element; Modal and Popover are focused automatically.
 ---@field hide fun() Hide this element and release its focus if needed.
@@ -263,6 +279,7 @@
 
 ---@class ZmuxUiApi Constructors are available during config loading and mutation-safe callbacks.
 ---@field pick fun(items: ZmuxPickerItem[], callback: fun(item: any|nil)) Open a generic fuzzy picker from a key or event callback and later call back with the chosen item or nil on Escape.
+---@field notify fun(content: ZmuxNotificationContent, options?: ZmuxNotificationCallOptions) Show a styled notification; content may be text or a UI node tree.
 ---@field redraw fun() Request a client redraw.
 ---@field create fun(options: ZmuxUiElementOptions): ZmuxUiElementHandle Create a Bar, Drawer, Modal, Popover, Bottom Panel, or Toast.
 ---@field text fun(options: ZmuxTextOptions): ZmuxTextHandle Create a Text node.
@@ -359,6 +376,7 @@
 
 ---@class ZmuxOptions
 ---@field config_version integer Required config API version; must match `zmux.config_api_version`.
+---@field notify? ZmuxNotificationOptions Notification defaults, including per-level dismissal durations.
 ---@field cursor_shape? "block"|"underline"|"bar"
 ---@field live_reload? boolean Watch the active Client's config file for changes; defaults to false.
 ---@field default_shell? string Shell executable for newly created sessions. Defaults to $SHELL.

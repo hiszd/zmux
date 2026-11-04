@@ -527,7 +527,7 @@ impl LuaConfig {
     for release in releases {
       let released = match release.kind {
         UiHandleKind::Node => tree.release_node_handle(release.id),
-        UiHandleKind::Element => tree.remove_element(release.id),
+        UiHandleKind::Element => tree.release_element_handle(release.id),
       };
       changed |= released;
     }
@@ -2292,18 +2292,32 @@ fn create_ui_element_handle(lua: &Lua, context: &UiApiContext, options: Table) -
     }
   };
   let title = options.get::<Option<String>>("title")?.unwrap_or_default();
+  let is_toast = matches!(element_type, UiElementType::Toast { .. });
   let border = match options.get::<Value>("border")? {
+    Value::Nil if is_toast => DrawerBorder::QuadrantOutside,
     Value::Nil => DrawerBorder::Plain,
     value => parse_drawer_border(value)?,
   };
   let border_style = options
     .get::<Value>("border_style")
     .and_then(parse_optional_style_source)?
-    .unwrap_or_default();
+    .unwrap_or_else(|| {
+      if is_toast {
+        StyleSource::Group("Toast.Border".to_owned())
+      } else {
+        StyleSource::default()
+      }
+    });
   let style = options
     .get::<Value>("style")
     .and_then(parse_optional_style_source)?
-    .unwrap_or_default();
+    .unwrap_or_else(|| {
+      if is_toast {
+        StyleSource::Group("Toast.Background".to_owned())
+      } else {
+        StyleSource::default()
+      }
+    });
   let content = options
     .get::<Option<Table>>("content")?
     .ok_or_else(|| mlua::Error::external("UI elements require a 'content' UI node"))?;
@@ -3389,6 +3403,28 @@ mod tests {
   }
 
   #[test]
+  fn user_config_can_overload_the_embedded_notification_default() {
+    let config = load_config(
+      r#"
+        cmd.ui.notify = function(content, options)
+          replacement_called = content .. ":" .. options.level
+        end
+        cmd.ui.notify("Message", { level = "warn" })
+      "#,
+    )
+    .expect("config overriding cmd.ui.notify");
+    assert_eq!(
+      config
+        .lua
+        .lua
+        .globals()
+        .get::<String>("replacement_called")
+        .expect("replacement notification implementation was called"),
+      "Message:warn"
+    );
+  }
+
+  #[test]
   fn built_in_session_switch_uses_the_overloadable_lua_picker() {
     let config = load_config(
       r#"
@@ -3771,6 +3807,119 @@ mod tests {
       "local content = cmd.ui.text({ text = 'x' })\ncmd.ui.create({ type = 'unknown', content = content })"
     )
     .is_err());
+  }
+
+  #[test]
+  fn notifications_render_with_inherited_styles_in_a_top_right_stack() {
+    use ratatui::{
+      buffer::Buffer,
+      layout::Rect,
+    };
+
+    let config = load_config(
+      r#"
+        opt.notify = { durations = { info = 5000 } }
+        local custom = cmd.ui.row({ cmd.ui.text({ text = "Newest", style = { fg = "green" } }) })
+        cmd.ui.notify("Older", { level = "info" })
+        cmd.ui.notify(custom, { level = "err" })
+        collectgarbage("collect")
+      "#,
+    )
+    .expect("notification config");
+    let area = Rect::new(0, 0, 40, 12);
+    let mut buffer = Buffer::empty(area);
+    config.lua.render_ui_elements(area, &mut buffer);
+
+    let newest = buffer
+      .content
+      .iter()
+      .position(|cell| cell.symbol() == "N")
+      .expect("newest notification content");
+    let older = buffer
+      .content
+      .iter()
+      .position(|cell| cell.symbol() == "O")
+      .expect("older notification content");
+    assert!(newest / 40 < older / 40, "newer notifications should be above older ones");
+    assert_eq!(buffer.content[newest].style().fg, Some(Color::Green));
+    assert_eq!(buffer.content[newest].style().bg, Some(Color::Reset));
+    assert_eq!(buffer[(32, 0)].symbol(), "▛");
+    assert_eq!(buffer[(32, 0)].style().bg, Some(Color::Reset));
+    assert_eq!(buffer.content[older].style().fg, Some(Color::Cyan));
+    assert_eq!(
+      buffer[(0, 0)].style().bg,
+      Some(Color::Reset),
+      "the stack outside the toast windows is transparent"
+    );
+  }
+
+  #[test]
+  fn notification_durations_fall_back_to_info_and_allow_call_overrides() {
+    use ratatui::{
+      buffer::Buffer,
+      layout::Rect,
+    };
+
+    let config = load_config(
+      r#"
+        opt.notify = { durations = { info = 100, warn = 200 } }
+        cmd.ui.notify("Fallback", { level = "err" })
+        cmd.ui.notify("Override", { level = "warn", duration = 5000 })
+        collectgarbage("collect")
+      "#,
+    )
+    .expect("notification duration config");
+    assert!(
+      config
+        .lua
+        .expire_ui_toasts(std::time::Instant::now() + Duration::from_secs(1))
+    );
+
+    let area = Rect::new(0, 0, 40, 12);
+    let mut buffer = Buffer::empty(area);
+    config.lua.render_ui_elements(area, &mut buffer);
+    assert!(!buffer.content.iter().any(|cell| cell.symbol() == "F"));
+    assert!(buffer.content.iter().any(|cell| cell.symbol() == "O"));
+  }
+
+  #[test]
+  fn toast_and_notification_default_backgrounds_use_terminal_reset() {
+    let config = load_config(DEFAULT_CONFIG_SOURCE).expect("built-in config");
+    for group in ["Notify.Background", "Notify.Border", "Toast.Background", "Toast.Border"] {
+      assert_eq!(config.lua.resolve_style(group).bg, Some(Color::Reset), "{group}");
+    }
+  }
+
+  #[test]
+  fn generic_toasts_use_toast_theme_groups_by_default() {
+    use ratatui::{
+      buffer::Buffer,
+      layout::Rect,
+    };
+
+    let config = load_config(
+      r#"
+        cmd.style.create("Toast.Border", { fg = "red" })
+        cmd.style.create("Toast.Background", { fg = "white", bg = "blue" })
+        local content = cmd.ui.text({ text = "T" })
+        keep_toast = cmd.ui.create({ type = "toast", content = content, visible = true })
+      "#,
+    )
+    .expect("generic toast theme config");
+    let area = Rect::new(0, 0, 40, 10);
+    let mut buffer = Buffer::empty(area);
+    config.lua.render_ui_elements(area, &mut buffer);
+
+    let content = buffer
+      .content
+      .iter()
+      .position(|cell| cell.symbol() == "T")
+      .expect("toast content");
+    assert_eq!(buffer.content[content].style().fg, Some(Color::White));
+    assert_eq!(buffer.content[content].style().bg, Some(Color::Blue));
+    assert_eq!(buffer[(37, 0)].symbol(), "▛");
+    assert_eq!(buffer[(37, 0)].style().fg, Some(Color::Red));
+    assert_eq!(buffer[(37, 0)].style().bg, Some(Color::Blue));
   }
 
   #[test]

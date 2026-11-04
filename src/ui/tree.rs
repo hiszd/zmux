@@ -260,6 +260,7 @@ pub(crate) struct UiElement {
   pub visible: bool,
   previous_focus: Option<u64>,
   toast_deadline: Option<std::time::Instant>,
+  remove_on_expire: bool,
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -458,6 +459,7 @@ impl UiTree {
       visible: options.visible,
       previous_focus,
       toast_deadline,
+      remove_on_expire: false,
     });
     if options.visible && options.element_type.auto_focus() {
       self.focused_element = Some(id);
@@ -478,6 +480,30 @@ impl UiTree {
   }
 
   pub(crate) fn contains_node(&self, id: u64) -> bool { self.nodes.contains_key(&id) }
+
+  pub(crate) fn release_element_handle(&mut self, id: u64) -> bool {
+    let should_remove_on_expire = self
+      .elements
+      .iter_mut()
+      .find(|element| element.id == id)
+      .is_some_and(|element| {
+        if matches!(element.element_type, UiElementType::Toast { .. })
+          && element.visible
+          && element.toast_deadline.is_some()
+        {
+          element.remove_on_expire = true;
+          true
+        } else {
+          false
+        }
+      });
+    if should_remove_on_expire {
+      self.layout_dirty = true;
+      true
+    } else {
+      self.remove_element(id)
+    }
+  }
 
   pub(crate) fn remove_element(&mut self, id: u64) -> bool {
     let Some(index) = self.elements.iter().position(|element| element.id == id) else {
@@ -1180,8 +1206,9 @@ impl UiTree {
         true
       }
       (UiElementProperty::Style, UiElementValue::Style(value)) => {
-        if !matches!(element.element_type, UiElementType::Bar { .. }) {
-          return Err("'style' is only valid for a Bar".to_owned());
+        if !matches!(element.element_type, UiElementType::Bar { .. } | UiElementType::Toast { .. })
+        {
+          return Err("'style' is only valid for a Bar or Toast".to_owned());
         }
         if element.style == value {
           false
@@ -1311,6 +1338,7 @@ impl UiTree {
 
   pub(crate) fn expire_toasts(&mut self, now: std::time::Instant) -> bool {
     let mut expired = false;
+    let mut remove = Vec::new();
     for element in &mut self.elements {
       if element.visible
         && element
@@ -1322,8 +1350,14 @@ impl UiTree {
         if self.focused_element == Some(element.id) {
           self.focused_element = None;
         }
+        if element.remove_on_expire {
+          remove.push(element.id);
+        }
         expired = true;
       }
+    }
+    for id in remove {
+      self.remove_element(id);
     }
     if expired {
       self.layout_dirty = true;
@@ -1480,6 +1514,11 @@ impl UiTree {
       if element_area.is_empty() {
         continue;
       }
+      let toast_style = if matches!(element.element_type, UiElementType::Toast { .. }) {
+        styles.resolve_source(&element.style)
+      } else {
+        Style::default()
+      };
       if matches!(element.element_type, UiElementType::Modal { .. }) {
         for y in area.y..area.y.saturating_add(area.height) {
           for x in area.x..area.x.saturating_add(area.width) {
@@ -1490,7 +1529,6 @@ impl UiTree {
           }
         }
       }
-      Clear.render(element_area, buffer);
       let block = Block::default()
         .borders(element.border.borders())
         .border_type(element.border.ratatui_type())
@@ -1501,8 +1539,16 @@ impl UiTree {
         .get(&element.content_id)
         .copied()
         .unwrap_or_else(|| block.inner(element_area));
+      Clear.render(element_area, buffer);
+      if matches!(element.element_type, UiElementType::Toast { .. }) {
+        for y in element_area.y..element_area.y.saturating_add(element_area.height) {
+          for x in element_area.x..element_area.x.saturating_add(element_area.width) {
+            buffer[(x, y)].set_symbol(" ").set_style(toast_style);
+          }
+        }
+      }
       block.render(element_area, buffer);
-      self.render_node(element.content_id, content_area, Style::default(), styles, buffer);
+      self.render_node(element.content_id, content_area, toast_style, styles, buffer);
     }
   }
 
@@ -1527,6 +1573,22 @@ impl UiTree {
         )
       })
       .collect();
+    let mut top_right_offsets = HashMap::new();
+    let mut top_right_height = 0_u16;
+    for (id, element_type, content_id, border, _) in visible.iter().rev() {
+      if matches!(element_type, UiElementType::Toast {
+        position: ToastPosition::TopRight,
+        ..
+      }) {
+        top_right_offsets.insert(*id, top_right_height);
+        let intrinsic = self.intrinsic_size(*content_id).unwrap_or_default();
+        let height = intrinsic
+          .height
+          .saturating_add(border.horizontal_inset())
+          .min(area.height);
+        top_right_height = top_right_height.saturating_add(height);
+      }
+    }
 
     for (id, element_type, content_id, border, title) in visible {
       let intrinsic = self.intrinsic_size(content_id).unwrap_or_default();
@@ -1597,7 +1659,12 @@ impl UiTree {
         }
         UiElementType::Toast { position, .. } => {
           let width = auto_width.min(area.width);
-          let height = auto_height.min(area.height);
+          let stack_offset = if position == ToastPosition::TopRight {
+            top_right_offsets.get(&id).copied().unwrap_or_default()
+          } else {
+            0
+          };
+          let height = auto_height.min(area.height.saturating_sub(stack_offset));
           let x = match position {
             ToastPosition::TopRight | ToastPosition::BottomRight => {
               area.x.saturating_add(area.width.saturating_sub(width))
@@ -1607,7 +1674,8 @@ impl UiTree {
             }
           };
           let y = match position {
-            ToastPosition::TopRight | ToastPosition::TopCenter => area.y,
+            ToastPosition::TopRight => area.y.saturating_add(stack_offset),
+            ToastPosition::TopCenter => area.y,
             ToastPosition::BottomRight | ToastPosition::BottomCenter => {
               area.y.saturating_add(area.height.saturating_sub(height))
             }

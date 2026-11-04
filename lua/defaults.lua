@@ -19,6 +19,14 @@ style.define_theme("default", {
 	["Modal.Selected"] = { fg = "black", bg = "cyan", bold = true },
 	["Modal.Item"] = { fg = "white", bg = "black" },
 	["Modal.Footer"] = { fg = "gray", bg = "black" },
+	["Toast.Border"] = { fg = "gray", bg = "reset" },
+	["Toast.Background"] = { fg = "gray", bg = "reset" },
+	["Notify.Border"] = { fg = "gray", bg = "reset" },
+	["Notify.Background"] = { fg = "gray", bg = "reset" },
+	["Notify.Info"] = { fg = "cyan" },
+	["Notify.Success"] = { fg = "green" },
+	["Notify.Warn"] = { fg = "yellow" },
+	["Notify.Err"] = { fg = "red", bold = true },
 	["Warning.Key"] = { fg = "yellow", bold = true },
 	["Warning.Reload"] = { fg = "yellow", bold = true },
 	["WhichKey.Border"] = { fg = "cyan" },
@@ -257,4 +265,55 @@ function cmd.ui.pick(items, callback)
 		end,
 	})
 	picker.show()
+end
+
+local notification_styles = {
+	info = "Notify.Info",
+	success = "Notify.Success",
+	warn = "Notify.Warn",
+	err = "Notify.Err",
+}
+
+function cmd.ui.notify(content, options)
+	options = options or {}
+	assert(type(options) == "table", "notification options must be a table")
+
+	local level = options.level or "info"
+	local notification_style = notification_styles[level]
+	assert(notification_style, "notification level must be 'info', 'success', 'warn', or 'err'")
+
+	local content_node
+	if type(content) == "string" then
+		content_node = ui.text({ text = content })
+	elseif type(content) == "table" then
+		content_node = content
+	else
+		error("notification content must be a string or UI node")
+	end
+
+	local durations = opt.notify and opt.notify.durations or {}
+	local duration = options.duration
+	if duration == nil then
+		duration = durations[level]
+		if duration == nil then
+			duration = durations.info
+		end
+		if duration == nil then
+			duration = 3000
+		end
+	end
+
+	ui.create({
+		type = "toast",
+		position = "top_right",
+		duration = duration,
+		border = "quadrant_outside",
+		border_style = style.ref("Notify.Border"),
+		style = style.ref("Notify.Background"),
+		content = ui.align({
+			content = content_node,
+			style = style.ref(notification_style),
+		}),
+		visible = true,
+	})
 end
