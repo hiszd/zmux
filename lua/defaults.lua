@@ -307,7 +307,7 @@ function cmd.ui.notify(content, options)
 		type = "toast",
 		position = "top_right",
 		duration = duration,
-		border = "quadrant_outside",
+		border = "rounded",
 		border_style = style.ref("Notify.Border"),
 		style = style.ref("Notify.Background"),
 		content = ui.align({
