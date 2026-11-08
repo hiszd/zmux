@@ -74,6 +74,10 @@ use crate::{
 pub const CONFIG_API_VERSION: u32 = 4;
 pub const DEFAULT_CONFIG_SOURCE: &str = include_str!("../../defaults/zmux.lua");
 const DEFAULT_LUA_API_SOURCE: &str = include_str!("../../lua/defaults.lua");
+const EMBEDDED_LUA_MODULES: &[(&str, &str)] = &[
+  ("fun", include_str!("../../lua/vendor/fun.lua")),
+  ("switch", include_str!("../../lua/vendor/switch.lua")),
+];
 
 pub struct AppConfig {
   pub config_api_version: Option<u32>,
@@ -956,6 +960,22 @@ pub fn load_config(source: &str) -> LuaResult<AppConfig> {
   load_config_with_context(source, &[], LaunchState::default())
 }
 
+fn register_embedded_lua_modules(lua: &Lua) -> LuaResult<()> {
+  let package = lua.globals().get::<Table>("package")?;
+  let preload = package.get::<Table>("preload")?;
+  for &(module_name, source) in EMBEDDED_LUA_MODULES {
+    let chunk_name = format!("@embedded/lua/vendor/{module_name}.lua");
+    let loader = lua.create_function(move |lua, _: Value| {
+      lua
+        .load(source)
+        .set_name(chunk_name.clone())
+        .eval::<Value>()
+    })?;
+    preload.set(module_name, loader)?;
+  }
+  Ok(())
+}
+
 fn register_import_api(lua: &Lua, root_path: Option<&Path>) -> LuaResult<()> {
   let root_path = root_path.map(Path::to_path_buf);
   let require = lua.globals().get::<Function>("require")?;
@@ -1497,6 +1517,7 @@ fn load_config_with_source_path(
   ui.set("pty", pty)?;
   options.set("ui", ui)?;
   lua.globals().set("opt", options.clone())?;
+  register_embedded_lua_modules(&lua)?;
   register_import_api(&lua, source_path)?;
   lua
     .load(DEFAULT_LUA_API_SOURCE)
@@ -2894,6 +2915,23 @@ mod tests {
       "assert(type(zmux.version) == 'string' and #zmux.version > 0)\nassert(zmux.config_api_version == 4)",
     )
     .expect("runtime version metadata");
+  }
+
+  #[test]
+  fn embedded_vendor_modules_are_available_through_require_and_import() {
+    load_config(
+      r#"
+        opt.config_version = 4
+        local fun = require("fun")
+        assert(type(fun.map) == "function")
+        assert(require("fun") == fun)
+        assert(import("fun") == fun)
+
+        local choose, default = require("switch")()
+        assert(choose("yes")({ yes = "matched", [default] = "fallback" }) == "matched")
+      "#,
+    )
+    .expect("embedded vendor modules should load without package.path changes");
   }
 
   #[test]
