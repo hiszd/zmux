@@ -11,7 +11,7 @@ use serde::{
 };
 
 /// Wire protocol version required by connected Clients.
-pub const PROTOCOL_VERSION: u16 = 9;
+pub const PROTOCOL_VERSION: u16 = 10;
 /// Maximum payload size accepted for one framed IPC message.
 pub const MAX_FRAME_BYTES: usize = 64 * 1024 * 1024;
 
@@ -298,6 +298,11 @@ pub enum ClientRequest {
   Detach,
   KillSession,
   StopServer,
+  CreateSession {
+    name: Option<String>,
+    working_directory: std::path::PathBuf,
+    workspace_name: Option<String>,
+  },
 }
 
 /// Message sent by the Server to a connected Client.

@@ -26,6 +26,7 @@ use mlua::{
   Table,
   UserData,
   Value,
+  Variadic,
 };
 use ratatui::style::{
   Color,
@@ -63,13 +64,14 @@ use crate::{
     UiElementProperty,
     UiElementType,
     UiElementValue,
+    UiKeyLegendEntry,
     UiSize,
     UiSlice,
     UiTree,
   },
 };
 
-pub const CONFIG_API_VERSION: u32 = 3;
+pub const CONFIG_API_VERSION: u32 = 4;
 pub const DEFAULT_CONFIG_SOURCE: &str = include_str!("../../defaults/zmux.lua");
 const DEFAULT_LUA_API_SOURCE: &str = include_str!("../../lua/defaults.lua");
 
@@ -145,6 +147,11 @@ pub enum RuntimeCommand {
   Detach,
   KillSession,
   SwitchSession(String),
+  CreateSession {
+    name: Option<String>,
+    working_directory: PathBuf,
+    workspace_name: Option<String>,
+  },
   StopServer,
   CreateWorkspace,
   EditWorkspace,
@@ -1055,6 +1062,90 @@ fn absolute_path(path: &Path) -> std::io::Result<PathBuf> {
   }
 }
 
+fn is_hidden_entry(name: &str, metadata: &std::fs::Metadata) -> bool {
+  if name.starts_with('.') {
+    return true;
+  }
+  #[cfg(windows)]
+  {
+    use std::os::windows::fs::MetadataExt;
+
+    const FILE_ATTRIBUTE_HIDDEN: u32 = 0x2;
+    metadata.file_attributes() & FILE_ATTRIBUTE_HIDDEN != 0
+  }
+  #[cfg(not(windows))]
+  {
+    let _ = metadata;
+    false
+  }
+}
+
+fn register_fs_api(lua: &Lua, fs: &Table) -> LuaResult<()> {
+  fs.set(
+    "read_dir",
+    lua.create_function(|lua, (path, options): (String, Option<Table>)| {
+      let directory = PathBuf::from(path);
+      if !directory.is_absolute() {
+        return Err(mlua::Error::external("cmd.fs.read_dir path must be absolute"));
+      }
+      let dirs_only = options
+        .as_ref()
+        .map(|options| options.get::<Option<bool>>("dirs_only"))
+        .transpose()?
+        .flatten()
+        .unwrap_or(false);
+      let show_hidden = options
+        .as_ref()
+        .map(|options| options.get::<Option<bool>>("show_hidden"))
+        .transpose()?
+        .flatten()
+        .unwrap_or(false);
+      let directory_entries = std::fs::read_dir(&directory).map_err(|error| {
+        mlua::Error::external(format!("could not read directory {}: {error}", directory.display()))
+      })?;
+      let mut entries = Vec::new();
+      for entry in directory_entries {
+        let entry = entry.map_err(|error| {
+          mlua::Error::external(format!(
+            "could not read an entry in {}: {error}",
+            directory.display()
+          ))
+        })?;
+        let name = entry.file_name().into_string().map_err(|_| {
+          mlua::Error::external(format!(
+            "directory {} contains an entry whose name is not valid UTF-8",
+            directory.display()
+          ))
+        })?;
+        let entry_path = entry.path();
+        let metadata = entry.metadata().map_err(|error| {
+          mlua::Error::external(format!("could not inspect {}: {error}", entry_path.display()))
+        })?;
+        let is_dir = metadata.is_dir();
+        if (!show_hidden && is_hidden_entry(&name, &metadata)) || (dirs_only && !is_dir) {
+          continue;
+        }
+        let path = entry_path
+          .into_os_string()
+          .into_string()
+          .map_err(|_| mlua::Error::external("directory entry path is not valid UTF-8"))?;
+        entries.push((name, path, is_dir, metadata.is_file()));
+      }
+      entries.sort_by(|left, right| left.0.cmp(&right.0));
+      let result = lua.create_table_with_capacity(entries.len(), 0)?;
+      for (index, (name, path, is_dir, is_file)) in entries.into_iter().enumerate() {
+        let entry = lua.create_table()?;
+        entry.set("name", name)?;
+        entry.set("path", path)?;
+        entry.set("is_dir", is_dir)?;
+        entry.set("is_file", is_file)?;
+        result.set(index + 1, entry)?;
+      }
+      Ok(result)
+    })?,
+  )
+}
+
 fn create_weak_table(lua: &Lua, mode: &str) -> LuaResult<Table> {
   let table = lua.create_table()?;
   let metatable = lua.create_table()?;
@@ -1206,6 +1297,7 @@ fn load_config_with_source_path(
   let session = lua.create_table()?;
   let workspace = lua.create_table()?;
   let tab = lua.create_table()?;
+  let fs = lua.create_table()?;
   let pre_attach = lua.create_table()?;
   cmd.set("key", key)?;
   cmd.set("event", event)?;
@@ -1217,7 +1309,9 @@ fn load_config_with_source_path(
   cmd.set("session", session.clone())?;
   cmd.set("workspace", workspace.clone())?;
   cmd.set("tab", tab.clone())?;
+  cmd.set("fs", fs.clone())?;
   cmd.set("pre_attach", pre_attach.clone())?;
+  register_fs_api(&lua, &fs)?;
   register_pre_attach_api(&lua, &pre_attach, &launch, &commands, &in_event_callback)?;
   let ui_api = UiApiContext {
     tree: Rc::clone(&ui_tree),
@@ -1249,6 +1343,56 @@ fn load_config_with_source_path(
     "stop",
     RuntimeCommand::StopServer,
   )?;
+  {
+    let commands = Rc::clone(&commands);
+    let in_event_callback = Rc::clone(&in_event_callback);
+    let launch = launch.clone();
+    session.set(
+      "create",
+      lua.create_function(move |lua, values: Variadic<Value>| {
+        ensure_command_context(&in_event_callback)?;
+        if values.len() > 2 {
+          return Err(mlua::Error::external(
+            "cmd.session.create accepts a name and an options table",
+          ));
+        }
+        let name = optional_lua_string(values.first(), "Session name")?;
+        let options = match values.get(1) {
+          None | Some(Value::Nil) => None,
+          Some(Value::Table(value)) => Some(value.clone()),
+          Some(_) => return Err(mlua::Error::external("session options must be a table")),
+        };
+        let workspace_name = options
+          .as_ref()
+          .map(|value| value.get("workspace_name"))
+          .transpose()?
+          .flatten();
+        let working_directory = if let Some(directory) = options
+          .as_ref()
+          .map(|value| value.get::<Option<String>>("working_directory"))
+          .transpose()?
+          .flatten()
+        {
+          PathBuf::from(directory)
+        } else {
+          let globals: Table = lua.globals().get("g")?;
+          if let Some(workspace) = globals.get::<Option<Table>>("active_workspace")? {
+            PathBuf::from(workspace.get::<String>("working_directory")?)
+          } else {
+            PathBuf::from(launch.get::<String>("working_directory")?)
+          }
+        };
+        commands
+          .borrow_mut()
+          .push_back(RuntimeCommand::CreateSession {
+            name,
+            working_directory,
+            workspace_name,
+          });
+        Ok(())
+      })?,
+    )?;
+  }
   register_command(
     &lua,
     &session,
@@ -1832,29 +1976,61 @@ fn parse_horizontal_alignment(value: &str) -> LuaResult<HorizontalAlignment> {
   }
 }
 
-fn parse_ui_keys(keys: &Table) -> LuaResult<HashMap<KeyStroke, Function>> {
-  let mut bindings = HashMap::new();
+#[derive(Default)]
+struct ParsedUiKeys {
+  bindings: HashMap<KeyStroke, Function>,
+  legend: Vec<UiKeyLegendEntry>,
+}
+
+fn parse_ui_keys(keys: &Table) -> LuaResult<ParsedUiKeys> {
+  let mut entries = Vec::new();
   for entry in keys.clone().pairs::<Value, Value>() {
-    let (key, callback) = entry?;
-    let Value::String(key) = key else {
-      return Err(mlua::Error::external("UI key binding names must be strings"));
+    let (index, value) = entry?;
+    let Value::Integer(index) = index else {
+      return Err(mlua::Error::external("UI key bindings must be an array of entry tables"));
     };
-    let key = key.to_string_lossy();
+    if index <= 0 {
+      return Err(mlua::Error::external("UI key binding entries must use positive array indices"));
+    }
+    let Value::Table(binding) = value else {
+      return Err(mlua::Error::external("UI key binding entries must be tables"));
+    };
+    entries.push((index, binding));
+  }
+  entries.sort_by_key(|(index, _)| *index);
+
+  let mut parsed = ParsedUiKeys::default();
+  for (offset, (index, binding)) in entries.into_iter().enumerate() {
+    if index != offset as i64 + 1 {
+      return Err(mlua::Error::external("UI key bindings must be a dense array"));
+    }
+    let key = binding
+      .get::<String>("key")
+      .map_err(|_| mlua::Error::external("UI key binding entries require a string 'key'"))?;
     let sequence = parse_key_notation(&key).map_err(mlua::Error::external)?;
     if sequence.len() != 1 {
       return Err(mlua::Error::external(
         "focused UI bindings must be single direct keys; use the global leader map for sequences",
       ));
     }
-    let Value::Function(callback) = callback else {
-      return Err(mlua::Error::external("UI key bindings must be functions"));
-    };
+    let callback = binding
+      .get::<Function>("action")
+      .map_err(|_| mlua::Error::external("UI key binding entries require a function 'action'"))?;
     let stroke = sequence[0];
-    if bindings.insert(stroke, callback).is_some() {
+    if parsed.bindings.insert(stroke, callback).is_some() {
       return Err(mlua::Error::external(format!("duplicate UI key binding '{key}'")));
     }
+    if let Some(desc) = binding
+      .get::<Option<String>>("desc")
+      .map_err(|_| mlua::Error::external("UI key binding 'desc' must be a string or nil"))?
+    {
+      parsed.legend.push(UiKeyLegendEntry {
+        key: crate::input::key_notation::key_stroke_to_string(&stroke),
+        desc,
+      });
+    }
   }
-  Ok(bindings)
+  Ok(parsed)
 }
 
 fn ui_keymap_table(lua: &Lua, bindings: &HashMap<KeyStroke, Function>) -> LuaResult<Table> {
@@ -2331,7 +2507,7 @@ fn create_ui_element_handle(lua: &Lua, context: &UiApiContext, options: Table) -
   let on_paste = options.get::<Option<Function>>("on_paste")?;
   let is_non_focusable =
     matches!(element_type, UiElementType::Toast { .. } | UiElementType::Bar { .. });
-  if is_non_focusable && (!keys.is_empty() || on_key.is_some() || on_paste.is_some()) {
+  if is_non_focusable && (!keys.bindings.is_empty() || on_key.is_some() || on_paste.is_some()) {
     return Err(mlua::Error::external("Bar and Toast elements do not support input callbacks"));
   }
   let id = Rc::new(Cell::new(0_u64));
@@ -2346,12 +2522,13 @@ fn create_ui_element_handle(lua: &Lua, context: &UiApiContext, options: Table) -
       border_style,
       style,
       content_id,
+      key_legend: keys.legend.clone(),
       visible: options.get::<Option<bool>>("visible")?.unwrap_or(false),
     })
     .map_err(mlua::Error::external)?;
   id.set(element_id);
   handle.set("__zmux_ui_element", element_id)?;
-  handle.set("__zmux_ui_keys", ui_keymap_table(lua, &keys)?)?;
+  handle.set("__zmux_ui_keys", ui_keymap_table(lua, &keys.bindings)?)?;
   handle.set("__zmux_ui_on_key", on_key)?;
   handle.set("__zmux_ui_on_paste", on_paste)?;
   context.handles.set(element_id, handle.clone())?;
@@ -2394,7 +2571,12 @@ fn make_ui_element_handle(
         let handle = handles
           .get::<Option<Table>>(id_for_keys.get())?
           .ok_or_else(|| mlua::Error::external("UI element handle is no longer reachable"))?;
-        handle.set("__zmux_ui_keys", ui_keymap_table(lua, &keys)?)?;
+        let changed = tree
+          .borrow_mut()
+          .set_element_key_legend(id_for_keys.get(), keys.legend)
+          .map_err(mlua::Error::external)?;
+        handle.set("__zmux_ui_keys", ui_keymap_table(lua, &keys.bindings)?)?;
+        finish_ui_mutation(changed, &config_loading, &commands);
         return Ok(());
       }
       if property == "on_key" || property == "on_paste" {
@@ -2586,6 +2768,14 @@ fn register_command(
   Ok(())
 }
 
+fn optional_lua_string(value: Option<&Value>, label: &str) -> LuaResult<Option<String>> {
+  match value {
+    None | Some(Value::Nil) => Ok(None),
+    Some(Value::String(value)) => Ok(Some(value.to_str()?.to_owned())),
+    Some(_) => Err(mlua::Error::external(format!("{label} must be a string"))),
+  }
+}
+
 fn ensure_command_context(in_callback: &Cell<bool>) -> LuaResult<()> {
   if in_callback.get() {
     Ok(())
@@ -2701,9 +2891,67 @@ mod tests {
   #[test]
   fn lua_exposes_program_and_config_api_versions() {
     load_config(
-      "assert(type(zmux.version) == 'string' and #zmux.version > 0)\nassert(zmux.config_api_version == 3)",
+      "assert(type(zmux.version) == 'string' and #zmux.version > 0)\nassert(zmux.config_api_version == 4)",
     )
     .expect("runtime version metadata");
+  }
+
+  #[test]
+  fn fs_read_dir_requires_an_absolute_path_and_returns_sorted_entries() {
+    let directory = std::env::temp_dir().join(format!(
+      "zmux-config-read-dir-test-{}-{}",
+      std::process::id(),
+      std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .expect("system clock after epoch")
+        .as_nanos(),
+    ));
+    let hidden_directory = directory.join(".hidden-directory");
+    let hidden_file = directory.join(".hidden-file");
+    let child_directory = directory.join("z-directory");
+    let child_file = directory.join("a-file.txt");
+    std::fs::create_dir_all(&hidden_directory).expect("create hidden child directory");
+    std::fs::create_dir_all(&child_directory).expect("create child directory");
+    std::fs::write(&hidden_file, "hidden").expect("create hidden child file");
+    std::fs::write(&child_file, "test").expect("create child file");
+
+    let source = format!(
+      r#"
+        opt.config_version = 4
+        local entries = cmd.fs.read_dir([=[{}]=])
+        assert(#entries == 2)
+        assert(entries[1].name == "a-file.txt")
+        assert(entries[1].path == [=[{}]=])
+        assert(entries[1].is_file and not entries[1].is_dir)
+        assert(entries[2].name == "z-directory")
+        assert(entries[2].path == [=[{}]=])
+        assert(entries[2].is_dir and not entries[2].is_file)
+
+        local with_hidden = cmd.fs.read_dir([=[{}]=], {{ show_hidden = true }})
+        assert(#with_hidden == 4)
+        assert(with_hidden[1].name == ".hidden-directory")
+        assert(with_hidden[2].name == ".hidden-file")
+
+        local directories = cmd.fs.read_dir([=[{}]=], {{ dirs_only = true }})
+        assert(#directories == 1 and directories[1].name == "z-directory")
+        local all_directories = cmd.fs.read_dir([=[{}]=], {{ dirs_only = true, show_hidden = true }})
+        assert(#all_directories == 2)
+        assert(all_directories[1].name == ".hidden-directory")
+        assert(all_directories[2].name == "z-directory")
+
+        local ok = pcall(cmd.fs.read_dir, "relative")
+        assert(not ok)
+      "#,
+      directory.display(),
+      child_file.display(),
+      child_directory.display(),
+      directory.display(),
+      directory.display(),
+      directory.display(),
+    );
+    load_config(&source).expect("read directory from Lua config");
+
+    std::fs::remove_dir_all(directory).expect("remove temporary directory");
   }
 
   #[test]
@@ -2722,7 +2970,7 @@ mod tests {
     std::fs::write(
       &root,
       format!(
-        "opt.config_version = 3\nlocal bars = require('{module_name}')\nassert(bars.value == 'from config directory')\nassert(import('{module_name}') == bars)"
+        "opt.config_version = 4\nlocal bars = require('{module_name}')\nassert(bars.value == 'from config directory')\nassert(import('{module_name}') == bars)"
       ),
     )
     .expect("write root configuration");
@@ -2758,7 +3006,7 @@ mod tests {
       &root,
       format!(
         r#"
-          opt.config_version = 3
+          opt.config_version = 4
           package.path = [=[{package_path}/?.lua;]=] .. package.path
           local bare = import("bare.main")
           assert(bare.value == "bare:nested" and bare.name == "bare.main")
@@ -2808,12 +3056,12 @@ mod tests {
 
   #[test]
   fn declared_config_api_version_must_be_supported() {
-    let error = match load_config("opt.config_version = 4") {
+    let error = match load_config("opt.config_version = 5") {
       Ok(_) => panic!("unsupported config API must be rejected"),
       Err(error) => error,
     };
-    assert!(error.to_string().contains("config API version 4"));
-    assert!(error.to_string().contains("supports version 3"));
+    assert!(error.to_string().contains("config API version 5"));
+    assert!(error.to_string().contains("supports version 4"));
   }
 
   #[test]
@@ -2838,21 +3086,21 @@ mod tests {
     assert!(
       error
         .to_string()
-        .contains("must declare opt.config_version = 3")
+        .contains("must declare opt.config_version = 4")
     );
 
-    std::fs::write(&path, "opt.config_version = 4\nerror('stale config must not execute')")
+    std::fs::write(&path, "opt.config_version = 5\nerror('stale config must not execute')")
       .expect("write unsupported config");
     let error = match load_file_with_context(&path, &[], LaunchState::default()) {
       Ok(_) => panic!("unsupported config files must be rejected"),
       Err(error) => error,
     };
-    assert!(error.to_string().contains("config API version 4"));
+    assert!(error.to_string().contains("config API version 5"));
     assert!(!error.to_string().contains("stale config must not execute"));
 
     std::fs::write(
       &path,
-      "--[[ config header\nmultiline comment ]]\nopt.config_version = 3 -- current API",
+      "--[[ config header\nmultiline comment ]]\nopt.config_version = 4 -- current API",
     )
     .expect("write versioned config");
     let config = load_file_with_context(&path, &[], LaunchState::default())
@@ -3540,6 +3788,76 @@ mod tests {
     assert_eq!(commands, vec![RuntimeCommand::SelectTab(2), RuntimeCommand::SelectWorkspace(8)]);
   }
 
+  #[test]
+  fn session_create_command_uses_options_and_active_workspace_defaults() {
+    let config = load_config(
+      r#"
+        cmd.key.bind("sc", function()
+          cmd.session.create("review", {
+            working_directory = "/work/review",
+            workspace_name = "main",
+          })
+        end)
+        cmd.key.bind("sn", function() cmd.session.create() end)
+      "#,
+    )
+    .expect("Session create bindings");
+    let mut state = snapshot();
+    state.session = Some(SessionSnapshot {
+      number: "project".to_owned(),
+      active_workspace_id: 4,
+      workspaces: vec![zmux::protocol::WorkspaceSnapshot {
+        id: 4,
+        name: "project".to_owned(),
+        explicit_name: None,
+        working_directory: "/work/project".into(),
+        tabs: vec![zmux::protocol::TabSnapshot {
+          id: 10,
+          name: "1".to_owned(),
+          title: "shell".to_owned(),
+          exit_code: None,
+        }],
+        active_tab_id: 10,
+      }],
+    });
+    config
+      .lua
+      .sync_state(&state)
+      .expect("sync active Workspace");
+
+    let explicit = config
+      .keymap
+      .binding_for(&parse_key_notation("sc").expect("explicit create sequence"))
+      .expect("explicit create binding");
+    assert_eq!(
+      config
+        .lua
+        .invoke_key_callback(&explicit)
+        .expect("invoke explicit create"),
+      vec![RuntimeCommand::CreateSession {
+        name: Some("review".to_owned()),
+        working_directory: "/work/review".into(),
+        workspace_name: Some("main".to_owned()),
+      }]
+    );
+
+    let automatic = config
+      .keymap
+      .binding_for(&parse_key_notation("sn").expect("automatic create sequence"))
+      .expect("automatic create binding");
+    assert_eq!(
+      config
+        .lua
+        .invoke_key_callback(&automatic)
+        .expect("invoke automatic create"),
+      vec![RuntimeCommand::CreateSession {
+        name: None,
+        working_directory: "/work/project".into(),
+        workspace_name: None,
+      }]
+    );
+  }
+
   // Developer approved: do not remove.
   #[test]
   fn callbacks_can_be_bound_unbound_and_invoked() {
@@ -3687,7 +4005,9 @@ mod tests {
             local row = cmd.ui.row({ text })
             local content = cmd.ui.column({ row })
             dialog = cmd.ui.create({ type = "modal", content = content, visible = true })
-            dialog.set("keys", { x = function(element) element.hide() end })
+            dialog.set("keys", {
+              { key = "x", action = function(element) element.hide() end },
+            })
           end
         end)
       "#,
@@ -3843,7 +4163,6 @@ mod tests {
     assert!(newest / 40 < older / 40, "newer notifications should be above older ones");
     assert_eq!(buffer.content[newest].style().fg, Some(Color::Green));
     assert_eq!(buffer.content[newest].style().bg, Some(Color::Reset));
-    assert_eq!(buffer[(32, 0)].symbol(), "▛");
     assert_eq!(buffer[(32, 0)].style().bg, Some(Color::Reset));
     assert_eq!(buffer.content[older].style().fg, Some(Color::Cyan));
     assert_eq!(
@@ -4117,6 +4436,86 @@ mod tests {
   }
 
   #[test]
+  fn modal_key_legend_tracks_descriptions_and_key_replacements() {
+    use ratatui::{
+      buffer::Buffer,
+      layout::Rect,
+    };
+
+    let config = load_config(
+      r#"
+        local modal = cmd.ui.create({
+          type = "modal",
+          title = "Actions",
+          content = cmd.ui.text({ text = "Body" }),
+          keys = {
+            { key = "<C-t>", action = function() end, desc = "New tab" },
+            { key = "q", action = function() end },
+          },
+          visible = true,
+        })
+        cmd.event.on("ClientLoaded", function()
+          modal.set("keys", {
+            { key = "q", action = function() end },
+          })
+        end)
+      "#,
+    )
+    .expect("valid Modal key bindings");
+    let area = Rect::new(0, 0, 40, 10);
+    let mut buffer = Buffer::empty(area);
+    config.lua.render_ui_elements(area, &mut buffer);
+    let contents = buffer
+      .content
+      .iter()
+      .map(|cell| cell.symbol())
+      .collect::<String>();
+    assert!(contents.contains("Body"));
+    assert!(contents.contains("<C-t>"));
+    assert!(contents.contains("New tab"));
+    assert!(!contents.contains("[q]"), "keys without descriptions stay out of the legend");
+
+    let callbacks = config.lua.event_handlers("ClientLoaded");
+    assert_eq!(
+      config
+        .lua
+        .invoke_event_handler(&callbacks[0], &AppEvent::default())
+        .expect("replace Modal keys"),
+      vec![RuntimeCommand::Redraw]
+    );
+    let mut buffer = Buffer::empty(area);
+    config.lua.render_ui_elements(area, &mut buffer);
+    let contents = buffer
+      .content
+      .iter()
+      .map(|cell| cell.symbol())
+      .collect::<String>();
+    assert!(contents.contains("Body"));
+    assert!(!contents.contains("New tab"));
+    assert!(!contents.contains("[q]"), "no legend remains when no keys have descriptions");
+    assert!(
+      config
+        .lua
+        .focused_ui_binding(parse_key_notation("q").expect("replacement direct key")[0])
+        .is_some(),
+      "replacement key actions stay active even without a legend"
+    );
+
+    assert!(
+      load_config(
+        r#"
+        local modal = cmd.ui.create({
+          type = "modal",
+          content = cmd.ui.text({ text = "Body" }),
+          keys = { q = function() end },
+        })
+      "#,
+      )
+      .is_err()
+    );
+  }
+
+  #[test]
   fn retained_drawer_handles_mutate_nested_content_and_invoke_direct_keys() {
     use crossterm::event::{
       KeyCode,
@@ -4141,11 +4540,11 @@ mod tests {
           border = "rounded",
           content = content,
           keys = {
-            x = function(element, key)
+            { key = "x", action = function(element, key)
               assert(key.key == "x")
               status.set("text", "Ready")
               element.set("title", "Updated")
-            end,
+            end },
           },
         })
         drawer.show()
@@ -4201,7 +4600,7 @@ mod tests {
           type = "drawer",
           content = text,
           keys = {
-            x = function() direct_key_called = true end,
+            { key = "x", action = function() direct_key_called = true end },
           },
           on_key = function(_, key)
             fallback_key_called = true

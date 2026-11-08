@@ -2806,6 +2806,15 @@ fn execute_runtime_commands(
       RuntimeCommand::SwitchSession(name) => {
         send_tracked_request(context, &mut effects, ClientRequest::SwitchSession(name))?
       }
+      RuntimeCommand::CreateSession {
+        name,
+        working_directory,
+        workspace_name,
+      } => send_tracked_request(context, &mut effects, ClientRequest::CreateSession {
+        name,
+        working_directory,
+        workspace_name,
+      })?,
       RuntimeCommand::StopServer => {
         send_tracked_request(context, &mut effects, ClientRequest::StopServer)?;
         effects.quit = true;
@@ -3515,12 +3524,12 @@ mod tests {
           type = "drawer",
           content = cmd.ui.column({ label }),
           keys = {
-            x = function(_, key)
+            { key = "x", action = function(_, key)
               assert(key.key == "x")
               label.set("text", "Changed")
-            end,
-            a = function() cmd.tab.close() end,
-            n = function() end,
+            end },
+            { key = "a", action = function() cmd.tab.close() end },
+            { key = "n", action = function() end },
           },
         })
         drawer.show()

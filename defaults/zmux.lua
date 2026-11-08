@@ -1,6 +1,6 @@
 -- Built-in configuration. LuaLS types come from lua/zmux.lua.
 --
-opt.config_version = 3
+opt.config_version = 4
 -- The cursor shape used while the PTY is focused: "block", "underline", or
 -- "bar".
 opt.cursor_shape = "block"
@@ -245,9 +245,9 @@ local drawer = ui.create({
 	border = "quadrant_inside",
 	content = ui.column({ message }),
 	keys = {
-		q = function(element)
+		{ key = "q", action = function(element)
 			element.hide()
-		end,
+		end },
 	},
 })
 

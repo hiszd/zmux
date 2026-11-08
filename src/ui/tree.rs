@@ -238,6 +238,12 @@ pub(crate) struct UiNode {
   lua_handle_alive: bool,
 }
 
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct UiKeyLegendEntry {
+  pub key: String,
+  pub desc: String,
+}
+
 pub(crate) struct UiElementOptions {
   pub element_type: UiElementType,
   pub title: String,
@@ -245,6 +251,7 @@ pub(crate) struct UiElementOptions {
   pub border_style: StyleSource,
   pub style: StyleSource,
   pub content_id: u64,
+  pub key_legend: Vec<UiKeyLegendEntry>,
   pub visible: bool,
 }
 
@@ -257,6 +264,7 @@ pub(crate) struct UiElement {
   pub border_style: StyleSource,
   pub style: StyleSource,
   pub content_id: u64,
+  pub key_legend: Vec<UiKeyLegendEntry>,
   pub visible: bool,
   previous_focus: Option<u64>,
   toast_deadline: Option<std::time::Instant>,
@@ -456,6 +464,7 @@ impl UiTree {
       border_style: options.border_style,
       style: options.style,
       content_id: options.content_id,
+      key_legend: options.key_legend,
       visible: options.visible,
       previous_focus,
       toast_deadline,
@@ -1105,6 +1114,22 @@ impl UiTree {
     self.layout_dirty = true;
   }
 
+  pub(crate) fn set_element_key_legend(
+    &mut self,
+    id: u64,
+    key_legend: Vec<UiKeyLegendEntry>,
+  ) -> Result<bool, String> {
+    let element = self
+      .element_mut(id)
+      .ok_or_else(|| "UI element handle is no longer valid".to_owned())?;
+    if element.key_legend == key_legend {
+      return Ok(false);
+    }
+    element.key_legend = key_legend;
+    self.layout_dirty = true;
+    Ok(true)
+  }
+
   pub(crate) fn set_element_property(
     &mut self,
     id: u64,
@@ -1539,6 +1564,7 @@ impl UiTree {
         .get(&element.content_id)
         .copied()
         .unwrap_or_else(|| block.inner(element_area));
+      let key_legend_area = block.inner(element_area);
       Clear.render(element_area, buffer);
       if matches!(element.element_type, UiElementType::Toast { .. }) {
         for y in element_area.y..element_area.y.saturating_add(element_area.height) {
@@ -1549,6 +1575,19 @@ impl UiTree {
       }
       block.render(element_area, buffer);
       self.render_node(element.content_id, content_area, toast_style, styles, buffer);
+      if matches!(element.element_type, UiElementType::Modal { .. })
+        && !element.key_legend.is_empty()
+        && key_legend_area.height > 0
+      {
+        let legend = format_key_legend(&element.key_legend);
+        let legend_y = key_legend_area.y + key_legend_area.height - 1;
+        draw_text(
+          buffer,
+          Rect::new(key_legend_area.x, legend_y, key_legend_area.width, 1),
+          &legend,
+          styles.resolve("Modal.Footer"),
+        );
+      }
     }
   }
 
@@ -1570,12 +1609,13 @@ impl UiTree {
           element.content_id,
           element.border,
           element.title.clone(),
+          element.key_legend.clone(),
         )
       })
       .collect();
     let mut top_right_offsets = HashMap::new();
     let mut top_right_height = 0_u16;
-    for (id, element_type, content_id, border, _) in visible.iter().rev() {
+    for (id, element_type, content_id, border, _, _) in visible.iter().rev() {
       if matches!(element_type, UiElementType::Toast {
         position: ToastPosition::TopRight,
         ..
@@ -1590,13 +1630,28 @@ impl UiTree {
       }
     }
 
-    for (id, element_type, content_id, border, title) in visible {
+    for (id, element_type, content_id, border, title, key_legend) in visible {
       let intrinsic = self.intrinsic_size(content_id).unwrap_or_default();
       let border_x = border.horizontal_inset();
       let border_y = border.horizontal_inset();
       let title_width = UnicodeWidthStr::width(title.as_str()).min(usize::from(u16::MAX)) as u16;
-      let auto_width = intrinsic.width.max(title_width).saturating_add(border_x);
-      let auto_height = intrinsic.height.saturating_add(border_y);
+      let has_key_legend =
+        matches!(element_type, UiElementType::Modal { .. }) && !key_legend.is_empty();
+      let legend_width = if has_key_legend {
+        UnicodeWidthStr::width(format_key_legend(&key_legend).as_str()).min(usize::from(u16::MAX))
+          as u16
+      } else {
+        0
+      };
+      let auto_width = intrinsic
+        .width
+        .max(title_width)
+        .max(legend_width)
+        .saturating_add(border_x);
+      let auto_height = intrinsic
+        .height
+        .saturating_add(border_y)
+        .saturating_add(u16::from(has_key_legend));
       let element_area = match element_type {
         UiElementType::Bar { .. } => continue,
         UiElementType::Drawer { side, width } => {
@@ -1684,11 +1739,14 @@ impl UiTree {
         }
       };
       self.element_rects.insert(id, element_area);
-      let content_area = if border == DrawerBorder::None {
+      let mut content_area = if border == DrawerBorder::None {
         element_area
       } else {
         Block::default().borders(Borders::ALL).inner(element_area)
       };
+      if has_key_legend && content_area.height > 0 {
+        content_area.height -= 1;
+      }
       self.layout_node(content_id, content_area);
     }
     self.layout_area = Some(area);
@@ -1843,6 +1901,14 @@ pub(crate) enum UiElementValue {
   Title(String),
   Border(DrawerBorder),
   Style(StyleSource),
+}
+
+fn format_key_legend(entries: &[UiKeyLegendEntry]) -> String {
+  entries
+    .iter()
+    .map(|entry| format!("[{}] {}", entry.key, entry.desc))
+    .collect::<Vec<_>>()
+    .join("  ")
 }
 
 fn resolve_size(size: UiSize, intrinsic: u16, available: u16) -> u16 {

@@ -439,6 +439,7 @@ impl ServerState {
               &shell,
               &environment,
               viewport,
+              None,
             )
             .map(|name| AdminResponse::SessionReady {
               name,
@@ -497,6 +498,7 @@ impl ServerState {
           &hello.shell,
           &hello.environment,
           hello.viewport,
+          None,
         ) {
           Ok(session_name) => session_name,
           Err(error) => {
@@ -519,6 +521,7 @@ impl ServerState {
         &hello.shell,
         &hello.environment,
         hello.viewport,
+        None,
       ) {
         Ok(name) => name,
         Err(error) => {
@@ -570,6 +573,7 @@ impl ServerState {
     shell: &std::path::Path,
     environment: &[(String, String)],
     size: Viewport,
+    workspace_name: Option<String>,
   ) -> Result<String, Box<dyn std::error::Error>> {
     if name.contains(':') {
       return Err("names must not contain ':'".into());
@@ -578,6 +582,18 @@ impl ServerState {
       return Err(
         format!("working directory does not exist: {}", working_directory.display()).into(),
       );
+    }
+    let name = if name.is_empty() {
+      self.next_session_name()
+    } else {
+      name
+    };
+    if self
+      .sessions
+      .iter()
+      .any(|session| session.model.name().get() == name)
+    {
+      return Err(format!("Session {name} already exists").into());
     }
     let workspace_id = WorkspaceId::new(self.allocate_workspace_id()?);
     let tab_id = TabId::new(self.allocate_tab_id()?);
@@ -592,20 +608,9 @@ impl ServerState {
       self.pty_events.clone(),
       self.trace.clone(),
     )?;
-    let mut workspace = Workspace::new(workspace_id, working_directory.to_path_buf(), None);
+    let mut workspace =
+      Workspace::new(workspace_id, working_directory.to_path_buf(), workspace_name);
     workspace.add_tab(tab_id);
-    let name = if name.is_empty() {
-      self.next_session_name()
-    } else {
-      name
-    };
-    if self
-      .sessions
-      .iter()
-      .any(|session| session.model.name().get() == name)
-    {
-      return Err(format!("Session {name} already exists").into());
-    }
     let model = Session::try_new(SessionName::new(name.clone()), workspace)?;
     let title = pane
       .foreground_process_name()
@@ -644,6 +649,7 @@ impl ServerState {
     let session_name = connection.session_name.clone();
     let request_label = match &request {
       ClientRequest::SelectTab(_) => "select-tab",
+      ClientRequest::CreateSession { .. } => "create-session",
       _ => "other",
     };
     let request_started = Instant::now();
@@ -664,6 +670,13 @@ impl ServerState {
         Ok(())
       }
       ClientRequest::SwitchSession(name) => self.switch_client_session(client_id, &name),
+      ClientRequest::CreateSession {
+        name,
+        working_directory,
+        workspace_name,
+      } => {
+        self.create_and_switch_client_session(client_id, name, working_directory, workspace_name)
+      }
       ClientRequest::Resize(viewport) => {
         if let Some(connection) = self.clients.get_mut(&client_id) {
           connection.viewport = sanitize_viewport(viewport);
@@ -974,6 +987,42 @@ impl ServerState {
         tabs: session.tabs.len(),
       })
       .collect()
+  }
+
+  fn create_and_switch_client_session(
+    &mut self,
+    client_id: u64,
+    name: Option<String>,
+    working_directory: PathBuf,
+    workspace_name: Option<String>,
+  ) -> Result<(), String> {
+    if let Some(name) = &name {
+      Self::validate_name(name)?;
+    }
+    if let Some(name) = &workspace_name {
+      Self::validate_name(name)?;
+    }
+    let (shell, environment, viewport) = {
+      let connection = self
+        .clients
+        .get(&client_id)
+        .ok_or_else(|| "Client is no longer connected".to_owned())?;
+      let session = self
+        .session(&connection.session_name)
+        .ok_or_else(|| "Session no longer exists".to_owned())?;
+      (session.shell.executable.clone(), session.shell.environment.clone(), connection.viewport)
+    };
+    let name = self
+      .create_session(
+        name.unwrap_or_default(),
+        &working_directory,
+        &shell,
+        &environment,
+        viewport,
+        workspace_name,
+      )
+      .map_err(|error| error.to_string())?;
+    self.switch_client_session(client_id, &name)
   }
 
   fn switch_client_session(&mut self, client_id: u64, target: &str) -> Result<(), String> {
@@ -1678,6 +1727,74 @@ mod tests {
     .expect("stop Server");
     assert_server_stopping(&mut client);
     drop(client);
+    server.join().expect("Server stops cleanly");
+  }
+
+  #[test]
+  fn creating_a_session_switches_only_the_requesting_client() {
+    let endpoint = Endpoint::try_new(Some(&format!("create-session-test-{}", std::process::id())))
+      .expect("test endpoint");
+    let server_endpoint = endpoint.clone();
+    let server = thread::spawn(move || run(server_endpoint).expect("server loop"));
+    let (mut first, _, _) = connect_test_client(&endpoint, None, Viewport {
+      rows: 24,
+      columns: 80,
+    });
+    let (mut second, _, _) = connect_test_client(&endpoint, Some("1".to_owned()), Viewport {
+      rows: 24,
+      columns: 80,
+    });
+    let working_directory = std::env::current_dir().expect("current directory");
+
+    write_frame(&mut first, &ClientMessage::Request {
+      id: 1,
+      request: ClientRequest::CreateSession {
+        name: Some("review".to_owned()),
+        working_directory: working_directory.clone(),
+        workspace_name: Some("main".to_owned()),
+      },
+    })
+    .expect("create and switch Session");
+    let created = read_state_with_session_name(&mut first, "review");
+    assert_eq!(created.workspaces[0].name, "main");
+    assert_eq!(created.workspaces[0].working_directory, working_directory);
+    assert_eq!(read_state_with_session_name(&mut second, "1").number, "1");
+
+    write_frame(&mut first, &ClientMessage::Request {
+      id: 2,
+      request: ClientRequest::CreateSession {
+        name: Some("review".to_owned()),
+        working_directory: std::env::current_dir().expect("current directory"),
+        workspace_name: None,
+      },
+    })
+    .expect("attempt duplicate Session creation");
+    loop {
+      match read_frame::<_, ServerMessage>(&mut first).expect("read duplicate creation reply") {
+        ServerMessage::Reply {
+          id: 2,
+          result: Err(error),
+        } => {
+          assert!(error.contains("already exists"));
+          break;
+        }
+        ServerMessage::Reply { .. }
+        | ServerMessage::StateChanged { .. }
+        | ServerMessage::TerminalOutput { .. }
+        | ServerMessage::TerminalChanged(_) => {}
+        message => panic!("unexpected duplicate creation response: {message:?}"),
+      }
+    }
+
+    write_frame(&mut first, &ClientMessage::Request {
+      id: 3,
+      request: ClientRequest::StopServer,
+    })
+    .expect("stop Server");
+    assert_server_stopping(&mut first);
+    assert_server_stopping(&mut second);
+    drop(first);
+    drop(second);
     server.join().expect("Server stops cleanly");
   }
 
@@ -2473,17 +2590,9 @@ impl ServerState {
               rows: 24,
               columns: 80,
             },
+            workspace_name,
           )
-          .map(|session| {
-            if let Some(workspace_name) = workspace_name
-              && let Some(workspace) = self
-                .session_mut(&session)
-                .and_then(|value| value.model.active_workspace_mut())
-            {
-              workspace.set_name(Some(workspace_name));
-            }
-            HeadlessResult::Accepted
-          })
+          .map(|_| HeadlessResult::Accepted)
           .map_err(|error| error.to_string())
       }
       HeadlessRequest::SessionRename { id, name } => self.headless_rename_session(id, name),
