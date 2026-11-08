@@ -126,13 +126,18 @@
 ---@alias ZmuxHorizontalAlignment "left"|"center"|"right"
 ---@alias ZmuxUiElementProperty "side"|"width"|"height"|"x"|"y"|"position"|"duration"|"title"|"border"|"border_style"|"style"|"visible"|"content"|"keys"|"on_key"|"on_paste"
 ---@alias ZmuxStyleSource ZmuxStyle|ZmuxStyleGroupReference
----@alias ZmuxUiElementPropertyValue ZmuxDrawerSide|ZmuxElementSize|integer|string|boolean|ZmuxDrawerBorder|ZmuxStyleSource|ZmuxUiNodeHandle|table<string, fun(element: ZmuxUiElementHandle, key: ZmuxUiKey)>|fun(element: ZmuxUiElementHandle, key: ZmuxUiKey)|fun(element: ZmuxUiElementHandle, text: string)
+---@alias ZmuxUiElementPropertyValue ZmuxDrawerSide|ZmuxElementSize|integer|string|boolean|ZmuxDrawerBorder|ZmuxStyleSource|ZmuxUiNodeHandle|ZmuxUiKeyBinding[]|fun(element: ZmuxUiElementHandle, key: ZmuxUiKey)|fun(element: ZmuxUiElementHandle, text: string)
 ---@alias ZmuxDrawerProperty ZmuxUiElementProperty
 ---@alias ZmuxDrawerPropertyValue ZmuxUiElementPropertyValue
 ---@alias ZmuxTextProperty "text"|"style"
 ---@alias ZmuxLayoutProperty "children"
 ---@alias ZmuxSlicesProperty "slices"|"items"
 ---@alias ZmuxAlignProperty "content"|"horizontal"|"style"|"fill"
+
+---@class ZmuxUiKeyBinding
+---@field key string Neovim-notation single key for this binding.
+---@field action fun(element: ZmuxUiElementHandle, key: ZmuxUiKey) Callback invoked when the key is pressed.
+---@field desc? string Optional description; Modal elements display described bindings in a bottom legend.
 
 ---@class ZmuxUiKey
 ---@field key string Neovim-notation key that triggered the binding.
@@ -202,7 +207,7 @@
 ---@field border? ZmuxDrawerBorder Ratatui border preset. Defaults to "plain".
 ---@field border_style? ZmuxStyleSource Border style group or style table.
 ---@field content ZmuxUiNodeHandle Nested content tree.
----@field keys? table<string, fun(element: ZmuxUiElementHandle, key: ZmuxUiKey)> Direct bindings active while this element is focused.
+---@field keys? ZmuxUiKeyBinding[] Direct single-key bindings active while this element is focused.
 ---@field on_key? fun(element: ZmuxUiElementHandle, key: ZmuxUiKey) Fallback for focused key events without a direct binding.
 ---@field on_paste? fun(element: ZmuxUiElementHandle, text: string) Handle a whole pasted text payload while focused.
 ---@field visible? boolean Initial visibility. Defaults to false.
@@ -215,7 +220,7 @@
 ---@field border? ZmuxDrawerBorder Ratatui border preset. Defaults to "plain".
 ---@field border_style? ZmuxStyleSource Border style group or style table.
 ---@field content ZmuxUiNodeHandle Nested content tree.
----@field keys? table<string, fun(element: ZmuxUiElementHandle, key: ZmuxUiKey)> Direct bindings; modal input is captured, and unhandled Escape dismisses it by default.
+---@field keys? ZmuxUiKeyBinding[] Direct bindings; described keys appear in a bottom legend. Modal input is captured, and unhandled Escape dismisses it by default.
 ---@field on_key? fun(element: ZmuxUiElementHandle, key: ZmuxUiKey) Fallback for focused key events without a direct binding.
 ---@field on_paste? fun(element: ZmuxUiElementHandle, text: string) Handle a whole pasted text payload while focused.
 ---@field visible? boolean Initial visibility. Defaults to false.
@@ -230,7 +235,7 @@
 ---@field border? ZmuxDrawerBorder Ratatui border preset. Defaults to "plain".
 ---@field border_style? ZmuxStyleSource Border style group or style table.
 ---@field content ZmuxUiNodeHandle Nested content tree.
----@field keys? table<string, fun(element: ZmuxUiElementHandle, key: ZmuxUiKey)> Direct bindings; popover input is captured, and unhandled Escape dismisses it by default.
+---@field keys? ZmuxUiKeyBinding[] Direct single-key bindings; popover input is captured, and unhandled Escape dismisses it by default.
 ---@field on_key? fun(element: ZmuxUiElementHandle, key: ZmuxUiKey) Fallback for focused key events without a direct binding.
 ---@field on_paste? fun(element: ZmuxUiElementHandle, text: string) Handle a whole pasted text payload while focused.
 ---@field visible? boolean Initial visibility. Defaults to false.
@@ -242,7 +247,7 @@
 ---@field border? ZmuxDrawerBorder Ratatui border preset. Defaults to "plain".
 ---@field border_style? ZmuxStyleSource Border style group or style table.
 ---@field content ZmuxUiNodeHandle Nested content tree.
----@field keys? table<string, fun(element: ZmuxUiElementHandle, key: ZmuxUiKey)> Direct bindings while focused.
+---@field keys? ZmuxUiKeyBinding[] Direct single-key bindings while focused.
 ---@field on_key? fun(element: ZmuxUiElementHandle, key: ZmuxUiKey) Fallback for focused key events without a direct binding.
 ---@field on_paste? fun(element: ZmuxUiElementHandle, text: string) Handle a whole pasted text payload while focused.
 ---@field visible? boolean Initial visibility. Defaults to false.
@@ -297,7 +302,25 @@
 ---@class ZmuxServerApi
 ---@field stop fun() Stop the Server and all Sessions.
 
+---@class ZmuxSessionCreateOptions
+---@field working_directory? string Initial Workspace directory; defaults to the active Workspace directory.
+---@field workspace_name? string Optional explicit name for the initial Workspace.
+
+---@class ZmuxFileSystemEntry
+---@field name string Entry name.
+---@field path string Absolute path to the entry.
+---@field is_dir boolean Whether the entry is a directory.
+---@field is_file boolean Whether the entry is a file.
+
+---@class ZmuxReadDirOptions
+---@field dirs_only? boolean Return only directories; defaults to false.
+---@field show_hidden? boolean Include hidden files and directories; defaults to false.
+
+---@class ZmuxFileSystemApi
+---@field read_dir fun(path: string, options?: ZmuxReadDirOptions): ZmuxFileSystemEntry[] List immediate entries in an absolute directory, sorted by name.
+
 ---@class ZmuxSessionApi
+---@field create fun(name?: string, options?: ZmuxSessionCreateOptions) Create a new Session and switch this Client to it; omitted names use the first available numeric name, and existing names are errors.
 ---@field kill fun() Kill the current Session.
 ---@field switch fun() Open the Session picker.
 ---@field select fun(name: string) Switch to an existing Session by name.
@@ -356,6 +379,7 @@
 ---@field session ZmuxSessionApi
 ---@field workspace ZmuxWorkspaceApi
 ---@field tab ZmuxTabApi
+---@field fs ZmuxFileSystemApi
 ---@field pre_attach ZmuxPreAttachApi Server-owned changes applied during `PreAttach` before Client attachment.
 
 ---@class ZmuxWhichOptions

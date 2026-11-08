@@ -33,6 +33,6 @@ Global key callbacks run without arguments. A focused UI Element's direct key ca
 - `cmd.key.bind(keys, callback, { desc = string })` adds/replaces a global binding during configuration loading.
 - `cmd.key.bind(keys, nil)` removes a global binding.
 - `desc` is optional and is used by the which-key overlay.
-- `cmd.ui.create({ type = "drawer", keys = { ... } })` registers direct single-key callbacks with that UI Element. Replacing its `keys` table replaces the full local map.
+- `cmd.ui.create({ type = "drawer", keys = { ... } })` registers an array of direct single-key entries shaped as `{ key = "x", action = function(element, key) ... end, desc = "..." }`. Replacing its `keys` array replaces the full local map. Modal Elements show a bottom legend for entries with `desc`; entries without a description remain active but are omitted from the legend.
 - Runtime commands called by a binding callback are queued and applied after that callback returns, just like commands requested by registered event callbacks.
 - `opt.sequence_timeout_ms` defaults to `700`; `opt.prefix_key` defaults to `<C-Space>`.

@@ -75,17 +75,27 @@ The Server starts automatically in the background and remains alive while Sessio
 - **Workspace**: collection of Tabs with a working directory. Its display name defaults to the directory basename, unless explicitly named. New Tabs start there; changing a shell's current directory does not change the Workspace directory.
 - **Tab**: exactly one PTY-backed terminal.
 
+A runtime config callback can create a new Session and switch the current Client to it with `cmd.session.create(name, options)`. Omit `name` to use the first available numeric name. A duplicate explicit name is an error. `options.working_directory` defaults to the active Workspace directory, and `options.workspace_name` optionally names the initial Workspace:
+
+```lua
+cmd.key.bind("sn", function()
+    cmd.session.create("review", { workspace_name = "main" })
+end, { desc = "Create a review session" })
+```
+
 There is no built-in Workspace Drawer. Workspace selection remains available through Lua-bound commands such as `cmd.workspace.next()` and `cmd.workspace.previous()`; custom navigation UI can be built with the configurable UI Elements. Shared PTYs use the largest attached Client pane dimensions; each Client renders the shared screen in its own viewport.
 
 Workspace creation and editing use a directory selector and optional name field. Tab moves to the name field; an omitted name receives the first unused numeric sibling name. The initial Workspace of a Session defaults to the launch directory basename. Creating a Workspace starts a Tab there and activates the Workspace. The sample config binds Workspace creation/editing and tab navigation; additional commands can be bound in `zmux.lua`.
 
 ## Lua configuration
 
-The default user configuration is `zmux/zmux.lua` under the platform's standard config directory: `$XDG_CONFIG_HOME` (or `~/.config`) on Linux and other Unix-like systems, `~/Library/Application Support` on macOS, or `%APPDATA%` on Windows. If that file is absent, zmux uses its built-in defaults; it does not search the current working directory. Set `ZMUX_CONFIG` to select an explicit file (for example, `ZMUX_CONFIG=./zmux.lua`). User config files must declare the supported config API version with `opt.config_version = 3` as the first executable statement (comments may precede it). The program checks this before executing the file; missing or unsupported versions and other load errors stop startup rather than silently falling back. Version 3 uses UpperCamelCase event names such as `TabSelected`, adds focused UI key and paste callbacks, and provides the embedded Lua picker default. When upgrading a version-2 config, change `opt.config_version` to `3`, convert snake_case event names to UpperCamelCase, rename `PreClient` to `PreAttach`, and replace `{ interrupt = true }` with `{ await = true }`. This API version changes when a breaking Lua config API change is introduced, while `zmux.version` reports the running program's release version. Run `zmux config init` to install LuaLS support files (`.luarc.json` and read-only `defs.lua`) and `zmux.lua.example` in the default config directory. All three support files are embedded in the zmux binary; no source checkout is needed. Init preserves existing support files. If `defs.lua` differs from the embedded definition, init asks before replacing it and saves the current version as `defs.old`; use `zmux config init --replace` to confirm non-interactively. Copy `zmux.lua.example` to `zmux.lua` to start customizing. Run `zmux config check` to validate the effective configuration (including `ZMUX_CONFIG`) without starting the Server. LuaLS support for this repository is configured in [`.luarc.json`](.luarc.json), with canonical definitions in [`lua/zmux.lua`](lua/zmux.lua).
+The default user configuration is `zmux/zmux.lua` under the platform's standard config directory: `$XDG_CONFIG_HOME` (or `~/.config`) on Linux and other Unix-like systems, `~/Library/Application Support` on macOS, or `%APPDATA%` on Windows. If that file is absent, zmux uses its built-in defaults; it does not search the current working directory. Set `ZMUX_CONFIG` to select an explicit file (for example, `ZMUX_CONFIG=./zmux.lua`). User config files must declare the supported config API version with `opt.config_version = 4` as the first executable statement (comments may precede it). The program checks this before executing the file; missing or unsupported versions and other load errors stop startup rather than silently falling back. Version 4 retains the UpperCamelCase events, focused UI key and paste callbacks, and embedded Lua picker introduced in version 3; UI Element `keys` now use arrays of `{ key, action, desc? }` entries. When upgrading a version-3 config, change `opt.config_version` to `4` and convert each UI Element `keys` lookup table into an array of `{ key = "...", action = function(element, key) ... end, desc = "..." }` entries. For a version-2 config, first change `opt.config_version` to `3`, convert snake_case event names to UpperCamelCase, rename `PreClient` to `PreAttach`, and replace `{ interrupt = true }` with `{ await = true }`, then apply the version-3-to-4 migration. This API version changes when a breaking Lua config API change is introduced, while `zmux.version` reports the running program's release version. Run `zmux config init` to install LuaLS configuration (`.luarc.json`) and `zmux.lua.example` in the default config directory. The read-only `defs.lua` and vendored Lua library sources (`vendor/*.lua`) are installed under the platform's data directory: `$XDG_DATA_HOME/zmux` (or `~/.local/share/zmux`) on Linux and other Unix-like systems, `~/Library/Application Support/zmux` on macOS, or `%LOCALAPPDATA%/zmux` on Windows. Normal application startup keeps read-only managed definitions and library copies synchronized with the running binary; changed managed files are backed up with an `.old` suffix before replacement, while writable custom edits are left alone. `config init` merges the required LuaLS paths into an existing `.luarc.json` and preserves its other settings. If `defs.lua` differs from the embedded definition, init asks before replacing it and saves the current version as `defs.old`; use `zmux config init --replace` to confirm non-interactively. Copy `zmux.lua.example` to `zmux.lua` to start customizing. Run `zmux config check` to validate the effective configuration (including `ZMUX_CONFIG`) without starting the Server. LuaLS support for this repository is configured in [`.luarc.json`](.luarc.json), with canonical definitions in [`lua/zmux.lua`](lua/zmux.lua) and bundled library sources in [`lua/vendor`](lua/vendor).
 
 Live config reload is opt-in: set `opt.live_reload = true` before starting the Client to watch the effective config file; the default is `false`. Enabling it while watching is off requires a restart, and a successful reload that sets it to `false` stops further watching. Stable file changes reload client key bindings, prefix/sequence settings, UI options, event handlers, and configured UI Elements. You can also request a reload from a runtime callback or key binding with `cmd.config.reload()`, even when automatic watching is disabled. `ConfigLoaded` runs after the initial Client setup and after each successful reload; it receives the current `g` state. `ClientLoaded` remains startup-only, and `PreAttach` is not rerun. Invalid edits leave the previous config active, are logged, and show a temporary warning popup. Changes that only affect startup or Server/session creation do not alter the running session.
 
 Lua's `require("module.name")` search path starts with the directory containing the top-level config file, then falls back to Lua's normal search paths. `import("module.name")` delegates to `require`; prefix a name with `./` to resolve it relative to the importing file instead. For relative imports, dots map to directory separators, `.lua` is added, and modules are cached by resolved file. For example, `import("./keymaps")` loads `keymaps.lua` beside the current file, regardless of the process working directory.
+
+`cmd.fs.read_dir(path, options)` lists immediate entries in an absolute directory path, sorted by name. Each entry has `name`, `path`, `is_dir`, and `is_file` fields. Hidden files and directories (dot-prefixed names, or the hidden attribute on Windows) are omitted by default; set `options.show_hidden = true` to include them. Set `options.dirs_only = true` to return only directories. Directory read and entry inspection errors are raised as Lua errors.
 
 Commands are registered under `cmd`, options under `opt`, and Rust supplies the server-authoritative `g`/`global` snapshot. Register event handlers with `cmd.event.on`, passing either one UpperCamelCase event name or an array of names to share a callback; commands requested by key and event callbacks are applied after the callback returns. The embedded Lua API defaults implement the generic fuzzy picker `cmd.ui.pick(items, callback)`, which users can replace by assigning their own function to `cmd.ui.pick`. It calls back with the selected item on Enter or `nil` on Escape. `cmd.ui.notify(content, opts)` displays text or a custom UI node as a top-right toast, using `Notify.*` theme groups for window and severity styling. Generic Toast elements created with `cmd.ui.create({ type = "toast" })` use `Toast.Border` and `Toast.Background` by default. Configure per-level dismissal times in milliseconds with `opt.notify.durations`; omitted levels use the configured `info` duration (3000 ms by default), and `opts.duration` overrides it per call. `LastErrorChanged` is emitted when `g.last_error` is set or cleared, so a status element can update only when that value changes.
 
@@ -192,12 +202,12 @@ local drawer = ui.create({
     border = "rounded",
     content = ui.column({ status }),
     keys = {
-        r = function(element, key)
+        { key = "r", action = function(element, key)
             status.set("text", "Handled " .. key.key)
-        end,
-        q = function(element)
+        end },
+        { key = "q", action = function(element)
             element.hide()
-        end,
+        end },
     },
 })
 
@@ -234,7 +244,12 @@ local dialog = ui.create({
     type = "modal",
     title = "Confirm",
     content = ui.column({ ui.text({ text = "Close this tab?" }) }),
-    keys = { y = function(element) element.hide(); cmd.tab.close() end },
+    keys = {
+        { key = "y", action = function(element)
+            element.hide()
+            cmd.tab.close()
+        end, desc = "Close this tab" },
+    },
 })
 local menu = ui.create({
     type = "popover", x = 8, y = 2,
@@ -257,7 +272,7 @@ cmd.key.bind("o", function() output.show() end)
 cmd.key.bind("s", function() notice.show() end)
 ```
 
-Focusable UI Elements may provide direct `keys` bindings, an `on_key(element, key)` fallback for otherwise-unbound keys, and an `on_paste(element, text)` callback for a complete paste payload. Direct bindings run before `on_key`. A capturing Modal or Popover consumes unhandled keys and paste; non-capturing Elements can let unhandled paste reach the PTY. Paste while Leader mode is active is swallowed, and key input remains with the global sequence dispatcher. When the PTY is focused, paste is sent as text, wrapped in bracketed-paste markers only when the terminal application has enabled that mode. A no-op function consumes a local binding; omitting a key removes it. Setters such as `status.set("text", "Updated")` and `drawer.set("border", "double")` invalidate the retained UI and schedule a coalesced redraw.
+Focusable UI Elements may provide direct `keys` bindings as an array of `{ key, action, desc? }` entries, an `on_key(element, key)` fallback for otherwise-unbound keys, and an `on_paste(element, text)` callback for a complete paste payload. `key` uses Neovim notation and must represent one direct key; `action(element, key)` runs when it is pressed. Direct bindings run before `on_key`. Modal elements show a bottom key legend when at least one binding has a `desc`; entries without descriptions still work but do not appear in the legend. Replacing a `keys` array replaces all local bindings. A capturing Modal or Popover consumes unhandled keys and paste; non-capturing Elements can let unhandled paste reach the PTY. Paste while Leader mode is active is swallowed, and key input remains with the global sequence dispatcher. When the PTY is focused, paste is sent as text, wrapped in bracketed-paste markers only when the terminal application has enabled that mode. A no-op function consumes a local binding; omitting a key removes it. Setters such as `status.set("text", "Updated")` and `drawer.set("border", "double")` invalidate the retained UI and schedule a coalesced redraw.
 
 List global bindings from the loaded configuration with `zmux keybinds`; use `--json` for pretty-printed JSON on stdout. Each entry includes its sequence and optional description, and the configured prefix is reported separately. Focus-scoped UI Element bindings are not included in this listing. This command loads the Lua config but does not connect to or start the Server.
 
