@@ -57,24 +57,37 @@ fn clear_read_only_files(_directory: &std::path::Path) {
 
 fn zmux() -> Command { Command::new(env!("CARGO_BIN_EXE_zmux")) }
 
-fn expected_config_directory(config_home: &std::path::Path) -> PathBuf {
+fn expected_config_directory(home: &std::path::Path) -> PathBuf {
   #[cfg(target_os = "macos")]
   {
-    config_home.join("Library/Application Support/zmux")
+    home.join("Library/Application Support/zmux")
   }
   #[cfg(not(target_os = "macos"))]
   {
-    config_home.join("zmux")
+    home.join("config/zmux")
   }
 }
 
-fn run_init(config_home: &std::path::Path, replace: bool) -> Output {
+fn expected_data_directory(home: &std::path::Path) -> PathBuf {
+  #[cfg(target_os = "macos")]
+  {
+    home.join("Library/Application Support/zmux")
+  }
+  #[cfg(not(target_os = "macos"))]
+  {
+    home.join("data/zmux")
+  }
+}
+
+fn run_init(home: &std::path::Path, replace: bool) -> Output {
   let mut command = zmux();
   command
     .args(["config", "init"])
-    .env("XDG_CONFIG_HOME", config_home)
-    .env("APPDATA", config_home)
-    .env("HOME", config_home)
+    .env("XDG_CONFIG_HOME", home.join("config"))
+    .env("XDG_DATA_HOME", home.join("data"))
+    .env("APPDATA", home.join("config"))
+    .env("LOCALAPPDATA", home.join("data"))
+    .env("HOME", home)
     .env_remove("ZMUX_CONFIG");
   if replace {
     command.arg("--replace");
@@ -89,15 +102,22 @@ fn config_init_installs_embedded_assets_and_marks_definitions_read_only() {
   assert!(output.status.success(), "{}", String::from_utf8_lossy(&output.stderr));
 
   let config_directory = expected_config_directory(config_home.path());
+  let data_directory = expected_data_directory(config_home.path());
   assert_eq!(
-    fs::read(config_directory.join("defs.lua")).expect("read installed definitions"),
+    fs::read(data_directory.join("defs.lua")).expect("read installed definitions"),
     include_bytes!("../lua/zmux.lua"),
   );
-  let installed_settings =
-    fs::read(config_directory.join(".luarc.json")).expect("read installed LuaLS settings");
-  assert_eq!(installed_settings, include_bytes!("../assets/luarc.json"));
-  serde_json::from_slice::<serde_json::Value>(&installed_settings)
-    .expect("installed LuaLS settings should be valid JSON");
+  if config_directory != data_directory {
+    assert!(!config_directory.join("defs.lua").exists());
+  }
+  let installed_settings: serde_json::Value = serde_json::from_slice(
+    &fs::read(config_directory.join(".luarc.json")).expect("read installed LuaLS settings"),
+  )
+  .expect("installed LuaLS settings should be valid JSON");
+  let expected_settings: serde_json::Value =
+    serde_json::from_slice(include_bytes!("../assets/luarc.json"))
+      .expect("embedded LuaLS settings should be valid JSON");
+  assert_eq!(installed_settings, expected_settings);
   let example = config_directory.join("zmux.lua.example");
   assert_eq!(
     fs::read(&example).expect("read installed example"),
@@ -111,7 +131,7 @@ fn config_init_installs_embedded_assets_and_marks_definitions_read_only() {
   assert!(check.status.success(), "{}", String::from_utf8_lossy(&check.stderr));
   assert!(!config_directory.join("zmux.lua").exists(), "init must not create active user config");
   assert!(
-    fs::metadata(config_directory.join("defs.lua"))
+    fs::metadata(data_directory.join("defs.lua"))
       .expect("stat installed definitions")
       .permissions()
       .readonly(),
@@ -128,12 +148,27 @@ fn config_init_preserves_custom_luals_settings_and_refreshes_example() {
   let config_directory = expected_config_directory(config_home.path());
   let settings = config_directory.join(".luarc.json");
   let example = config_directory.join("zmux.lua.example");
-  fs::write(&settings, b"custom LuaLS settings").expect("customize LuaLS settings");
+  let mut custom_settings: serde_json::Value =
+    serde_json::from_slice(&fs::read(&settings).expect("read initial LuaLS settings"))
+      .expect("initial settings should be valid JSON");
+  custom_settings["diagnostics.disable"] = serde_json::json!(["unused-local"]);
+  fs::write(
+    &settings,
+    serde_json::to_vec_pretty(&custom_settings).expect("serialize custom LuaLS settings"),
+  )
+  .expect("customize LuaLS settings");
   fs::write(&example, b"outdated example").expect("seed outdated example");
 
   let second = run_init(config_home.path(), false);
   assert!(second.status.success(), "{}", String::from_utf8_lossy(&second.stderr));
-  assert_eq!(fs::read(settings).expect("preserved settings"), b"custom LuaLS settings");
+  let updated_settings: serde_json::Value =
+    serde_json::from_slice(&fs::read(&settings).expect("read updated LuaLS settings"))
+      .expect("updated settings should be valid JSON");
+  assert_eq!(
+    updated_settings["diagnostics.disable"],
+    serde_json::json!(["unused-local"]),
+    "user LuaLS settings should survive managed path updates"
+  );
   assert_eq!(
     fs::read(example).expect("refreshed example"),
     include_bytes!("../assets/zmux.lua.example"),
@@ -143,10 +178,10 @@ fn config_init_preserves_custom_luals_settings_and_refreshes_example() {
 #[test]
 fn config_init_requires_confirmation_before_replacing_and_keeps_one_backup() {
   let config_home = TempDirectory::new();
-  let config_directory = expected_config_directory(config_home.path());
-  fs::create_dir_all(&config_directory).expect("create config directory");
-  let definitions = config_directory.join("defs.lua");
-  let backup = config_directory.join("defs.old");
+  let data_directory = expected_data_directory(config_home.path());
+  fs::create_dir_all(&data_directory).expect("create data directory");
+  let definitions = data_directory.join("defs.lua");
+  let backup = data_directory.join("defs.old");
   fs::write(&definitions, b"older package definitions").expect("seed old definitions");
   let mut definitions_permissions = fs::metadata(&definitions)
     .expect("stat old definitions")
@@ -187,7 +222,7 @@ fn config_init_requires_confirmation_before_replacing_and_keeps_one_backup() {
 fn config_check_validates_explicit_config_without_starting_the_server() {
   let directory = TempDirectory::new();
   let config = directory.path().join("user.lua");
-  fs::write(&config, "opt.config_version = 3\nopt.prefix_key = '<C-x>'\n")
+  fs::write(&config, "opt.config_version = 4\nopt.prefix_key = '<C-x>'\n")
     .expect("write valid config");
 
   let output = zmux()
