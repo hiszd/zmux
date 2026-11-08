@@ -1624,6 +1624,30 @@ fn run_event_loop(
       Err(RecvTimeoutError::Timeout) => {
         let now = Instant::now();
         needs_draw |= config.lua.expire_ui_toasts(now);
+        let mut lifecycle_effects = execute_pending_ui_lifecycle_callbacks(&mut ClientContext {
+          session: &mut session,
+          outer_size: &mut outer_size,
+          viewport: &mut viewport,
+          dispatcher: &mut dispatcher,
+          sender: &sender,
+          next_request_id: &mut next_request_id,
+          lua: &config.lua,
+          trace: &trace,
+        })?;
+        lifecycle_effects = dispatch_ui_events(lifecycle_effects, &mut ClientContext {
+          session: &mut session,
+          outer_size: &mut outer_size,
+          viewport: &mut viewport,
+          dispatcher: &mut dispatcher,
+          sender: &sender,
+          next_request_id: &mut next_request_id,
+          lua: &config.lua,
+          trace: &trace,
+        })?;
+        if lifecycle_effects.quit {
+          break 'event_loop;
+        }
+        needs_draw |= lifecycle_effects.redraw;
         if let Some(timeout) = dispatcher.expire(now) {
           match timeout {
             KeyTimeout::Execute(callback) => {
@@ -2093,6 +2117,24 @@ fn diff_session_state(old: &SessionSnapshot, new: &SessionSnapshot) -> Vec<UiEve
   events
 }
 
+fn execute_pending_ui_lifecycle_callbacks(
+  context: &mut ClientContext<'_>,
+) -> Result<Effects, Box<dyn std::error::Error>> {
+  let commands = match context.lua.flush_ui_lifecycle_callbacks() {
+    Ok(commands) => commands,
+    Err(error) => {
+      context.trace.error("lua.ui_lifecycle_callback", &error);
+      context.session.key_warning =
+        Some((format!("UI lifecycle callback: {error}"), Instant::now() + Duration::from_secs(3)));
+      return Ok(Effects {
+        redraw: true,
+        ..Effects::default()
+      });
+    }
+  };
+  execute_runtime_commands(commands, context)
+}
+
 /// Routes one terminal event through modal, focused UI, key dispatch, and resize
 /// handling.
 ///
@@ -2167,10 +2209,9 @@ fn handle_input(
       && key.modifiers.is_empty()
       && context.lua.dismiss_focused_ui()
     {
-      return Ok(Effects {
-        redraw: true,
-        ..Effects::default()
-      });
+      let mut effects = execute_pending_ui_lifecycle_callbacks(context)?;
+      effects.redraw = true;
+      return Ok(effects);
     }
     return Ok(Effects::default());
   }
@@ -2209,10 +2250,9 @@ fn handle_input(
       && key.modifiers.is_empty()
       && context.lua.blur_focused_ui()
     {
-      return Ok(Effects {
-        redraw: true,
-        ..Effects::default()
-      });
+      let mut effects = execute_pending_ui_lifecycle_callbacks(context)?;
+      effects.redraw = true;
+      return Ok(effects);
     }
   }
   if context.dispatcher.is_leader()
@@ -3523,6 +3563,8 @@ mod tests {
         local drawer = cmd.ui.create({
           type = "drawer",
           content = cmd.ui.column({ label }),
+          on_focus = function() end,
+          on_blur = function() cmd.tab.close() end,
           keys = {
             { key = "x", action = function(_, key)
               assert(key.key == "x")
@@ -3622,6 +3664,13 @@ mod tests {
         .expect("Escape blurs focused Drawer");
     assert!(escape.redraw);
     assert!(context.lua.focused_ui().is_none());
+    assert!(matches!(
+      receiver.try_recv(),
+      Ok(ClientMessage::Request {
+        request: ClientRequest::CloseTab,
+        ..
+      })
+    ));
   }
 
   #[test]

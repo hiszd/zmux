@@ -124,9 +124,10 @@
 ---@alias ZmuxToastPosition "top_right"|"top_center"|"bottom_right"|"bottom_center"
 ---@alias ZmuxBarPosition "top"|"bottom"
 ---@alias ZmuxHorizontalAlignment "left"|"center"|"right"
----@alias ZmuxUiElementProperty "side"|"width"|"height"|"x"|"y"|"position"|"duration"|"title"|"border"|"border_style"|"style"|"visible"|"content"|"keys"|"on_key"|"on_paste"
+---@alias ZmuxUiElementProperty "side"|"width"|"height"|"x"|"y"|"position"|"duration"|"title"|"border"|"border_style"|"style"|"visible"|"content"|"keys"|"on_key"|"on_paste"|"on_focus"|"on_blur"|"on_show"|"on_hide"
 ---@alias ZmuxStyleSource ZmuxStyle|ZmuxStyleGroupReference
----@alias ZmuxUiElementPropertyValue ZmuxDrawerSide|ZmuxElementSize|integer|string|boolean|ZmuxDrawerBorder|ZmuxStyleSource|ZmuxUiNodeHandle|ZmuxUiKeyBinding[]|fun(element: ZmuxUiElementHandle, key: ZmuxUiKey)|fun(element: ZmuxUiElementHandle, text: string)
+---@alias ZmuxUiElementLifecycleCallback fun(element: ZmuxUiElementHandle) Called after the Element's state changes.
+---@alias ZmuxUiElementPropertyValue ZmuxDrawerSide|ZmuxElementSize|integer|string|boolean|ZmuxDrawerBorder|ZmuxStyleSource|ZmuxUiNodeHandle|ZmuxUiKeyBinding[]|fun(element: ZmuxUiElementHandle, key: ZmuxUiKey)|fun(element: ZmuxUiElementHandle, text: string)|ZmuxUiElementLifecycleCallback
 ---@alias ZmuxDrawerProperty ZmuxUiElementProperty
 ---@alias ZmuxDrawerPropertyValue ZmuxUiElementPropertyValue
 ---@alias ZmuxTextProperty "text"|"style"
@@ -198,6 +199,8 @@
 ---@field content ZmuxUiNodeHandle One-row UI tree; taller content is an error.
 ---@field style? ZmuxStyleSource Base style group or style table applied across the full row and inherited by descendants.
 ---@field visible? boolean Initial visibility. Defaults to false.
+---@field on_show? ZmuxUiElementLifecycleCallback Called when this Bar becomes visible.
+---@field on_hide? ZmuxUiElementLifecycleCallback Called when this Bar becomes hidden.
 
 ---@class ZmuxDrawerOptions
 ---@field type? "drawer" Element type; defaults to "drawer".
@@ -210,6 +213,10 @@
 ---@field keys? ZmuxUiKeyBinding[] Direct single-key bindings active while this element is focused.
 ---@field on_key? fun(element: ZmuxUiElementHandle, key: ZmuxUiKey) Fallback for focused key events without a direct binding.
 ---@field on_paste? fun(element: ZmuxUiElementHandle, text: string) Handle a whole pasted text payload while focused.
+---@field on_focus? ZmuxUiElementLifecycleCallback Called when this Drawer receives keyboard focus.
+---@field on_blur? ZmuxUiElementLifecycleCallback Called when this Drawer loses keyboard focus.
+---@field on_show? ZmuxUiElementLifecycleCallback Called when this Drawer becomes visible.
+---@field on_hide? ZmuxUiElementLifecycleCallback Called when this Drawer becomes hidden.
 ---@field visible? boolean Initial visibility. Defaults to false.
 
 ---@class ZmuxModalOptions
@@ -223,6 +230,10 @@
 ---@field keys? ZmuxUiKeyBinding[] Direct bindings; described keys appear in a bottom legend. Modal input is captured, and unhandled Escape dismisses it by default.
 ---@field on_key? fun(element: ZmuxUiElementHandle, key: ZmuxUiKey) Fallback for focused key events without a direct binding.
 ---@field on_paste? fun(element: ZmuxUiElementHandle, text: string) Handle a whole pasted text payload while focused.
+---@field on_focus? ZmuxUiElementLifecycleCallback Called when this Modal receives keyboard focus.
+---@field on_blur? ZmuxUiElementLifecycleCallback Called when this Modal loses keyboard focus.
+---@field on_show? ZmuxUiElementLifecycleCallback Called when this Modal becomes visible.
+---@field on_hide? ZmuxUiElementLifecycleCallback Called when this Modal becomes hidden.
 ---@field visible? boolean Initial visibility. Defaults to false.
 
 ---@class ZmuxPopoverOptions
@@ -238,6 +249,10 @@
 ---@field keys? ZmuxUiKeyBinding[] Direct single-key bindings; popover input is captured, and unhandled Escape dismisses it by default.
 ---@field on_key? fun(element: ZmuxUiElementHandle, key: ZmuxUiKey) Fallback for focused key events without a direct binding.
 ---@field on_paste? fun(element: ZmuxUiElementHandle, text: string) Handle a whole pasted text payload while focused.
+---@field on_focus? ZmuxUiElementLifecycleCallback Called when this Popover receives keyboard focus.
+---@field on_blur? ZmuxUiElementLifecycleCallback Called when this Popover loses keyboard focus.
+---@field on_show? ZmuxUiElementLifecycleCallback Called when this Popover becomes visible.
+---@field on_hide? ZmuxUiElementLifecycleCallback Called when this Popover becomes hidden.
 ---@field visible? boolean Initial visibility. Defaults to false.
 
 ---@class ZmuxBottomPanelOptions
@@ -250,6 +265,10 @@
 ---@field keys? ZmuxUiKeyBinding[] Direct single-key bindings while focused.
 ---@field on_key? fun(element: ZmuxUiElementHandle, key: ZmuxUiKey) Fallback for focused key events without a direct binding.
 ---@field on_paste? fun(element: ZmuxUiElementHandle, text: string) Handle a whole pasted text payload while focused.
+---@field on_focus? ZmuxUiElementLifecycleCallback Called when this Bottom Panel receives keyboard focus.
+---@field on_blur? ZmuxUiElementLifecycleCallback Called when this Bottom Panel loses keyboard focus.
+---@field on_show? ZmuxUiElementLifecycleCallback Called when this Bottom Panel becomes visible.
+---@field on_hide? ZmuxUiElementLifecycleCallback Called when this Bottom Panel becomes hidden.
 ---@field visible? boolean Initial visibility. Defaults to false.
 
 ---@class ZmuxToastOptions
@@ -262,11 +281,13 @@
 ---@field style? ZmuxStyleSource Base style applied to the window background and inherited by descendants; defaults to `Toast.Background`.
 ---@field content ZmuxUiNodeHandle Nested content tree.
 ---@field visible? boolean Initial visibility. Defaults to false.
+---@field on_show? ZmuxUiElementLifecycleCallback Called when this Toast becomes visible.
+---@field on_hide? ZmuxUiElementLifecycleCallback Called when this Toast becomes hidden or expires.
 
 ---@alias ZmuxUiElementOptions ZmuxBarOptions|ZmuxDrawerOptions|ZmuxModalOptions|ZmuxPopoverOptions|ZmuxBottomPanelOptions|ZmuxToastOptions
 
 ---@class ZmuxUiElementHandle This UI Element is disposed after its handle becomes unreachable and Lua collects it; a visible Toast remains until it expires, and hiding an element does not release it.
----@field set fun(property: ZmuxUiElementProperty, value: ZmuxUiElementPropertyValue|nil) Set a typed property or clear an input callback; visual changes automatically schedule a redraw.
+---@field set fun(property: ZmuxUiElementProperty, value: ZmuxUiElementPropertyValue|nil) Set a typed property or clear a callback; visual changes automatically schedule a redraw.
 ---@field show fun() Show this element; Modal and Popover are focused automatically.
 ---@field hide fun() Hide this element and release its focus if needed.
 ---@field toggle fun() Toggle visibility; showing Modal and Popover focuses them.

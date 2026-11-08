@@ -65,6 +65,7 @@ use crate::{
     UiElementType,
     UiElementValue,
     UiKeyLegendEntry,
+    UiLifecycleState,
     UiSize,
     UiSlice,
     UiTree,
@@ -74,6 +75,7 @@ use crate::{
 pub const CONFIG_API_VERSION: u32 = 4;
 pub const DEFAULT_CONFIG_SOURCE: &str = include_str!("../../defaults/zmux.lua");
 const DEFAULT_LUA_API_SOURCE: &str = include_str!("../../lua/defaults.lua");
+const MAX_UI_LIFECYCLE_CALLBACKS: usize = 1024;
 const EMBEDDED_LUA_MODULES: &[(&str, &str)] = &[
   ("fun", include_str!("../../lua/vendor/fun.lua")),
   ("switch", include_str!("../../lua/vendor/switch.lua")),
@@ -272,6 +274,80 @@ struct UiNodeEventHandlers {
   handlers: HashMap<String, Vec<Function>>,
 }
 
+#[derive(Clone, Copy)]
+enum UiLifecycleEventKind {
+  Focus,
+  Blur,
+  Show,
+  Hide,
+}
+
+impl UiLifecycleEventKind {
+  fn callback_field(self) -> &'static str {
+    match self {
+      Self::Focus => "__zmux_ui_on_focus",
+      Self::Blur => "__zmux_ui_on_blur",
+      Self::Show => "__zmux_ui_on_show",
+      Self::Hide => "__zmux_ui_on_hide",
+    }
+  }
+}
+
+#[derive(Clone, Copy)]
+struct UiLifecycleEvent {
+  element_id: u64,
+  kind: UiLifecycleEventKind,
+}
+
+fn capture_ui_lifecycle_state(tree: &RefCell<UiTree>) -> UiLifecycleState {
+  tree.borrow().lifecycle_state()
+}
+
+fn record_ui_lifecycle_changes(
+  pending: &RefCell<VecDeque<UiLifecycleEvent>>,
+  before: UiLifecycleState,
+  after: UiLifecycleState,
+) {
+  let previous_focus = before.focused_element;
+  let focused = after.focused_element;
+  if previous_focus != focused
+    && let Some(previous_focus) = previous_focus
+  {
+    pending.borrow_mut().push_back(UiLifecycleEvent {
+      element_id: previous_focus,
+      kind: UiLifecycleEventKind::Blur,
+    });
+  }
+
+  let previous_visibility: HashMap<_, _> = before.visibility.into_iter().collect();
+  for (element_id, visible) in after.visibility {
+    if previous_visibility
+      .get(&element_id)
+      .copied()
+      .unwrap_or(false)
+      != visible
+    {
+      pending.borrow_mut().push_back(UiLifecycleEvent {
+        element_id,
+        kind: if visible {
+          UiLifecycleEventKind::Show
+        } else {
+          UiLifecycleEventKind::Hide
+        },
+      });
+    }
+  }
+
+  if previous_focus != focused
+    && let Some(element_id) = focused
+  {
+    pending.borrow_mut().push_back(UiLifecycleEvent {
+      element_id,
+      kind: UiLifecycleEventKind::Focus,
+    });
+  }
+}
+
 #[derive(Clone)]
 struct UiApiContext {
   tree: Rc<RefCell<UiTree>>,
@@ -279,6 +355,7 @@ struct UiApiContext {
   leases: Table,
   release_sender: Sender<UiHandleRelease>,
   node_event_handlers: Rc<RefCell<HashMap<u64, UiNodeEventHandlers>>>,
+  pending_ui_lifecycle: Rc<RefCell<VecDeque<UiLifecycleEvent>>>,
   commands: Rc<RefCell<VecDeque<RuntimeCommand>>>,
   config_loading: Rc<Cell<bool>>,
   in_callback: Rc<Cell<bool>>,
@@ -294,6 +371,7 @@ pub struct LuaConfig {
   in_event_callback: Rc<Cell<bool>>,
   reload_requested: Cell<bool>,
   ui_tree: Rc<RefCell<UiTree>>,
+  pending_ui_lifecycle: Rc<RefCell<VecDeque<UiLifecycleEvent>>>,
   styles: Rc<RefCell<StyleRegistry>>,
   node_event_handlers: Rc<RefCell<HashMap<u64, UiNodeEventHandlers>>>,
   ui_handles: Table,
@@ -483,7 +561,11 @@ impl LuaConfig {
 
   pub fn expire_ui_toasts(&self, now: std::time::Instant) -> bool {
     self.reap_ui_releases();
-    self.ui_tree.borrow_mut().expire_toasts(now)
+    let before = capture_ui_lifecycle_state(&self.ui_tree);
+    let expired = self.ui_tree.borrow_mut().expire_toasts(now);
+    let after = capture_ui_lifecycle_state(&self.ui_tree);
+    record_ui_lifecycle_changes(&self.pending_ui_lifecycle, before, after);
+    expired
   }
 
   pub fn focused_ui_binding(&self, key: KeyStroke) -> Option<(u64, Function, Table)> {
@@ -520,12 +602,40 @@ impl LuaConfig {
 
   pub fn blur_focused_ui(&self) -> bool {
     self.reap_ui_releases();
-    self.ui_tree.borrow_mut().blur_focused()
+    let before = capture_ui_lifecycle_state(&self.ui_tree);
+    let blurred = self.ui_tree.borrow_mut().blur_focused();
+    let after = capture_ui_lifecycle_state(&self.ui_tree);
+    record_ui_lifecycle_changes(&self.pending_ui_lifecycle, before, after);
+    blurred
   }
 
   pub fn dismiss_focused_ui(&self) -> bool {
     self.reap_ui_releases();
-    self.ui_tree.borrow_mut().dismiss_focused_element()
+    let before = capture_ui_lifecycle_state(&self.ui_tree);
+    let dismissed = self.ui_tree.borrow_mut().dismiss_focused_element();
+    let after = capture_ui_lifecycle_state(&self.ui_tree);
+    record_ui_lifecycle_changes(&self.pending_ui_lifecycle, before, after);
+    dismissed
+  }
+
+  pub fn flush_ui_lifecycle_callbacks(&self) -> LuaResult<Vec<RuntimeCommand>> {
+    if self.reap_ui_releases() {
+      self.commands.borrow_mut().push_back(RuntimeCommand::Redraw);
+    }
+    let was_in_callback = self.in_event_callback.replace(true);
+    let mut result = self.drain_ui_lifecycle_callbacks();
+    let released = self.reap_ui_releases();
+    if released && result.is_ok() {
+      self.commands.borrow_mut().push_back(RuntimeCommand::Redraw);
+      result = self.drain_ui_lifecycle_callbacks();
+    }
+    self.in_event_callback.set(was_in_callback);
+    if result.is_err() {
+      self.commands.borrow_mut().clear();
+      self.pending_ui_lifecycle.borrow_mut().clear();
+    }
+    result?;
+    Ok(self.commands.borrow_mut().drain(..).collect())
   }
 
   fn reap_ui_releases(&self) -> bool {
@@ -533,6 +643,7 @@ impl LuaConfig {
     if releases.is_empty() {
       return false;
     }
+    let before = capture_ui_lifecycle_state(&self.ui_tree);
     let mut tree = self.ui_tree.borrow_mut();
     let mut changed = false;
     for release in releases {
@@ -542,6 +653,9 @@ impl LuaConfig {
       };
       changed |= released;
     }
+    drop(tree);
+    let after = capture_ui_lifecycle_state(&self.ui_tree);
+    record_ui_lifecycle_changes(&self.pending_ui_lifecycle, before, after);
     changed
   }
 
@@ -611,6 +725,35 @@ impl LuaConfig {
     self.invoke_callback(callback, ())
   }
 
+  fn drain_ui_lifecycle_callbacks(&self) -> LuaResult<()> {
+    for _ in 0..MAX_UI_LIFECYCLE_CALLBACKS {
+      let event = self.pending_ui_lifecycle.borrow_mut().pop_front();
+      let Some(event) = event else {
+        return Ok(());
+      };
+      let Some(handle) = self
+        .ui_handles
+        .get::<Option<Table>>(event.element_id)
+        .ok()
+        .flatten()
+      else {
+        continue;
+      };
+      let callback = handle
+        .get::<Option<Function>>(event.kind.callback_field())
+        .ok()
+        .flatten();
+      if let Some(callback) = callback {
+        callback.call::<()>(handle)?;
+      }
+    }
+    if self.pending_ui_lifecycle.borrow().is_empty() {
+      Ok(())
+    } else {
+      Err(mlua::Error::external("UI Element lifecycle callback loop exceeded its safety limit"))
+    }
+  }
+
   fn invoke_callback<A: mlua::IntoLuaMulti>(
     &self,
     callback: &Function,
@@ -620,14 +763,19 @@ impl LuaConfig {
       self.commands.borrow_mut().push_back(RuntimeCommand::Redraw);
     }
     self.in_event_callback.set(true);
-    let result = callback.call::<()>(args);
-    self.in_event_callback.set(false);
-    if result.is_err() {
-      self.commands.borrow_mut().clear();
+    let mut result = callback.call::<()>(args);
+    if result.is_ok() {
+      result = self.drain_ui_lifecycle_callbacks();
     }
     let released = self.reap_ui_releases();
     if released && result.is_ok() {
       self.commands.borrow_mut().push_back(RuntimeCommand::Redraw);
+      result = self.drain_ui_lifecycle_callbacks();
+    }
+    self.in_event_callback.set(false);
+    if result.is_err() {
+      self.commands.borrow_mut().clear();
+      self.pending_ui_lifecycle.borrow_mut().clear();
     }
     result?;
     Ok(self.commands.borrow_mut().drain(..).collect())
@@ -1194,6 +1342,7 @@ fn load_config_with_source_path(
   let commands = Rc::new(RefCell::new(VecDeque::<RuntimeCommand>::new()));
   let in_event_callback = Rc::new(Cell::new(false));
   let ui_tree = Rc::new(RefCell::new(UiTree::default()));
+  let pending_ui_lifecycle = Rc::new(RefCell::new(VecDeque::new()));
   let styles = Rc::new(RefCell::new(StyleRegistry::default()));
   let node_event_handlers = Rc::new(RefCell::new(HashMap::new()));
   let ui_handles = create_weak_table(&lua, "v")?;
@@ -1339,6 +1488,7 @@ fn load_config_with_source_path(
     leases: ui_leases.clone(),
     release_sender: ui_release_sender,
     node_event_handlers: Rc::clone(&node_event_handlers),
+    pending_ui_lifecycle: Rc::clone(&pending_ui_lifecycle),
     commands: Rc::clone(&commands),
     config_loading: Rc::clone(&config_loading),
     in_callback: Rc::clone(&in_event_callback),
@@ -1577,6 +1727,7 @@ fn load_config_with_source_path(
       in_event_callback,
       reload_requested: Cell::new(false),
       ui_tree,
+      pending_ui_lifecycle,
       styles,
       node_event_handlers,
       ui_handles,
@@ -2526,13 +2677,21 @@ fn create_ui_element_handle(lua: &Lua, context: &UiApiContext, options: Table) -
     .unwrap_or_default();
   let on_key = options.get::<Option<Function>>("on_key")?;
   let on_paste = options.get::<Option<Function>>("on_paste")?;
+  let on_focus = options.get::<Option<Function>>("on_focus")?;
+  let on_blur = options.get::<Option<Function>>("on_blur")?;
+  let on_show = options.get::<Option<Function>>("on_show")?;
+  let on_hide = options.get::<Option<Function>>("on_hide")?;
   let is_non_focusable =
     matches!(element_type, UiElementType::Toast { .. } | UiElementType::Bar { .. });
   if is_non_focusable && (!keys.bindings.is_empty() || on_key.is_some() || on_paste.is_some()) {
     return Err(mlua::Error::external("Bar and Toast elements do not support input callbacks"));
   }
+  if is_non_focusable && (on_focus.is_some() || on_blur.is_some()) {
+    return Err(mlua::Error::external("Bar and Toast elements do not support focus callbacks"));
+  }
   let id = Rc::new(Cell::new(0_u64));
   let handle = make_ui_element_handle(lua, context, Rc::clone(&id), is_non_focusable)?;
+  let before = capture_ui_lifecycle_state(&context.tree);
   let element_id = context
     .tree
     .borrow_mut()
@@ -2552,6 +2711,10 @@ fn create_ui_element_handle(lua: &Lua, context: &UiApiContext, options: Table) -
   handle.set("__zmux_ui_keys", ui_keymap_table(lua, &keys.bindings)?)?;
   handle.set("__zmux_ui_on_key", on_key)?;
   handle.set("__zmux_ui_on_paste", on_paste)?;
+  handle.set("__zmux_ui_on_focus", on_focus)?;
+  handle.set("__zmux_ui_on_blur", on_blur)?;
+  handle.set("__zmux_ui_on_show", on_show)?;
+  handle.set("__zmux_ui_on_hide", on_hide)?;
   context.handles.set(element_id, handle.clone())?;
   track_ui_handle(
     lua,
@@ -2561,6 +2724,8 @@ fn create_ui_element_handle(lua: &Lua, context: &UiApiContext, options: Table) -
     UiHandleKind::Element,
     element_id,
   )?;
+  let after = capture_ui_lifecycle_state(&context.tree);
+  record_ui_lifecycle_changes(&context.pending_ui_lifecycle, before, after);
   Ok(handle)
 }
 
@@ -2575,6 +2740,7 @@ fn make_ui_element_handle(
     let tree = Rc::clone(&context.tree);
     let handles = context.handles.clone();
     let id_for_keys = Rc::clone(&id);
+    let pending_ui_lifecycle = Rc::clone(&context.pending_ui_lifecycle);
     let commands = Rc::clone(&context.commands);
     let config_loading = Rc::clone(&context.config_loading);
     let in_callback = Rc::clone(&context.in_callback);
@@ -2600,28 +2766,38 @@ fn make_ui_element_handle(
         finish_ui_mutation(changed, &config_loading, &commands);
         return Ok(());
       }
-      if property == "on_key" || property == "on_paste" {
-        if is_non_focusable {
+      if matches!(
+        property.as_str(),
+        "on_key" | "on_paste" | "on_focus" | "on_blur" | "on_show" | "on_hide"
+      ) {
+        if is_non_focusable && matches!(property.as_str(), "on_key" | "on_paste") {
           return Err(mlua::Error::external(
             "Bar and Toast elements do not support input callbacks",
+          ));
+        }
+        if is_non_focusable && matches!(property.as_str(), "on_focus" | "on_blur") {
+          return Err(mlua::Error::external(
+            "Bar and Toast elements do not support focus callbacks",
           ));
         }
         let callback = match value {
           Value::Nil => None,
           Value::Function(callback) => Some(callback),
-          _ => return Err(mlua::Error::external("UI input callback must be a function or nil")),
+          _ => return Err(mlua::Error::external("UI callback must be a function or nil")),
+        };
+        let field = match property.as_str() {
+          "on_key" => "__zmux_ui_on_key",
+          "on_paste" => "__zmux_ui_on_paste",
+          "on_focus" => "__zmux_ui_on_focus",
+          "on_blur" => "__zmux_ui_on_blur",
+          "on_show" => "__zmux_ui_on_show",
+          "on_hide" => "__zmux_ui_on_hide",
+          _ => unreachable!(),
         };
         let handle = handles
           .get::<Option<Table>>(id_for_keys.get())?
           .ok_or_else(|| mlua::Error::external("UI element handle is no longer reachable"))?;
-        handle.set(
-          if property == "on_key" {
-            "__zmux_ui_on_key"
-          } else {
-            "__zmux_ui_on_paste"
-          },
-          callback,
-        )?;
+        handle.set(field, callback)?;
         return Ok(());
       }
       if property == "content" {
@@ -2639,12 +2815,15 @@ fn make_ui_element_handle(
         let Value::Boolean(visible) = value else {
           return Err(mlua::Error::external("UI element 'visible' property must be a boolean"));
         };
+        let before = capture_ui_lifecycle_state(&tree);
         let changed = if visible {
           tree.borrow_mut().show(id.get())
         } else {
           tree.borrow_mut().hide(id.get())
         }
         .map_err(mlua::Error::external)?;
+        let after = capture_ui_lifecycle_state(&tree);
+        record_ui_lifecycle_changes(&pending_ui_lifecycle, before, after);
         finish_ui_mutation(changed, &config_loading, &commands);
         return Ok(());
       }
@@ -2718,6 +2897,7 @@ fn make_ui_element_handle(
   for action in ["show", "hide", "toggle", "focus", "blur"] {
     let tree = Rc::clone(&context.tree);
     let commands = Rc::clone(&context.commands);
+    let pending_ui_lifecycle = Rc::clone(&context.pending_ui_lifecycle);
     let config_loading = Rc::clone(&context.config_loading);
     let in_callback = Rc::clone(&context.in_callback);
     let id = Rc::clone(&id);
@@ -2726,6 +2906,7 @@ fn make_ui_element_handle(
       action,
       lua.create_function(move |_, ()| {
         ensure_ui_mutation_context(&config_loading, &in_callback)?;
+        let before = capture_ui_lifecycle_state(&tree);
         let changed = match action_name {
           "show" => tree.borrow_mut().show(id.get()),
           "hide" => tree.borrow_mut().hide(id.get()),
@@ -2735,6 +2916,8 @@ fn make_ui_element_handle(
           _ => unreachable!(),
         }
         .map_err(mlua::Error::external)?;
+        let after = capture_ui_lifecycle_state(&tree);
+        record_ui_lifecycle_changes(&pending_ui_lifecycle, before, after);
         finish_ui_mutation(changed, &config_loading, &commands);
         Ok(())
       })?,
@@ -4619,6 +4802,199 @@ mod tests {
       "R",
       "fixed-width right drawer content starts inside its border"
     );
+  }
+
+  #[test]
+  fn ui_elements_run_lifecycle_callbacks_for_state_transitions() {
+    let config = load_config(
+      r#"
+        ui_lifecycle_events = {}
+        local function record(name)
+          return function() table.insert(ui_lifecycle_events, name) end
+        end
+        local drawer = cmd.ui.create({
+          type = "drawer",
+          content = cmd.ui.text({ text = "Lifecycle" }),
+          on_show = record("show"),
+          on_hide = record("hide"),
+          on_focus = record("focus"),
+          on_blur = record("blur"),
+        })
+        cmd.event.on("ClientLoaded", function()
+          drawer.set("visible", true)
+          drawer.focus()
+          drawer.hide()
+          drawer.toggle()
+          drawer.focus()
+          drawer.blur()
+          drawer.set("visible", false)
+        end)
+      "#,
+    )
+    .expect("config with UI Element lifecycle callbacks");
+
+    let callback = config.lua.event_handlers("ClientLoaded").remove(0);
+    config
+      .lua
+      .invoke_event_handler(&callback, &AppEvent::default())
+      .expect("invoke UI Element lifecycle actions");
+    let events = config
+      .lua
+      .lua
+      .globals()
+      .get::<Table>("ui_lifecycle_events")
+      .expect("lifecycle event log")
+      .sequence_values::<String>()
+      .collect::<LuaResult<Vec<_>>>()
+      .expect("collect lifecycle events");
+    assert_eq!(events, ["show", "focus", "blur", "hide", "show", "focus", "blur", "hide"]);
+  }
+
+  #[test]
+  fn initial_visibility_and_modal_focus_transitions_run_lifecycle_callbacks() {
+    let config = load_config(
+      r#"
+        ui_lifecycle_events = {}
+        local function record(name)
+          return function() table.insert(ui_lifecycle_events, name) end
+        end
+        local drawer = cmd.ui.create({
+          type = "drawer",
+          content = cmd.ui.text({ text = "Drawer" }),
+          visible = true,
+          on_show = record("drawer show"),
+          on_focus = record("drawer focus"),
+          on_blur = record("drawer blur"),
+        })
+        drawer.focus()
+        local modal = cmd.ui.create({
+          type = "modal",
+          content = cmd.ui.text({ text = "Modal" }),
+          visible = true,
+          on_show = record("modal show"),
+          on_focus = record("modal focus"),
+          on_blur = record("modal blur"),
+          on_hide = record("modal hide"),
+        })
+        cmd.event.on("ClientLoaded", function() modal.hide() end)
+      "#,
+    )
+    .expect("config with initially visible UI Elements");
+
+    let callback = config.lua.event_handlers("ClientLoaded").remove(0);
+    config
+      .lua
+      .invoke_event_handler(&callback, &AppEvent::default())
+      .expect("invoke modal hide transition");
+    let events = config
+      .lua
+      .lua
+      .globals()
+      .get::<Table>("ui_lifecycle_events")
+      .expect("lifecycle event log")
+      .sequence_values::<String>()
+      .collect::<LuaResult<Vec<_>>>()
+      .expect("collect lifecycle events");
+    assert_eq!(events, [
+      "drawer show",
+      "drawer focus",
+      "drawer blur",
+      "modal show",
+      "modal focus",
+      "modal blur",
+      "modal hide",
+      "drawer focus",
+    ]);
+  }
+
+  #[test]
+  fn lifecycle_callbacks_can_be_replaced_and_cleared_with_set() {
+    let config = load_config(
+      r#"
+        ui_lifecycle_events = {}
+        local drawer = cmd.ui.create({
+          type = "drawer",
+          content = cmd.ui.text({ text = "Lifecycle" }),
+          on_show = function() table.insert(ui_lifecycle_events, "original") end,
+          on_hide = function() table.insert(ui_lifecycle_events, "hide") end,
+        })
+        cmd.event.on("ClientLoaded", function()
+          drawer.set("on_show", function() table.insert(ui_lifecycle_events, "replacement") end)
+          drawer.show()
+        end)
+        cmd.event.on("TabSelected", function()
+          drawer.set("on_show", nil)
+          drawer.hide()
+          drawer.show()
+        end)
+      "#,
+    )
+    .expect("config with mutable lifecycle callbacks");
+
+    let callbacks = config.lua.event_handlers("ClientLoaded");
+    config
+      .lua
+      .invoke_event_handler(&callbacks[0], &AppEvent::default())
+      .expect("replace lifecycle callback");
+    let callbacks = config.lua.event_handlers("TabSelected");
+    config
+      .lua
+      .invoke_event_handler(&callbacks[0], &AppEvent::default())
+      .expect("clear lifecycle callback");
+    let events = config
+      .lua
+      .lua
+      .globals()
+      .get::<Table>("ui_lifecycle_events")
+      .expect("lifecycle event log")
+      .sequence_values::<String>()
+      .collect::<LuaResult<Vec<_>>>()
+      .expect("collect lifecycle events");
+    assert_eq!(events, ["replacement", "hide"]);
+  }
+
+  #[test]
+  fn toast_expiration_runs_hide_callbacks() {
+    let config = load_config(
+      r#"
+        ui_lifecycle_events = {}
+        retained_toast = cmd.ui.create({
+          type = "toast",
+          content = cmd.ui.text({ text = "Transient" }),
+          duration = 10,
+          visible = true,
+          on_show = function() table.insert(ui_lifecycle_events, "show") end,
+          on_hide = function()
+            table.insert(ui_lifecycle_events, "hide")
+            cmd.ui.redraw()
+          end,
+        })
+      "#,
+    )
+    .expect("config with a lifecycle-aware Toast");
+
+    assert!(
+      config
+        .lua
+        .expire_ui_toasts(std::time::Instant::now() + Duration::from_secs(1))
+    );
+    assert_eq!(
+      config
+        .lua
+        .flush_ui_lifecycle_callbacks()
+        .expect("dispatch Toast lifecycle callbacks"),
+      vec![RuntimeCommand::Redraw]
+    );
+    let events = config
+      .lua
+      .lua
+      .globals()
+      .get::<Table>("ui_lifecycle_events")
+      .expect("lifecycle event log")
+      .sequence_values::<String>()
+      .collect::<LuaResult<Vec<_>>>()
+      .expect("collect lifecycle events");
+    assert_eq!(events, ["show", "hide"]);
   }
 
   #[test]

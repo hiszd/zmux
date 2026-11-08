@@ -277,6 +277,11 @@ pub(crate) struct IntrinsicSize {
   pub height: u16,
 }
 
+pub(crate) struct UiLifecycleState {
+  pub focused_element: Option<u64>,
+  pub visibility: Vec<(u64, bool)>,
+}
+
 #[derive(Clone, Copy, Debug)]
 pub(crate) enum UiElementProperty {
   Side,
@@ -1344,6 +1349,17 @@ impl UiTree {
   }
 
   pub(crate) fn focused_element(&self) -> Option<u64> { self.focused_element }
+
+  pub(crate) fn lifecycle_state(&self) -> UiLifecycleState {
+    UiLifecycleState {
+      focused_element: self.focused_element,
+      visibility: self
+        .elements
+        .iter()
+        .map(|element| (element.id, element.visible))
+        .collect(),
+    }
+  }
 
   pub(crate) fn focused_element_captures_input(&self) -> bool {
     self
