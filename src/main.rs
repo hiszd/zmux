@@ -119,6 +119,47 @@ fn config_path_for(
   Some(config_directory.join("zmux").join("zmux.lua"))
 }
 
+fn data_directory_for(
+  platform: ConfigPlatform,
+  xdg_data_home: Option<&std::path::Path>,
+  home: Option<&std::path::Path>,
+  _local_app_data: Option<&std::path::Path>,
+) -> Option<PathBuf> {
+  let data_directory = match platform {
+    #[cfg(any(test, all(unix, not(target_os = "macos"))))]
+    ConfigPlatform::Unix => xdg_data_home
+      .filter(|path| path.is_absolute())
+      .map(PathBuf::from)
+      .or_else(|| home.map(|path| path.join(".local/share")))?,
+    #[cfg(any(test, target_os = "macos"))]
+    ConfigPlatform::MacOs => home?.join("Library/Application Support"),
+    #[cfg(any(test, target_os = "windows"))]
+    ConfigPlatform::Windows => _local_app_data
+      .map(PathBuf::from)
+      .or_else(|| home.map(|path| path.join("AppData/Local")))?,
+    #[cfg(any(test, not(any(unix, target_os = "windows"))))]
+    ConfigPlatform::Other => home?.join(".local/share"),
+  };
+  Some(data_directory.join("zmux"))
+}
+
+fn default_data_directory() -> Option<PathBuf> {
+  let home = std::env::var_os("HOME")
+    .or_else(|| std::env::var_os("USERPROFILE"))
+    .map(PathBuf::from);
+  let xdg_data_home = std::env::var_os("XDG_DATA_HOME").map(PathBuf::from);
+  let local_app_data = std::env::var_os("LOCALAPPDATA").map(PathBuf::from);
+  #[cfg(target_os = "windows")]
+  let platform = ConfigPlatform::Windows;
+  #[cfg(target_os = "macos")]
+  let platform = ConfigPlatform::MacOs;
+  #[cfg(all(unix, not(target_os = "macos")))]
+  let platform = ConfigPlatform::Unix;
+  #[cfg(not(any(unix, target_os = "windows")))]
+  let platform = ConfigPlatform::Other;
+  data_directory_for(platform, xdg_data_home.as_deref(), home.as_deref(), local_app_data.as_deref())
+}
+
 fn resolve_config_path(explicit: Option<PathBuf>, default: Option<PathBuf>) -> Option<PathBuf> {
   explicit.or(default)
 }
@@ -169,6 +210,24 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
   }
   if let Command::Config(command) = &options.command {
     return run_config_command(*command, &arguments);
+  }
+  if let Some(data_directory) = default_data_directory() {
+    if let Err(error) = fs::create_dir_all(&data_directory) {
+      eprintln!("Could not create LuaLS data directory {}: {error}", data_directory.display());
+    }
+    if let Some(config_path) = default_config_path() {
+      if let Some(config_directory) = config_path.parent() {
+        if let Err(error) = migrate_legacy_definitions(config_directory, &data_directory) {
+          eprintln!("Could not migrate LuaLS definitions: {error}");
+        }
+        if let Err(error) = sync_lua_ls_config(config_directory) {
+          eprintln!("Could not update LuaLS config in {}: {error}", config_directory.display());
+        }
+      }
+    }
+    if let Err(error) = sync_lua_ls_data_files(&data_directory) {
+      eprintln!("Could not update LuaLS support files in {}: {error}", data_directory.display());
+    }
   }
   let endpoint = Endpoint::try_new(Some(&options.socket_instance))?;
 
@@ -552,7 +611,7 @@ fn print_help() {
   println!("run accepts a positional Lua file or inline source with --string.");
   println!("keybinds lists the configured key sequences; --json emits pretty JSON.");
   println!(
-    "config init installs LuaLS support files and a sample config in the default config directory."
+    "config init installs LuaLS definitions and libraries in the data directory, plus editor config and a sample config."
   );
   println!("config check validates the effective Lua config without starting the Server.");
 }
@@ -827,6 +886,11 @@ fn configuration_with_source(
 const LUA_LS_DEFINITIONS: &str = include_str!("../lua/zmux.lua");
 const LUA_LS_CONFIG: &str = include_str!("../assets/luarc.json");
 const CONFIG_EXAMPLE: &str = include_str!("../assets/zmux.lua.example");
+const LUA_LS_VENDOR_ASSETS: &[(&str, &str)] = &[
+  ("fun.lua", include_str!("../lua/vendor/fun.lua")),
+  ("switch.lua", include_str!("../lua/vendor/switch.lua")),
+  ("LICENSES.md", include_str!("../lua/vendor/LICENSES.md")),
+];
 
 fn run_config_command(
   command: ConfigCommand,
@@ -839,7 +903,9 @@ fn run_config_command(
       let directory = config_path
         .parent()
         .ok_or("default config path has no parent directory")?;
-      initialize_config_files(directory, replace)?;
+      let data_directory = default_data_directory()
+        .ok_or("could not determine the default data directory; set HOME or XDG_DATA_HOME")?;
+      initialize_config_files(directory, &data_directory, replace)?;
     }
     ConfigCommand::Check => {
       let launch = lua::LaunchState {
@@ -865,12 +931,16 @@ fn run_config_command(
 
 fn initialize_config_files(
   directory: &Path,
+  data_directory: &Path,
   replace: bool,
 ) -> Result<(), Box<dyn std::error::Error>> {
   fs::create_dir_all(directory)
     .map_err(|error| format!("could not create {}: {error}", directory.display()))?;
+  fs::create_dir_all(data_directory)
+    .map_err(|error| format!("could not create {}: {error}", data_directory.display()))?;
+  migrate_legacy_definitions(directory, data_directory)?;
 
-  let definitions_path = directory.join("defs.lua");
+  let definitions_path = data_directory.join("defs.lua");
   let current_definitions = match fs::read(&definitions_path) {
     Ok(contents) => Some(contents),
     Err(error) if error.kind() == io::ErrorKind::NotFound => None,
@@ -899,9 +969,10 @@ fn initialize_config_files(
         confirm_definition_replacement(&definitions_path)?
       };
       if confirmed {
-        replace_definitions(directory, &definitions_path, contents)?;
+        replace_definitions(data_directory, &definitions_path, contents)?;
         println!("Updated LuaLS definitions; previous version saved as defs.old.");
       } else {
+        set_read_only(&definitions_path, false)?;
         println!("Kept existing definitions: {}", definitions_path.display());
       }
     }
@@ -911,9 +982,199 @@ fn initialize_config_files(
     }
   }
 
-  install_file_if_missing(directory, ".luarc.json", LUA_LS_CONFIG.as_bytes())?;
+  sync_lua_ls_vendor_libraries(data_directory)?;
+  sync_lua_ls_config(directory)?;
   install_or_update_example(directory)?;
   Ok(())
+}
+
+fn migrate_legacy_definitions(config_directory: &Path, data_directory: &Path) -> io::Result<()> {
+  let legacy_path = config_directory.join("defs.lua");
+  let legacy_contents = match fs::read(&legacy_path) {
+    Ok(contents) => contents,
+    Err(error) if error.kind() == io::ErrorKind::NotFound => {
+      return migrate_legacy_definition_backup(config_directory, data_directory);
+    }
+    Err(error) => return Err(error),
+  };
+  let definitions_path = data_directory.join("defs.lua");
+  match fs::read(&definitions_path) {
+    Ok(contents) if contents != legacy_contents => {
+      let backup_path = data_directory.join("defs.config.old");
+      let staged_backup = stage_file(&backup_path, &legacy_contents)?;
+      if let Err(error) = replace_staged_file(&staged_backup, &backup_path) {
+        let _ = fs::remove_file(&staged_backup);
+        return Err(error);
+      }
+    }
+    Ok(_) => {}
+    Err(error) if error.kind() == io::ErrorKind::NotFound => {
+      let was_read_only = fs::metadata(&legacy_path)?.permissions().readonly();
+      let staged_definitions = stage_file(&definitions_path, &legacy_contents)?;
+      if let Err(error) = replace_staged_file(&staged_definitions, &definitions_path) {
+        let _ = fs::remove_file(&staged_definitions);
+        return Err(error);
+      }
+      set_read_only(&definitions_path, was_read_only)?;
+    }
+    Err(error) => return Err(error),
+  }
+  set_read_only(&legacy_path, false)?;
+  fs::remove_file(legacy_path)?;
+  migrate_legacy_definition_backup(config_directory, data_directory)
+}
+
+fn migrate_legacy_definition_backup(
+  config_directory: &Path,
+  data_directory: &Path,
+) -> io::Result<()> {
+  let legacy_path = config_directory.join("defs.old");
+  let legacy_contents = match fs::read(&legacy_path) {
+    Ok(contents) => contents,
+    Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(()),
+    Err(error) => return Err(error),
+  };
+  let backup_path = data_directory.join("defs.old");
+  match fs::read(&backup_path) {
+    Ok(contents) if contents != legacy_contents => {
+      let previous_path = data_directory.join("defs.config.previous.old");
+      let staged_previous = stage_file(&previous_path, &legacy_contents)?;
+      if let Err(error) = replace_staged_file(&staged_previous, &previous_path) {
+        let _ = fs::remove_file(&staged_previous);
+        return Err(error);
+      }
+    }
+    Ok(_) => {}
+    Err(error) if error.kind() == io::ErrorKind::NotFound => {
+      let staged_backup = stage_file(&backup_path, &legacy_contents)?;
+      if let Err(error) = replace_staged_file(&staged_backup, &backup_path) {
+        let _ = fs::remove_file(&staged_backup);
+        return Err(error);
+      }
+    }
+    Err(error) => return Err(error),
+  }
+  set_read_only(&legacy_path, false)?;
+  fs::remove_file(legacy_path)
+}
+
+fn sync_lua_ls_config(config_directory: &Path) -> io::Result<()> {
+  fs::create_dir_all(config_directory)?;
+  let template: serde_json::Value = serde_json::from_str(LUA_LS_CONFIG)
+    .map_err(|error| io::Error::new(io::ErrorKind::InvalidData, error))?;
+  let config_path = config_directory.join(".luarc.json");
+  let current_contents = match fs::read(&config_path) {
+    Ok(contents) => Some(contents),
+    Err(error) if error.kind() == io::ErrorKind::NotFound => None,
+    Err(error) => return Err(error),
+  };
+  let mut config = match current_contents.as_deref() {
+    Some(contents) => serde_json::from_slice(contents)
+      .map_err(|error| io::Error::new(io::ErrorKind::InvalidData, error))?,
+    None => template.clone(),
+  };
+  for key in ["runtime.path", "workspace.library"] {
+    merge_luarc_paths(&mut config, &template, key)?;
+  }
+  let updated_contents = serde_json::to_vec_pretty(&config)
+    .map_err(|error| io::Error::new(io::ErrorKind::InvalidData, error))?;
+  if current_contents.as_deref() == Some(updated_contents.as_slice()) {
+    return Ok(());
+  }
+  if let Some(contents) = current_contents {
+    let backup_path = config_path.with_file_name(".luarc.json.old");
+    let staged_backup = stage_file(&backup_path, &contents)?;
+    if let Err(error) = replace_staged_file(&staged_backup, &backup_path) {
+      let _ = fs::remove_file(&staged_backup);
+      return Err(error);
+    }
+  }
+  let staged_config = stage_file(&config_path, &updated_contents)?;
+  if let Err(error) = replace_staged_file(&staged_config, &config_path) {
+    let _ = fs::remove_file(&staged_config);
+    return Err(error);
+  }
+  Ok(())
+}
+
+fn merge_luarc_paths(
+  config: &mut serde_json::Value,
+  template: &serde_json::Value,
+  key: &str,
+) -> io::Result<()> {
+  let defaults = template
+    .get(key)
+    .and_then(serde_json::Value::as_array)
+    .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidData, format!("invalid bundled {key}")))?;
+  let object = config.as_object_mut().ok_or_else(|| {
+    io::Error::new(io::ErrorKind::InvalidData, "LuaLS config must be a JSON object")
+  })?;
+  let paths = object
+    .entry(key)
+    .or_insert_with(|| serde_json::Value::Array(Vec::new()))
+    .as_array_mut()
+    .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidData, format!("{key} must be an array")))?;
+  for path in defaults {
+    if !paths.contains(path) {
+      paths.push(path.clone());
+    }
+  }
+  Ok(())
+}
+
+fn sync_lua_ls_data_files(data_directory: &Path) -> io::Result<()> {
+  fs::create_dir_all(data_directory)?;
+  sync_managed_lua_ls_file(&data_directory.join("defs.lua"), LUA_LS_DEFINITIONS.as_bytes())?;
+  sync_lua_ls_vendor_libraries(data_directory)
+}
+
+fn sync_lua_ls_vendor_libraries(data_directory: &Path) -> io::Result<()> {
+  let vendor_directory = data_directory.join("vendor");
+  fs::create_dir_all(&vendor_directory)?;
+  for (name, source) in LUA_LS_VENDOR_ASSETS {
+    sync_managed_lua_ls_file(&vendor_directory.join(name), source.as_bytes())?;
+  }
+  Ok(())
+}
+
+fn sync_managed_lua_ls_file(path: &Path, contents: &[u8]) -> io::Result<()> {
+  let current_contents = match fs::read(path) {
+    Ok(current_contents) if current_contents == contents => {
+      return set_read_only(path, true);
+    }
+    Ok(current_contents) => {
+      if !fs::metadata(path)?.permissions().readonly() {
+        return Ok(());
+      }
+      Some(current_contents)
+    }
+    Err(error) if error.kind() == io::ErrorKind::NotFound => None,
+    Err(error) => return Err(error),
+  };
+
+  if let Some(current_contents) = current_contents {
+    let file_name = path
+      .file_name()
+      .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, "managed file has no filename"))?;
+    let backup_name = if file_name == "defs.lua" {
+      "defs.old".to_owned()
+    } else {
+      format!("{}.old", file_name.to_string_lossy())
+    };
+    let backup_path = path.with_file_name(backup_name);
+    let staged_backup = stage_file(&backup_path, &current_contents)?;
+    if let Err(error) = replace_staged_file(&staged_backup, &backup_path) {
+      let _ = fs::remove_file(&staged_backup);
+      return Err(error);
+    }
+  }
+
+  let staged = stage_file(path, contents)?;
+  if let Err(error) = replace_staged_file(&staged, path) {
+    let _ = fs::remove_file(&staged);
+    return Err(error);
+  }
+  set_read_only(path, true)
 }
 
 fn confirm_definition_replacement(path: &Path) -> io::Result<bool> {
@@ -1052,13 +1313,174 @@ mod tests {
   use super::{
     Command,
     ConfigPlatform,
+    LUA_LS_DEFINITIONS,
+    LUA_LS_VENDOR_ASSETS,
     config_path_for,
+    data_directory_for,
     headless::ScriptInput,
+    initialize_config_files,
     keybinds_json,
     lua,
+    migrate_legacy_definitions,
     parse_args,
     resolve_config_path,
+    set_read_only,
+    sync_lua_ls_config,
+    sync_lua_ls_data_files,
   };
+
+  #[test]
+  fn lua_ls_data_files_are_installed_and_updated_with_backups() {
+    let directory = std::env::temp_dir().join(format!(
+      "zmux-lua-ls-data-test-{}-{}",
+      std::process::id(),
+      std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .expect("system clock after epoch")
+        .as_nanos(),
+    ));
+    sync_lua_ls_data_files(&directory).expect("install LuaLS data files");
+    assert_eq!(
+      std::fs::read_to_string(directory.join("defs.lua")).expect("read definitions"),
+      LUA_LS_DEFINITIONS,
+    );
+    for (name, source) in LUA_LS_VENDOR_ASSETS {
+      assert_eq!(
+        std::fs::read_to_string(directory.join("vendor").join(name)).expect("read vendor library"),
+        *source,
+      );
+    }
+
+    let definitions_path = directory.join("defs.lua");
+    set_read_only(&definitions_path, false).expect("make definitions writable");
+    std::fs::write(&definitions_path, "previous managed version").expect("modify definitions");
+    set_read_only(&definitions_path, true).expect("mark old definitions as managed");
+    sync_lua_ls_data_files(&directory).expect("update LuaLS data files");
+    assert_eq!(
+      std::fs::read_to_string(directory.join("defs.old")).expect("read previous definitions"),
+      "previous managed version",
+    );
+    assert_eq!(
+      std::fs::read_to_string(&definitions_path).expect("read refreshed definitions"),
+      LUA_LS_DEFINITIONS,
+    );
+    set_read_only(&definitions_path, false).expect("make definitions writable for cleanup");
+    for (name, _) in LUA_LS_VENDOR_ASSETS {
+      set_read_only(&directory.join("vendor").join(name), false)
+        .expect("make vendor library writable for cleanup");
+    }
+    std::fs::remove_dir_all(directory).expect("remove LuaLS data test directory");
+  }
+
+  #[test]
+  fn config_init_separates_config_files_from_lua_ls_data_files() {
+    let root = std::env::temp_dir().join(format!(
+      "zmux-config-init-layout-test-{}-{}",
+      std::process::id(),
+      std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .expect("system clock after epoch")
+        .as_nanos(),
+    ));
+    let config_directory = root.join("config");
+    let data_directory = root.join("data");
+    initialize_config_files(&config_directory, &data_directory, false)
+      .expect("initialize split config and data directories");
+
+    assert!(config_directory.join(".luarc.json").exists());
+    assert!(config_directory.join("zmux.lua.example").exists());
+    assert!(!config_directory.join("defs.lua").exists());
+    assert!(data_directory.join("defs.lua").exists());
+    for (name, _) in LUA_LS_VENDOR_ASSETS {
+      assert!(data_directory.join("vendor").join(name).exists());
+    }
+    set_read_only(&data_directory.join("defs.lua"), false)
+      .expect("make definitions writable for cleanup");
+    for (name, _) in LUA_LS_VENDOR_ASSETS {
+      set_read_only(&data_directory.join("vendor").join(name), false)
+        .expect("make vendor file writable for cleanup");
+    }
+    std::fs::remove_dir_all(root).expect("remove config init test directory");
+  }
+
+  #[test]
+  fn legacy_definitions_move_from_config_to_data_directory() {
+    let root = std::env::temp_dir().join(format!(
+      "zmux-lua-ls-migration-test-{}-{}",
+      std::process::id(),
+      std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .expect("system clock after epoch")
+        .as_nanos(),
+    ));
+    let config_directory = root.join("config");
+    let data_directory = root.join("data");
+    std::fs::create_dir_all(&config_directory).expect("create config directory");
+    std::fs::create_dir_all(&data_directory).expect("create data directory");
+    let legacy_path = config_directory.join("defs.lua");
+    std::fs::write(&legacy_path, "previous definitions").expect("write legacy definitions");
+    set_read_only(&legacy_path, true).expect("mark legacy definitions managed");
+
+    migrate_legacy_definitions(&config_directory, &data_directory).expect("migrate definitions");
+
+    assert!(!legacy_path.exists());
+    assert_eq!(
+      std::fs::read_to_string(data_directory.join("defs.lua")).expect("read migrated definitions"),
+      "previous definitions",
+    );
+    let migrated_path = data_directory.join("defs.lua");
+    assert!(
+      std::fs::metadata(&migrated_path)
+        .expect("stat migrated definitions")
+        .permissions()
+        .readonly()
+    );
+    set_read_only(&migrated_path, false).expect("make migrated definitions writable for cleanup");
+    std::fs::remove_dir_all(root).expect("remove migration test directory");
+  }
+
+  #[test]
+  fn lua_ls_config_adds_data_paths_and_preserves_user_settings() {
+    let directory = std::env::temp_dir().join(format!(
+      "zmux-lua-ls-config-test-{}-{}",
+      std::process::id(),
+      std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .expect("system clock after epoch")
+        .as_nanos(),
+    ));
+    sync_lua_ls_config(&directory).expect("install LuaLS config");
+
+    let config_path = directory.join(".luarc.json");
+    let mut config: serde_json::Value =
+      serde_json::from_slice(&std::fs::read(&config_path).expect("read LuaLS config"))
+        .expect("parse LuaLS config");
+    config["diagnostics.disable"] = serde_json::json!(["unused-local"]);
+    config["workspace.library"]
+      .as_array_mut()
+      .expect("workspace library paths")
+      .retain(|path| path != "${env:XDG_DATA_HOME}/zmux");
+    std::fs::write(
+      &config_path,
+      serde_json::to_vec_pretty(&config).expect("serialize customized LuaLS config"),
+    )
+    .expect("write customized LuaLS config");
+    sync_lua_ls_config(&directory).expect("merge managed paths into LuaLS config");
+
+    let updated: serde_json::Value =
+      serde_json::from_slice(&std::fs::read(&config_path).expect("read updated LuaLS config"))
+        .expect("parse updated LuaLS config");
+    assert_eq!(updated["diagnostics.disable"], serde_json::json!(["unused-local"]));
+    assert!(
+      updated["workspace.library"]
+        .as_array()
+        .expect("workspace library paths")
+        .iter()
+        .any(|path| path == "${env:XDG_DATA_HOME}/zmux")
+    );
+    assert!(directory.join(".luarc.json.old").exists());
+    std::fs::remove_dir_all(directory).expect("remove LuaLS config test directory");
+  }
 
   #[test]
   fn config_location_uses_standard_platform_directories() {
@@ -1092,6 +1514,50 @@ mod tests {
         Some(std::path::Path::new("C:/Users/test/AppData/Roaming")),
       ),
       Some(std::path::PathBuf::from("C:/Users/test/AppData/Roaming/zmux/zmux.lua")),
+    );
+  }
+
+  #[test]
+  fn data_location_uses_standard_platform_directories() {
+    let home = std::path::Path::new("/home/test");
+    assert_eq!(
+      data_directory_for(ConfigPlatform::Unix, None, Some(home), None),
+      Some(std::path::PathBuf::from("/home/test/.local/share/zmux")),
+    );
+    assert_eq!(
+      data_directory_for(
+        ConfigPlatform::Unix,
+        Some(std::path::Path::new("/tmp/data")),
+        Some(home),
+        None,
+      ),
+      Some(std::path::PathBuf::from("/tmp/data/zmux")),
+    );
+    assert_eq!(
+      data_directory_for(ConfigPlatform::MacOs, None, Some(home), None),
+      Some(std::path::PathBuf::from("/home/test/Library/Application Support/zmux")),
+    );
+    assert_eq!(
+      data_directory_for(
+        ConfigPlatform::Windows,
+        None,
+        Some(home),
+        Some(std::path::Path::new("C:/Users/test/AppData/Local")),
+      ),
+      Some(std::path::PathBuf::from("C:/Users/test/AppData/Local/zmux")),
+    );
+  }
+
+  #[test]
+  fn relative_xdg_data_home_is_ignored() {
+    assert_eq!(
+      data_directory_for(
+        ConfigPlatform::Unix,
+        Some(std::path::Path::new("relative/data")),
+        Some(std::path::Path::new("/home/test")),
+        None,
+      ),
+      Some(std::path::PathBuf::from("/home/test/.local/share/zmux")),
     );
   }
 

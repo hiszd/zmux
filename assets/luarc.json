@@ -1,7 +1,19 @@
 {
   "runtime.version": "LuaJIT",
+  "runtime.path": [
+    "?.lua",
+    "?/init.lua",
+    "${env:XDG_DATA_HOME}/zmux/vendor/?.lua",
+    "${env:HOME}/.local/share/zmux/vendor/?.lua",
+    "${env:HOME}/Library/Application Support/zmux/vendor/?.lua",
+    "${env:LOCALAPPDATA}/zmux/vendor/?.lua"
+  ],
   "workspace.library": [
-    "${workspaceFolder}"
+    "${workspaceFolder}",
+    "${env:XDG_DATA_HOME}/zmux",
+    "${env:HOME}/.local/share/zmux",
+    "${env:HOME}/Library/Application Support/zmux",
+    "${env:LOCALAPPDATA}/zmux"
   ],
   "diagnostics.globals": [
     "cmd",
