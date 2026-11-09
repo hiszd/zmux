@@ -81,6 +81,7 @@ const EMBEDDED_LUA_MODULES: &[(&str, &str)] = &[
   ("switch", include_str!("../../lua/vendor/switch.lua")),
   ("zmux.ui.pick", include_str!("../../lua/ui/pick.lua")),
   ("zmux.ui.text", include_str!("../../lua/ui/text.lua")),
+  ("zmux.ui.notifications", include_str!("../../lua/ui/notifications.lua")),
   ("zmux.ui.workspace", include_str!("../../lua/ui/workspace.lua")),
 ];
 
@@ -737,6 +738,15 @@ impl LuaConfig {
 
   pub fn invoke_key_callback(&self, callback: &Function) -> LuaResult<Vec<RuntimeCommand>> {
     self.invoke_callback(callback, ())
+  }
+
+  pub fn notify_error(&self, message: &str) -> LuaResult<Vec<RuntimeCommand>> {
+    let command: Table = self.lua.globals().get("cmd")?;
+    let ui: Table = command.get("ui")?;
+    let notify: Function = ui.get("notify")?;
+    let options = self.lua.create_table()?;
+    options.set("level", "err")?;
+    self.invoke_callback(&notify, (message, options))
   }
 
   fn drain_ui_lifecycle_callbacks(&self) -> LuaResult<()> {
@@ -4250,6 +4260,159 @@ mod tests {
         .get::<String>("replacement_called")
         .expect("replacement notification implementation was called"),
       "Message:warn"
+    );
+  }
+
+  #[test]
+  fn notification_rejects_arbitrary_tables_instead_of_treating_them_as_ui_nodes() {
+    use crossterm::event::{
+      KeyCode,
+      KeyModifiers,
+    };
+
+    let config = load_config(
+      r#"
+        local modal = cmd.ui.create({
+          type = "modal",
+          content = cmd.ui.text({ text = "Notify validation" }),
+          visible = true,
+          on_key = function(_, key) cmd.ui.notify(key) end,
+        })
+      "#,
+    )
+    .expect("notification validation config");
+    let (_, callback, handle) = config
+      .lua
+      .focused_ui_on_key()
+      .expect("modal on_key callback");
+    let error = config
+      .lua
+      .invoke_ui_key_callback(
+        &callback,
+        handle,
+        crossterm::event::KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE),
+      )
+      .expect_err("a key event table is not a UI node");
+    assert!(
+      error
+        .to_string()
+        .contains("notification content must be a string or UI node")
+    );
+  }
+
+  #[test]
+  fn notification_history_keeps_only_the_last_100_string_messages() {
+    use crossterm::event::{
+      KeyCode,
+      KeyModifiers,
+    };
+    use ratatui::{
+      buffer::Buffer,
+      layout::Rect,
+    };
+
+    let config = load_config(
+      r#"
+        opt.notify = { durations = { info = 1, err = 1 } }
+        local node = cmd.ui.text({ text = "Node notification" })
+        for index = 1, 101 do
+          cmd.ui.notify("Message " .. index)
+        end
+        cmd.ui.notify(node, { level = "err" })
+        collectgarbage("collect")
+        cmd.ui.show_notifications()
+      "#,
+    )
+    .expect("notification history config");
+    config
+      .lua
+      .expire_ui_toasts(std::time::Instant::now() + Duration::from_secs(1));
+
+    let render = |config: &AppConfig| {
+      let area = Rect::new(0, 0, 60, 20);
+      let mut buffer = Buffer::empty(area);
+      config.lua.render_ui_elements(area, &mut buffer);
+      buffer
+        .content
+        .iter()
+        .map(|cell| cell.symbol())
+        .collect::<String>()
+    };
+    let newest = render(&config);
+    assert!(newest.contains("Message 101"));
+    assert!(!newest.contains("Node notification"));
+
+    for _ in 0..99 {
+      invoke_focused_key(&config, KeyCode::Up, KeyModifiers::NONE);
+    }
+    let oldest = render(&config);
+    assert!(oldest.contains("Message 2"));
+    assert!(!oldest.contains("Message 1"));
+    assert!(!oldest.contains("Node notification"));
+
+    invoke_focused_key(&config, KeyCode::Up, KeyModifiers::NONE);
+    assert!(
+      render(&config).contains("Message 2"),
+      "history navigation should clamp at its oldest entry"
+    );
+  }
+
+  #[test]
+  fn default_notification_history_binding_uses_the_overridable_lua_viewer() {
+    let source = format!(
+      "{}\ncmd.ui.show_notifications = function() notification_viewer_overridden = true end",
+      DEFAULT_CONFIG_SOURCE,
+    );
+    let config = load_config(&source).expect("overridden notification viewer config");
+    let binding = config
+      .keymap
+      .binding_for(&parse_key_notation("tn").expect("notification history key"))
+      .expect("default notification history keybinding");
+
+    config
+      .lua
+      .invoke_key_callback(&binding)
+      .expect("invoke custom notification viewer");
+    assert!(
+      config
+        .lua
+        .lua
+        .globals()
+        .get::<bool>("notification_viewer_overridden")
+        .expect("custom notification viewer was called")
+    );
+  }
+
+  #[test]
+  fn recoverable_errors_use_the_overridable_error_notification() {
+    let config = load_config(
+      r#"
+        reported_errors = {}
+        cmd.ui.notify = function(message, options)
+          table.insert(reported_errors, message .. ":" .. options.level)
+        end
+      "#,
+    )
+    .expect("custom error notification config");
+
+    assert!(
+      config
+        .lua
+        .notify_error("UI callback failed")
+        .expect("report recoverable error")
+        .is_empty()
+    );
+    assert_eq!(
+      config
+        .lua
+        .lua
+        .globals()
+        .get::<Table>("reported_errors")
+        .expect("error notification history")
+        .sequence_values::<String>()
+        .collect::<LuaResult<Vec<_>>>()
+        .expect("collect reported errors"),
+      ["UI callback failed:err"]
     );
   }
 

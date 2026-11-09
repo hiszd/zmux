@@ -232,6 +232,9 @@ cmd.key.bind("th", function()
 		end
 	end)
 end, { desc = "Choose a style theme" })
+cmd.key.bind("tn", function()
+	cmd.ui.show_notifications()
+end, { desc = "Show notification history" })
 
 cmd.key.bind("<C-x>", function()
 	cmd.server.stop()

@@ -92,6 +92,8 @@ cmd.ui.pick = require("zmux.ui.pick")
 local workspace_ui = require("zmux.ui.workspace")
 cmd.ui.workspace_create = workspace_ui.create
 cmd.ui.workspace_edit = workspace_ui.edit
+local notifications = require("zmux.ui.notifications")
+cmd.ui.show_notifications = notifications.show
 
 local notification_styles = {
 	info = "Notify.Info",
@@ -110,8 +112,9 @@ function cmd.ui.notify(content, options)
 
 	local content_node
 	if type(content) == "string" then
+		notifications.record(content)
 		content_node = ui.text({ text = content })
-	elseif type(content) == "table" then
+	elseif type(content) == "table" and type(content.__zmux_ui_node) == "number" then
 		content_node = content
 	else
 		error("notification content must be a string or UI node")

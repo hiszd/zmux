@@ -251,9 +251,18 @@ pub fn run(
   result
 }
 
-fn list_sessions(endpoint: &Endpoint) -> Result<Vec<SessionSummary>, Box<dyn std::error::Error>> {
-  let Ok(mut stream) = transport::connect(endpoint) else {
-    return Ok(Vec::new());
+fn list_sessions(
+  endpoint: &Endpoint,
+  config: &lua::AppConfig,
+) -> Result<Vec<SessionSummary>, Box<dyn std::error::Error>> {
+  let mut stream = match transport::connect(endpoint) {
+    Ok(stream) => stream,
+    Err(error) => {
+      config
+        .lua
+        .notify_error(&format!("Could not list Sessions: {error}"))?;
+      return Ok(Vec::new());
+    }
   };
   write_frame(&mut stream, &ClientMessage::Admin(AdminRequest::ListSessions))?;
   let ServerMessage::AdminResult { result } = read_frame(&mut stream)? else {
@@ -324,7 +333,7 @@ fn pick_session_before_attach(
   dispatcher: &mut KeyDispatcher,
   deferred: &mut Vec<RuntimeCommand>,
 ) -> Result<(), Box<dyn std::error::Error>> {
-  let sessions = list_sessions(endpoint)?;
+  let sessions = list_sessions(endpoint, config)?;
   let names: Vec<_> = sessions
     .iter()
     .map(|session| session.number.clone())
@@ -836,6 +845,8 @@ struct Effects {
   awaited_requests: Vec<u64>,
   /// Terminal responses that must be forwarded to the server PTY.
   inputs: Vec<(u64, Vec<u8>)>,
+  /// Recoverable errors that must be shown to the Client user.
+  recoverable_errors: Vec<String>,
 }
 
 impl Effects {
@@ -847,6 +858,9 @@ impl Effects {
     self.commands.append(&mut other.commands);
     self.awaited_requests.append(&mut other.awaited_requests);
     self.inputs.append(&mut other.inputs);
+    self
+      .recoverable_errors
+      .append(&mut other.recoverable_errors);
   }
 }
 
@@ -906,6 +920,8 @@ enum ClientEvent {
   Input(Event),
   /// Message received from the server reader thread.
   Server(ServerMessage),
+  /// A recoverable terminal input reader failure.
+  InputError(String),
 }
 
 /// Creates the synthetic lifecycle events emitted after the initial handshake.
@@ -1123,18 +1139,44 @@ fn run_event_loop(
               }
             }
             Err(error) => {
-              trace.error("client.config_reload_callback", error.as_ref());
+              let error_effects = report_recoverable_error(
+                &mut ClientContext {
+                  session: &mut session,
+                  outer_size: &mut outer_size,
+                  viewport: &mut viewport,
+                  dispatcher: &mut dispatcher,
+                  sender: &sender,
+                  next_request_id: &mut next_request_id,
+                  lua: &config.lua,
+                  trace: &trace,
+                },
+                "Config reload callback",
+                error.as_ref(),
+              );
               reload_warning =
                 Some((format!("Config reload failed: {error}"), now + Duration::from_secs(4)));
-              needs_draw = true;
+              needs_draw |= error_effects.redraw;
             }
           }
         }
         Err(error) => {
-          trace.error("client.config_reload", &error);
+          let error_effects = report_recoverable_error(
+            &mut ClientContext {
+              session: &mut session,
+              outer_size: &mut outer_size,
+              viewport: &mut viewport,
+              dispatcher: &mut dispatcher,
+              sender: &sender,
+              next_request_id: &mut next_request_id,
+              lua: &config.lua,
+              trace: &trace,
+            },
+            "Config reload",
+            &error,
+          );
           reload_warning =
             Some((format!("Config reload failed: {error}"), now + Duration::from_secs(4)));
-          needs_draw = true;
+          needs_draw |= error_effects.redraw;
         }
       }
     }
@@ -1311,7 +1353,10 @@ fn run_event_loop(
           let _ = tab_id;
           send_request(&sender, &mut next_request_id, ClientRequest::Input(input.clone()))?;
         }
-        if !effects.events.is_empty() || !effects.commands.is_empty() {
+        if !effects.events.is_empty()
+          || !effects.commands.is_empty()
+          || !effects.recoverable_errors.is_empty()
+        {
           effects = dispatch_ui_events(effects, &mut ClientContext {
             session: &mut session,
             outer_size: &mut outer_size,
@@ -1352,6 +1397,25 @@ fn run_event_loop(
         if effects.quit {
           break 'event_loop;
         }
+      }
+      Ok(ClientEvent::InputError(message)) => {
+        let effects = report_recoverable_message(
+          &mut ClientContext {
+            session: &mut session,
+            outer_size: &mut outer_size,
+            viewport: &mut viewport,
+            dispatcher: &mut dispatcher,
+            sender: &sender,
+            next_request_id: &mut next_request_id,
+            lua: &config.lua,
+            trace: &trace,
+          },
+          &message,
+        );
+        if effects.quit {
+          break 'event_loop;
+        }
+        needs_draw |= effects.redraw;
       }
       Err(RecvTimeoutError::Timeout) => {
         let now = Instant::now();
@@ -1395,14 +1459,20 @@ fn run_event_loop(
                   lua: &config.lua,
                   trace: &trace,
                 })?,
-                Err(error) => {
-                  trace.error("lua.key_callback_timeout", &error);
-                  session.key_warning = Some((
-                    format!("Key callback: {error}"),
-                    Instant::now() + Duration::from_secs(3),
-                  ));
-                  Effects::default()
-                }
+                Err(error) => report_recoverable_error(
+                  &mut ClientContext {
+                    session: &mut session,
+                    outer_size: &mut outer_size,
+                    viewport: &mut viewport,
+                    dispatcher: &mut dispatcher,
+                    sender: &sender,
+                    next_request_id: &mut next_request_id,
+                    lua: &config.lua,
+                    trace: &trace,
+                  },
+                  "Key callback",
+                  &error,
+                ),
               };
               trace.mark("lua-key-timeout-callback-complete");
               effects.redraw = true;
@@ -1562,11 +1632,19 @@ fn spawn_input_reader(
             }
             Err(error) => {
               trace.mark(&format!("input-reader-error {error}"));
+              let _ = sender
+                .send(ClientEvent::InputError(format!("Terminal input read failed: {error}")));
               break;
             }
           },
           Ok(false) => {}
-          Err(_) => break,
+          Err(error) => {
+            if !stop.load(Ordering::Relaxed) {
+              let _ = sender
+                .send(ClientEvent::InputError(format!("Terminal input polling failed: {error}")));
+            }
+            break;
+          }
         }
       }
     })
@@ -1599,10 +1677,12 @@ fn handle_server_message(message: ServerMessage, session: &mut ClientSession) ->
         redraw: true,
         ..Effects::default()
       };
-      if let Err(error) = SystemClipboard.write(&text)
-        && session.set_last_error(Some(format!("clipboard: {error}")))
-      {
-        effects.events.push(last_error_changed_event());
+      if let Err(error) = SystemClipboard.write(&text) {
+        let error_message = format!("clipboard: {error}");
+        if session.set_last_error(Some(error_message.clone())) {
+          effects.events.push(last_error_changed_event());
+        }
+        effects.recoverable_errors.push(error_message);
       }
       effects
     }
@@ -1631,9 +1711,12 @@ fn handle_server_message(message: ServerMessage, session: &mut ClientSession) ->
         redraw: true,
         ..Effects::default()
       };
-      if session.set_last_error(Some(error)) {
+      if session.set_last_error(Some(error.clone())) {
         effects.events.push(last_error_changed_event());
       }
+      effects
+        .recoverable_errors
+        .push(format!("Application error: {error}"));
       effects
     }
     ServerMessage::Reply { result: Ok(()), .. } => {
@@ -1849,19 +1932,56 @@ fn diff_session_state(old: &SessionSnapshot, new: &SessionSnapshot) -> Vec<UiEve
   events
 }
 
+fn report_recoverable_error(
+  context: &mut ClientContext<'_>,
+  source: &str,
+  error: &dyn std::error::Error,
+) -> Effects {
+  report_recoverable_message(context, &format!("{source}: {error}"))
+}
+
+fn report_recoverable_message(context: &mut ClientContext<'_>, message: &str) -> Effects {
+  let error = std::io::Error::other(message.to_owned());
+  context.trace.error("client.recoverable_error", &error);
+  let commands = match context.lua.notify_error(message) {
+    Ok(commands) => commands,
+    Err(error) => {
+      context.trace.error("lua.error_notification", &error);
+      context.session.key_warning = Some((
+        format!("{message} (notification failed: {error})"),
+        Instant::now() + Duration::from_secs(3),
+      ));
+      return Effects {
+        redraw: true,
+        ..Effects::default()
+      };
+    }
+  };
+  match execute_runtime_commands(commands, context) {
+    Ok(effects) => effects,
+    Err(error) => {
+      context
+        .trace
+        .error("lua.error_notification_commands", error.as_ref());
+      context.session.key_warning = Some((
+        format!("{message} (notification failed: {error})"),
+        Instant::now() + Duration::from_secs(3),
+      ));
+      Effects {
+        redraw: true,
+        ..Effects::default()
+      }
+    }
+  }
+}
+
 fn execute_pending_ui_lifecycle_callbacks(
   context: &mut ClientContext<'_>,
 ) -> Result<Effects, Box<dyn std::error::Error>> {
   let commands = match context.lua.flush_ui_lifecycle_callbacks() {
     Ok(commands) => commands,
     Err(error) => {
-      context.trace.error("lua.ui_lifecycle_callback", &error);
-      context.session.key_warning =
-        Some((format!("UI lifecycle callback: {error}"), Instant::now() + Duration::from_secs(3)));
-      return Ok(Effects {
-        redraw: true,
-        ..Effects::default()
-      });
+      return Ok(report_recoverable_error(context, "UI lifecycle callback", &error));
     }
   };
   execute_runtime_commands(commands, context)
@@ -1918,15 +2038,7 @@ fn handle_input(
         .mark(&format!("modal-ui-key-callback-start key={key:?}"));
       let effects = match context.lua.invoke_ui_key_callback(&callback, handle, *key) {
         Ok(commands) => execute_runtime_commands(commands, context)?,
-        Err(error) => {
-          context.trace.error("lua.ui_key_callback", &error);
-          context.session.key_warning =
-            Some((format!("UI key callback: {error}"), Instant::now() + Duration::from_secs(3)));
-          Effects {
-            redraw: true,
-            ..Effects::default()
-          }
-        }
+        Err(error) => report_recoverable_error(context, "UI key callback", &error),
       };
       context.trace.mark("modal-ui-key-callback-complete");
       return Ok(effects);
@@ -1959,15 +2071,7 @@ fn handle_input(
         .mark(&format!("ui-key-callback-start key={key:?}"));
       let effects = match context.lua.invoke_ui_key_callback(&callback, handle, *key) {
         Ok(commands) => execute_runtime_commands(commands, context)?,
-        Err(error) => {
-          context.trace.error("lua.ui_key_callback", &error);
-          context.session.key_warning =
-            Some((format!("UI key callback: {error}"), Instant::now() + Duration::from_secs(3)));
-          Effects {
-            redraw: true,
-            ..Effects::default()
-          }
-        }
+        Err(error) => report_recoverable_error(context, "UI key callback", &error),
       };
       context.trace.mark("ui-key-callback-complete");
       return Ok(effects);
@@ -2074,10 +2178,7 @@ fn handle_input(
               }
             }
             Err(error) => {
-              context.trace.error("lua.key_callback", &error);
-              context.session.key_warning =
-                Some((format!("Key callback: {error}"), now + Duration::from_secs(3)));
-              effects.redraw = true;
+              effects.merge(report_recoverable_error(context, "Key callback", &error));
             }
           }
           effects.redraw |= leader_changed;
@@ -2126,15 +2227,7 @@ fn handle_input(
         {
           Ok(commands) => commands,
           Err(error) => {
-            context.trace.error("lua.ui_paste_callback", &error);
-            context.session.key_warning = Some((
-              format!("UI paste callback: {error}"),
-              Instant::now() + Duration::from_secs(3),
-            ));
-            return Ok(Effects {
-              redraw: true,
-              ..Effects::default()
-            });
+            return Ok(report_recoverable_error(context, "UI paste callback", &error));
           }
         };
         return execute_runtime_commands(commands, context);
@@ -2225,6 +2318,10 @@ fn dispatch_ui_events(
   let mut effects = effects;
   let commands = std::mem::take(&mut effects.commands);
   effects.merge(execute_runtime_commands(commands, context)?);
+  let errors = std::mem::take(&mut effects.recoverable_errors);
+  for error in errors {
+    effects.merge(report_recoverable_message(context, &error));
+  }
   let mut pending: VecDeque<_> = effects.events.drain(..).collect();
   let mut dispatched = 0;
   while let Some(event) = pending.pop_front() {
@@ -2253,8 +2350,8 @@ fn dispatch_ui_events(
       let commands = match context.lua.invoke_event_handler(&callback, &event) {
         Ok(commands) => commands,
         Err(error) => {
-          context.trace.error(&callback_context, &error);
-          return Err(error.into());
+          effects.merge(report_recoverable_error(context, &callback_context, &error));
+          continue;
         }
       };
       context
@@ -2296,8 +2393,8 @@ fn dispatch_ui_events(
       {
         Ok(commands) => commands,
         Err(error) => {
-          context.trace.error(&callback_context, &error);
-          return Err(error.into());
+          effects.merge(report_recoverable_error(context, &callback_context, &error));
+          continue;
         }
       };
       context
@@ -2712,7 +2809,15 @@ mod tests {
   }
 
   #[test]
-  fn last_error_changes_emit_targeted_ui_events() {
+  fn last_error_changes_emit_targeted_ui_events_and_notifications() {
+    use ratatui::{
+      buffer::Buffer,
+      layout::Rect,
+    };
+
+    let config =
+      lua::load_config(r#"cmd.key.bind("nh", function() cmd.ui.show_notifications() end)"#)
+        .expect("notification history keybinding");
     let snapshot = SessionSnapshot {
       number: "1".to_owned(),
       workspaces: Vec::new(),
@@ -2747,6 +2852,7 @@ mod tests {
       &mut session,
     );
     assert!(repeated.events.is_empty(), "unchanged errors should not emit events");
+    assert_eq!(repeated.recoverable_errors, ["Application error: command failed"]);
 
     let cleared = handle_server_message(
       ServerMessage::Reply {
@@ -2763,6 +2869,49 @@ mod tests {
         .collect::<Vec<_>>(),
       vec!["LastErrorChanged"]
     );
+    let mut outer_size = (80, 24);
+    let mut viewport = Viewport {
+      rows: 24,
+      columns: 80,
+    };
+    let mut dispatcher = KeyDispatcher::new(
+      normalize_prefix_key("<C-Space>").expect("prefix"),
+      Duration::from_millis(700),
+      KeyMap::default(),
+    );
+    let (sender, _receiver) = std::sync::mpsc::channel();
+    let mut next_request_id = 1;
+    let trace = crate::trace::Trace::from_environment();
+    let mut context = ClientContext {
+      session: &mut session,
+      outer_size: &mut outer_size,
+      viewport: &mut viewport,
+      dispatcher: &mut dispatcher,
+      sender: &sender,
+      next_request_id: &mut next_request_id,
+      lua: &config.lua,
+      trace: &trace,
+    };
+    dispatch_ui_events(failed, &mut context).expect("notify handled Server error");
+    dispatch_ui_events(repeated, &mut context).expect("notify repeated Server error");
+    let binding = config
+      .keymap
+      .binding_for(&crate::input::key_notation::parse_key_notation("nh").expect("history key"))
+      .expect("notification history binding");
+    config
+      .lua
+      .invoke_key_callback(&binding)
+      .expect("open notification history");
+    let area = Rect::new(0, 0, 80, 24);
+    let mut buffer = Buffer::empty(area);
+    config.lua.render_ui_elements(area, &mut buffer);
+    let rendered = buffer
+      .content
+      .iter()
+      .map(|cell| cell.symbol())
+      .collect::<String>();
+    assert!(rendered.contains("Application error: command failed"));
+    assert!(rendered.contains("1/2"), "repeated errors should each be retained");
   }
 
   // Developer approved: do not remove.
@@ -2849,7 +2998,12 @@ mod tests {
 
   // Developer approved: do not remove.
   #[test]
-  fn lua_event_commands_wait_for_callback_completion() {
+  fn lua_event_callback_errors_are_notified_without_running_queued_commands() {
+    use ratatui::{
+      buffer::Buffer,
+      layout::Rect,
+    };
+
     let config = lua::load_config(
       r#"
             cmd.event.on("TabSelected", function(event)
@@ -2858,6 +3012,7 @@ mod tests {
                     error("expected callback failure")
                 end
             end)
+            cmd.key.bind("nh", function() cmd.ui.show_notifications() end)
             "#,
     )
     .expect("event callback config");
@@ -2934,7 +3089,7 @@ mod tests {
         }))
     );
 
-    let error = match dispatch_ui_events(
+    let effects = dispatch_ui_events(
       Effects {
         events: vec![lua::AppEvent {
           name: "TabSelected".to_owned(),
@@ -2944,12 +3099,34 @@ mod tests {
         ..Effects::default()
       },
       &mut context,
-    ) {
-      Ok(_) => panic!("failed callback should abort event dispatch"),
-      Err(error) => error,
-    };
-    assert!(error.to_string().contains("expected callback failure"));
+    )
+    .expect("recover from a failed Lua callback");
+    assert!(effects.redraw);
     assert!(matches!(receiver.try_recv(), Err(std::sync::mpsc::TryRecvError::Empty)));
+
+    let binding = config
+      .keymap
+      .binding_for(
+        &crate::input::key_notation::parse_key_notation("nh").expect("notification history key"),
+      )
+      .expect("notification history binding");
+    config
+      .lua
+      .invoke_key_callback(&binding)
+      .expect("open notification history");
+
+    let area = Rect::new(0, 0, 80, 24);
+    let mut buffer = Buffer::empty(area);
+    config.lua.render_ui_elements(area, &mut buffer);
+    let rendered = buffer
+      .content
+      .iter()
+      .map(|cell| cell.symbol())
+      .collect::<String>();
+    assert!(
+      rendered.contains("expected callback failure"),
+      "callback errors should be retained in notification history: {rendered:?}"
+    );
   }
 
   #[test]

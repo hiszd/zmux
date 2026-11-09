@@ -311,7 +311,8 @@
 
 ---@class ZmuxUiApi Constructors are available during config loading and mutation-safe callbacks.
 ---@field pick ZmuxUiPickApi Built-in item, file, and directory picker functions; each can be replaced independently.
----@field notify fun(content: ZmuxNotificationContent, options?: ZmuxNotificationCallOptions) Show a styled notification; content may be text or a UI node tree.
+---@field notify fun(content: ZmuxNotificationContent, options?: ZmuxNotificationCallOptions) Show a styled notification; string messages are retained in the default 100-message text history, while UI nodes are shown but not saved.
+---@field show_notifications fun() Open the default Lua notification history dialog; replace this function to customize the viewer.
 ---@field redraw fun() Request a client redraw.
 ---@field create fun(options: ZmuxUiElementOptions): ZmuxUiElementHandle Create a Bar, Drawer, Modal, Popover, Bottom Panel, or Toast.
 ---@field workspace_create fun() Open the default Workspace creation dialog; replace this function to customize it.
