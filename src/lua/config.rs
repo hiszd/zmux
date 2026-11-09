@@ -4404,6 +4404,137 @@ mod tests {
   }
 
   #[test]
+  fn opening_workspace_editor_twice_reuses_one_visible_dialog() {
+    use crossterm::event::{
+      KeyCode,
+      KeyModifiers,
+    };
+
+    let config = load_config("cmd.key.bind('we', function() cmd.ui.workspace_edit() end)")
+      .expect("Workspace edit binding");
+    let mut state = snapshot();
+    state.session = Some(SessionSnapshot {
+      number: "project".to_owned(),
+      active_workspace_id: 42,
+      workspaces: vec![zmux::protocol::WorkspaceSnapshot {
+        id: 42,
+        name: "frontend".to_owned(),
+        explicit_name: None,
+        working_directory: "/work/frontend".into(),
+        tabs: Vec::new(),
+        active_tab_id: 0,
+      }],
+    });
+    config
+      .lua
+      .sync_state(&state)
+      .expect("sync active Workspace");
+    let binding = config
+      .keymap
+      .binding_for(&parse_key_notation("we").expect("Workspace edit key"))
+      .expect("Workspace edit binding");
+
+    config
+      .lua
+      .invoke_key_callback(&binding)
+      .expect("open editor");
+    config
+      .lua
+      .invoke_key_callback(&binding)
+      .expect("open editor again");
+    assert!(config.lua.focused_ui_captures_input());
+    invoke_focused_key(&config, KeyCode::Esc, KeyModifiers::NONE);
+
+    assert!(
+      config.lua.focused_ui().is_none(),
+      "one Escape should close the single Workspace editor"
+    );
+  }
+
+  #[test]
+  fn workspace_editor_regains_focus_after_repeated_directory_selection() {
+    use crossterm::event::{
+      KeyCode,
+      KeyModifiers,
+    };
+
+    let directory = std::env::temp_dir().join(format!(
+      "zmux-workspace-focus-test-{}-{}",
+      std::process::id(),
+      std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .expect("system clock after epoch")
+        .as_nanos(),
+    ));
+    let child_directory = directory.join("child");
+    std::fs::create_dir_all(&child_directory).expect("create Workspace focus directory");
+    let config = load_config("cmd.key.bind('we', function() cmd.ui.workspace_edit() end)")
+      .expect("Workspace edit binding");
+    let mut state = snapshot();
+    state.session = Some(SessionSnapshot {
+      number: "project".to_owned(),
+      active_workspace_id: 42,
+      workspaces: vec![zmux::protocol::WorkspaceSnapshot {
+        id: 42,
+        name: "project".to_owned(),
+        explicit_name: None,
+        working_directory: directory.clone(),
+        tabs: Vec::new(),
+        active_tab_id: 0,
+      }],
+    });
+    config
+      .lua
+      .sync_state(&state)
+      .expect("sync active Workspace");
+    let binding = config
+      .keymap
+      .binding_for(&parse_key_notation("we").expect("Workspace edit key"))
+      .expect("Workspace edit binding");
+    config
+      .lua
+      .invoke_key_callback(&binding)
+      .expect("open editor");
+    let editor_id = config
+      .lua
+      .focused_ui()
+      .expect("Workspace editor is focused");
+    config
+      .lua
+      .invoke_key_callback(&binding)
+      .expect("reopen editor");
+    assert_eq!(
+      config.lua.focused_ui(),
+      Some(editor_id),
+      "reopening the editor should not replace its focused Modal"
+    );
+
+    invoke_focused_key(&config, KeyCode::Char('e'), KeyModifiers::NONE);
+    for character in "child".chars() {
+      invoke_focused_key(&config, KeyCode::Char(character), KeyModifiers::NONE);
+    }
+    invoke_focused_key(&config, KeyCode::Enter, KeyModifiers::NONE);
+    invoke_focused_key(&config, KeyCode::Enter, KeyModifiers::NONE);
+    assert_eq!(
+      config.lua.focused_ui(),
+      Some(editor_id),
+      "directory navigation should return focus to the same editor"
+    );
+
+    invoke_focused_key(&config, KeyCode::Char('e'), KeyModifiers::NONE);
+    invoke_focused_key(&config, KeyCode::Enter, KeyModifiers::NONE);
+    assert_eq!(
+      config.lua.focused_ui(),
+      Some(editor_id),
+      "a second directory selection should still return focus to the editor"
+    );
+    invoke_focused_key(&config, KeyCode::Esc, KeyModifiers::NONE);
+    assert!(config.lua.focused_ui().is_none());
+
+    std::fs::remove_dir_all(directory).expect("remove Workspace focus directory");
+  }
+
+  #[test]
   fn workspace_edit_dialog_submits_blank_name_as_keep_existing() {
     use crossterm::event::{
       KeyCode,

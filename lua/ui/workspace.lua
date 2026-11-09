@@ -3,6 +3,9 @@ local style = cmd.style
 local text = require("zmux.ui.text")
 
 local workspace_ui = {}
+local active_dialog
+local active_dialog_mode
+local active_workspace_id
 
 local function directory_name(path)
 	local trimmed = path:gsub("[\\/]+$", "")
@@ -10,10 +13,17 @@ local function directory_name(path)
 end
 
 local function open_dialog(mode, workspace)
+	local workspace_id = workspace and workspace.id
+	if active_dialog then
+		if active_dialog_mode == mode and active_workspace_id == workspace_id then
+			return
+		end
+		active_dialog.hide()
+	end
+
 	local working_directory = workspace and workspace.working_directory
 		or (g.active_workspace and g.active_workspace.working_directory)
 		or launch.working_directory
-	local workspace_id = workspace and workspace.id
 	local current_name = workspace and workspace.name or nil
 	local explicit_name = workspace and workspace.explicit_name ~= nil
 	local name = workspace and workspace.explicit_name or ""
@@ -75,6 +85,13 @@ local function open_dialog(mode, workspace)
 		type = "modal",
 		title = mode == "create" and "Create Workspace" or "Edit Workspace",
 		content = ui.column({ directory_text, name_text, footer }),
+		on_hide = function(element)
+			if active_dialog == element then
+				active_dialog = nil
+				active_dialog_mode = nil
+				active_workspace_id = nil
+			end
+		end,
 		on_key = function(_, key)
 			if key.key == "<Esc>" then
 				dialog.hide()
@@ -111,6 +128,9 @@ local function open_dialog(mode, workspace)
 			end
 		end,
 	})
+	active_dialog = dialog
+	active_dialog_mode = mode
+	active_workspace_id = workspace_id
 	dialog.show()
 end
 
