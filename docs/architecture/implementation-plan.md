@@ -61,10 +61,10 @@ Introduce a library-facing domain module so tests and the future Server use the 
 
 ### 5. Add Workspace and picker interactions
 
-- Remove the built-in Workspace Drawer; users may build Workspace navigation through the generic UI Element and Layout APIs. Keep Workspace creation/editing dialogs and the generic Fuzzy Picker as separate built-in interactions.
-- Implement Workspace create/edit dialogs with a working-directory selector and optional name field. Tab moves to the name field; an empty name uses the directory basename. Creating a Workspace spawns one initial Tab in the chosen directory and immediately activates the new Workspace. Create and edit are separately bindable actions.
-- Implement the generic Fuzzy Picker as a reusable modal over a supplied list. Enter invokes the completion callback with the selected item; Escape invokes it with `nil`. Keep it generic rather than adding picker-specific binding behavior.
-- Test the UI state machine independently from terminal rendering, then add manual TUI tests for focus, overlay, selection, cancellation, and narrow terminals.
+- Remove the built-in Workspace Drawer; users may build Workspace navigation through the generic UI Element and Layout APIs. Implement Workspace dialogs and pickers as default Lua UI functions rather than Rust-owned screens.
+- Expose `cmd.ui.workspace_create()` and `cmd.ui.workspace_edit()` as overridable default Lua dialogs. Share a path-picker implementation behind `cmd.ui.pick.file(start_path, callback)` and `cmd.ui.pick.dir(start_path, callback)`; retain the generic item picker at `cmd.ui.pick.item(items, callback)`. The directory picker navigates and selects directories; the file picker navigates and selects files.
+- Workspace dialogs use a directory selector and optional name field. Tab and Shift+Tab switch fields; blank edit names preserve the existing name, while omitted create names use the Server default. Creating a Workspace spawns one initial Tab in the chosen directory and immediately activates it. Create and edit are separately bindable actions.
+- Test the public Lua picker and Workspace dialog interfaces through UI key callbacks and queued Server mutations, then add manual TUI tests for focus, overlay, selection, cancellation, and narrow terminals.
 
 ### 6. Preserve and extend the Lua configuration contract
 

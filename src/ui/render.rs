@@ -12,7 +12,6 @@
 //! let view = UiRender {
 //!     screen: terminal_screen,
 //!     leader_mode: false,
-//!     modal: None,
 //!     which_key: WhichKeyPopup::default(),
 //!     key_warning: None,
 //!     options,
@@ -128,23 +127,6 @@ impl std::str::FromStr for CursorShape {
   }
 }
 
-/// A centered modal containing an optional query, selectable rows, and footer.
-///
-/// Rows are vertically scrolled so `selected_row` remains visible. The modal
-/// owns no state: callers update these references and render again after input.
-pub struct ModalOverlay<'a> {
-  /// Title displayed in the border.
-  pub title: &'a str,
-  /// Optional query line rendered before the rows.
-  pub query: Option<&'a str>,
-  /// Candidate rows rendered below the query.
-  pub rows: &'a [String],
-  /// Row to highlight and keep visible, if any.
-  pub selected_row: Option<usize>,
-  /// Help or status text pinned to the bottom.
-  pub footer: &'a str,
-}
-
 /// All application state required for one [`draw`] call.
 ///
 /// This is a short-lived, immutable view assembled by the application. The
@@ -157,8 +139,6 @@ pub struct UiRender<'a> {
   pub cursor_visible: bool,
   /// Whether the leader key mode indicator is active.
   pub leader_mode: bool,
-  /// Optional modal drawn over the panel.
-  pub modal: Option<ModalOverlay<'a>>,
   /// Which-key popup shown while leader input is active.
   pub which_key: WhichKeyPopup,
   /// Optional warning drawn over the bottom-most visible Bar.
@@ -288,8 +268,8 @@ pub fn pane_size(width: u16, height: u16, options: &UiOptions) -> (u16, u16) {
 /// Renders one complete UI frame.
 ///
 /// The sequence is significant: retained Bars and the PTY are painted first,
-/// then UI overlays, the modal, and the which-key popup. Overlays can obscure
-/// terminal content without changing the terminal model.
+/// then configurable UI Elements and the which-key popup. UI overlays can
+/// obscure terminal content without changing the terminal model.
 pub fn draw(frame: &mut Frame<'_>, view: &UiRender<'_>) -> mlua::Result<()> {
   let frame_started = Instant::now();
   let area = frame.area();
@@ -309,7 +289,7 @@ pub fn draw(frame: &mut Frame<'_>, view: &UiRender<'_>) -> mlua::Result<()> {
     rect_detail(Some(layout.pty)),
     rect_detail(Some(layout.pane)),
   ));
-  let which_key_area = if view.modal.is_none() && view.leader_mode {
+  let which_key_area = if view.leader_mode {
     view.which_key.popup_area(area)
   } else {
     None
@@ -359,9 +339,6 @@ pub fn draw(frame: &mut Frame<'_>, view: &UiRender<'_>) -> mlua::Result<()> {
       .render(layout.pty, buffer);
     render_screen(buffer, layout.pane, screen);
     view.lua.render_ui_elements(layout.panel, buffer);
-    if let Some(modal) = &view.modal {
-      modal.render(layout.panel, buffer, &view.lua.style_registry());
-    }
   }
   let buffer_duration = buffer_started.elapsed();
   view.trace.duration(
@@ -378,9 +355,7 @@ pub fn draw(frame: &mut Frame<'_>, view: &UiRender<'_>) -> mlua::Result<()> {
   if let Some(warning) = view.reload_warning {
     render_reload_warning(area, warning, frame.buffer_mut(), &view.lua.style_registry());
   }
-  if view.modal.is_none()
-    && let Some((true, row, column)) = cursor
-  {
+  if let Some((true, row, column)) = cursor {
     frame.set_cursor_position(Position::new(layout.pane.x + column, layout.pane.y + row));
   }
 
@@ -425,103 +400,6 @@ fn render_reload_warning(
         .border_style(styles.resolve("Warning.Reload")),
     )
     .render(popup, buffer);
-}
-
-impl ModalOverlay<'_> {
-  /// Sizes the modal to its content, centers it, and scrolls rows around the
-  /// selected entry when the available height is too small.
-  pub fn render(&self, area: Rect, buffer: &mut ratatui::buffer::Buffer, styles: &StyleRegistry) {
-    let modal = self;
-    if area.is_empty() {
-      return;
-    }
-    let widest_row = modal
-      .rows
-      .iter()
-      .map(|row| UnicodeWidthStr::width(row.as_str()))
-      .max()
-      .unwrap_or(0);
-    let width = widest_row
-      .max(UnicodeWidthStr::width(modal.title))
-      .max(UnicodeWidthStr::width(modal.footer))
-      .max(
-        modal
-          .query
-          .map_or(0, |query| UnicodeWidthStr::width(query) + 2),
-      )
-      .saturating_add(8)
-      .min(usize::from(area.width)) as u16;
-    let desired_height = modal.rows.len() + usize::from(modal.query.is_some()) + 3;
-    let height = desired_height.max(7).min(usize::from(area.height)) as u16;
-    if width == 0 || height == 0 {
-      return;
-    }
-    let modal_area = Rect::new(
-      area.x + area.width.saturating_sub(width) / 2,
-      area.y + area.height.saturating_sub(height) / 2,
-      width,
-      height,
-    );
-    Clear.render(modal_area, buffer);
-    let block = Block::default()
-      .borders(Borders::ALL)
-      .title(modal.title)
-      .border_style(styles.resolve("Modal.Border"))
-      .style(styles.resolve("Modal.Background"));
-    let inner = block.inner(modal_area);
-    block.render(modal_area, buffer);
-
-    let mut y = inner.y;
-    if let Some(query) = modal.query
-      && y < inner.y.saturating_add(inner.height)
-    {
-      draw_styled_text(
-        buffer,
-        inner,
-        y,
-        inner.x,
-        &format!("> {query}"),
-        styles.resolve("Modal.Query"),
-      );
-      y += 1;
-    }
-    let bottom = inner.y.saturating_add(inner.height);
-    let rows_available = bottom.saturating_sub(y).saturating_sub(1) as usize;
-    let start = if modal.rows.len() > rows_available && rows_available > 0 {
-      modal
-        .selected_row
-        .unwrap_or_default()
-        .saturating_sub(rows_available - 1)
-        .min(modal.rows.len() - rows_available)
-    } else {
-      0
-    };
-    for (index, text) in modal
-      .rows
-      .iter()
-      .enumerate()
-      .skip(start)
-      .take(rows_available)
-    {
-      let style = if modal.selected_row == Some(index) {
-        styles.resolve("Modal.Selected")
-      } else {
-        styles.resolve("Modal.Item")
-      };
-      draw_styled_text(buffer, inner, y, inner.x, text, style);
-      y += 1;
-    }
-    if y < bottom {
-      draw_styled_text(
-        buffer,
-        inner,
-        bottom - 1,
-        inner.x,
-        modal.footer,
-        styles.resolve("Modal.Footer"),
-      );
-    }
-  }
 }
 
 /// Draws styled text within a rectangular area, clipping at its right edge.

@@ -141,7 +141,8 @@
 ---@field desc? string Optional description; Modal elements display described bindings in a bottom legend.
 
 ---@class ZmuxUiKey
----@field key string Neovim-notation key that triggered the binding.
+---@field key string Neovim-notation key that triggered the binding, including modifiers.
+---@field text? string Printable character produced by the key, with Shift applied; nil for modified command keys.
 ---@field ctrl boolean Whether Control was pressed.
 ---@field alt boolean Whether Alt was pressed.
 ---@field shift boolean Whether Shift was pressed.
@@ -303,11 +304,18 @@
 ---@field apply_theme fun(name: string) Atomically apply a registered theme; groups it omits remain unchanged.
 ---@field themes fun(): string[] Return registered theme names in sorted order.
 
+---@class ZmuxUiPickApi
+---@field item fun(items: ZmuxPickerItem[], callback: fun(item: any|nil)) Open a generic fuzzy picker and call back with the chosen item or nil on Escape.
+---@field file fun(start_path: string, callback: fun(path: string|nil)) Open a file picker from an absolute directory and call back with the selected path or nil on Escape.
+---@field dir fun(start_path: string, callback: fun(path: string|nil)) Open a directory picker from an absolute directory and call back with the selected path or nil on Escape.
+
 ---@class ZmuxUiApi Constructors are available during config loading and mutation-safe callbacks.
----@field pick fun(items: ZmuxPickerItem[], callback: fun(item: any|nil)) Open a generic fuzzy picker from a key or event callback and later call back with the chosen item or nil on Escape.
+---@field pick ZmuxUiPickApi Built-in item, file, and directory picker functions; each can be replaced independently.
 ---@field notify fun(content: ZmuxNotificationContent, options?: ZmuxNotificationCallOptions) Show a styled notification; content may be text or a UI node tree.
 ---@field redraw fun() Request a client redraw.
 ---@field create fun(options: ZmuxUiElementOptions): ZmuxUiElementHandle Create a Bar, Drawer, Modal, Popover, Bottom Panel, or Toast.
+---@field workspace_create fun() Open the default Workspace creation dialog; replace this function to customize it.
+---@field workspace_edit fun() Open the default active Workspace editor; replace this function to customize it.
 ---@field text fun(options: ZmuxTextOptions): ZmuxTextHandle Create a Text node.
 ---@field row fun(children: ZmuxLayoutChild[], options?: ZmuxUiNodeEventOptions): ZmuxLayoutHandle Create a horizontal Layout.
 ---@field column fun(children: ZmuxLayoutChild[], options?: ZmuxUiNodeEventOptions): ZmuxLayoutHandle Create a vertical Layout.
@@ -339,6 +347,7 @@
 
 ---@class ZmuxFileSystemApi
 ---@field read_dir fun(path: string, options?: ZmuxReadDirOptions): ZmuxFileSystemEntry[] List immediate entries in an absolute directory, sorted by name.
+---@field parent fun(path: string): string|nil Return the parent of an absolute path, or nil when it has no parent.
 
 ---@class ZmuxSessionApi
 ---@field create fun(name?: string, options?: ZmuxSessionCreateOptions) Create a new Session and switch this Client to it; omitted names use the first available numeric name, and existing names are errors.
@@ -346,9 +355,17 @@
 ---@field switch fun() Open the Session picker.
 ---@field select fun(name: string) Switch to an existing Session by name.
 
+---@class ZmuxWorkspaceCreateOptions
+---@field working_directory string Directory for the new Workspace.
+---@field name? string Optional explicit Workspace name; omitted names use the server's default.
+
+---@class ZmuxWorkspaceUpdateOptions
+---@field working_directory string New directory for the Workspace.
+---@field name? string New explicit name; omission preserves the current explicit name.
+
 ---@class ZmuxWorkspaceApi
----@field create fun() Open the Workspace creation dialog.
----@field edit fun() Open the active Workspace editor.
+---@field create fun(options: ZmuxWorkspaceCreateOptions) Create a Workspace and its initial Tab.
+---@field update fun(id: integer, options: ZmuxWorkspaceUpdateOptions) Update a Workspace's directory and optionally its explicit name.
 ---@field close fun() Close the active Workspace and all of its Tabs.
 ---@field next fun() Select the next Workspace.
 ---@field previous fun() Select the previous Workspace.

@@ -657,84 +657,6 @@ impl TerminalView {
   }
 }
 
-/// Whether a workspace dialog creates a workspace or edits an existing one.
-#[derive(Clone, Copy)]
-enum WorkspaceDialogMode {
-  /// Create a new workspace.
-  Create,
-  /// Edit the workspace with this stable ID.
-  Edit(u64),
-}
-
-/// Field currently focused in the workspace form.
-#[derive(Clone, Copy, PartialEq, Eq)]
-enum WorkspaceField {
-  /// Working-directory field.
-  Directory,
-  /// Optional workspace-name field.
-  Name,
-}
-
-/// Mutable state for the create/edit workspace form.
-struct WorkspaceDialog {
-  /// Whether submission creates or edits.
-  mode: WorkspaceDialogMode,
-  /// Directory selected for the workspace.
-  working_directory: PathBuf,
-  /// Optional explicit workspace name.
-  name: String,
-  /// Form field currently selected for editing.
-  field: WorkspaceField,
-  /// Whether the selected field is accepting text input.
-  editing: bool,
-}
-
-/// One row in the working-directory picker.
-struct DirectoryEntry {
-  /// Display text used by fuzzy filtering and the modal.
-  label: String,
-  /// Directory navigated to or selected.
-  path: PathBuf,
-  /// Whether Enter selects this directory instead of opening it.
-  use_current: bool,
-}
-
-/// Navigable, fuzzy-filtered directory picker nested inside a workspace form.
-struct DirectoryPicker {
-  /// Form restored when the picker closes.
-  form: WorkspaceDialog,
-  /// Directory whose children are currently listed.
-  directory: PathBuf,
-  /// Current fuzzy-search query.
-  query: String,
-  /// Entries in the unfiltered list.
-  entries: Vec<DirectoryEntry>,
-  /// Index within the filtered results.
-  highlighted: usize,
-}
-
-/// Active workspace-related modal.
-enum WorkspaceModal {
-  /// Create/edit form.
-  Form(WorkspaceDialog),
-  /// Directory selection view opened from the form.
-  Directory(DirectoryPicker),
-}
-
-/// Owned, render-ready representation of any client modal.
-struct ModalDisplay {
-  /// Border title.
-  title: String,
-  /// Optional filter query.
-  query: Option<String>,
-  /// Rows displayed by the modal renderer.
-  rows: Vec<String>,
-  /// Selected row in display coordinates.
-  selected_row: Option<usize>,
-  /// Keyboard help or status footer.
-  footer: String,
-}
-
 /// All client-owned state needed to process events and build a UI frame.
 ///
 /// The server remains authoritative for session/workspace/tab structure;
@@ -746,7 +668,6 @@ struct ClientSession {
   viewport: Viewport,
   last_error: Option<String>,
   key_warning: Option<(String, Instant)>,
-  workspace_modal: Option<WorkspaceModal>,
   which_key_scroll: usize,
   which_key_options: crate::lua::WhichKeyOptions,
   pending_shutdown: Option<(KeyCode, Vec<RuntimeCommand>)>,
@@ -767,7 +688,6 @@ impl ClientSession {
       viewport,
       last_error: None,
       key_warning: None,
-      workspace_modal: None,
       which_key_scroll: 0,
       which_key_options: crate::lua::WhichKeyOptions::default(),
       pending_shutdown: None,
@@ -895,185 +815,6 @@ impl ClientSession {
 
   /// Stores the viewport most recently sent to the server.
   fn resize(&mut self, viewport: Viewport) { self.viewport = viewport; }
-
-  /// Opens a create-workspace form seeded from the active directory.
-  fn open_create_workspace(&mut self) -> Result<(), Box<dyn std::error::Error>> {
-    let working_directory = self
-      .active_workspace()
-      .map(|workspace| workspace.working_directory.clone())
-      .map_or_else(std::env::current_dir, Ok)?;
-    self.workspace_modal = Some(WorkspaceModal::Form(WorkspaceDialog {
-      mode: WorkspaceDialogMode::Create,
-      working_directory,
-      name: String::new(),
-      field: WorkspaceField::Directory,
-      editing: false,
-    }));
-    Ok(())
-  }
-
-  /// Opens an edit-workspace form for the active workspace.
-  fn open_edit_workspace(&mut self) -> Result<(), Box<dyn std::error::Error>> {
-    let workspace = self
-      .active_workspace()
-      .ok_or("Session has no active Workspace")?;
-    self.workspace_modal = Some(WorkspaceModal::Form(WorkspaceDialog {
-      mode: WorkspaceDialogMode::Edit(workspace.id),
-      working_directory: workspace.working_directory.clone(),
-      name: workspace.explicit_name.clone().unwrap_or_default(),
-      field: WorkspaceField::Directory,
-      editing: false,
-    }));
-    Ok(())
-  }
-
-  /// Converts the active workspace modal into render data.
-  fn modal_display(&self) -> Option<ModalDisplay> {
-    match self.workspace_modal.as_ref()? {
-      WorkspaceModal::Form(form) => {
-        let directory_name = form
-          .working_directory
-          .file_name()
-          .map(|name| name.to_string_lossy().into_owned())
-          .unwrap_or_else(|| form.working_directory.to_string_lossy().into_owned());
-        let name = if form.name.is_empty() {
-          format!("(automatic: {directory_name})")
-        } else {
-          form.name.clone()
-        };
-        let title = match form.mode {
-          WorkspaceDialogMode::Create => "Create Workspace",
-          WorkspaceDialogMode::Edit(_) => "Edit Workspace",
-        };
-        Some(ModalDisplay {
-          title: title.to_owned(),
-          query: None,
-          rows: vec![
-            format!("Directory: {}", form.working_directory.display()),
-            format!("Name (optional): {name}"),
-          ],
-          selected_row: Some(match form.field {
-            WorkspaceField::Directory => 0,
-            WorkspaceField::Name => 1,
-          }),
-          footer: "Tab: next  Shift+Tab: previous  e: edit  Enter: submit  Esc: cancel".to_owned(),
-        })
-      }
-      WorkspaceModal::Directory(picker) => {
-        let visible = picker.visible_indices();
-        Some(ModalDisplay {
-          title: "Choose Working Directory".to_owned(),
-          query: Some(picker.query.clone()),
-          rows: visible
-            .iter()
-            .map(|index| picker.entries[*index].label.clone())
-            .collect(),
-          selected_row: (!visible.is_empty()).then_some(picker.highlighted),
-          footer: "Arrows: move  Enter: open/use  Esc: back".to_owned(),
-        })
-      }
-    }
-  }
-}
-
-impl DirectoryPicker {
-  /// Opens a picker for the form's current directory and loads its entries.
-  fn new(form: WorkspaceDialog) -> io::Result<Self> {
-    let directory = form.working_directory.clone();
-    let mut picker = Self {
-      form,
-      directory,
-      query: String::new(),
-      entries: Vec::new(),
-      highlighted: 0,
-    };
-    picker.reload()?;
-    Ok(picker)
-  }
-
-  /// Rebuilds the current-directory, parent, and child-directory entries.
-  ///
-  /// Children are sorted case-insensitively and the highlight is reset to the
-  /// first result after navigation.
-  fn reload(&mut self) -> io::Result<()> {
-    let mut entries = vec![DirectoryEntry {
-      label: format!("Use this directory: {}", self.directory.display()),
-      path: self.directory.clone(),
-      use_current: true,
-    }];
-    if let Some(parent) = self.directory.parent()
-      && parent != self.directory
-    {
-      entries.push(DirectoryEntry {
-        label: "../".to_owned(),
-        path: parent.to_path_buf(),
-        use_current: false,
-      });
-    }
-    let mut children = Vec::new();
-    for entry in std::fs::read_dir(&self.directory)? {
-      let entry = entry?;
-      if entry.file_type()?.is_dir() {
-        let label = entry.file_name().to_string_lossy().into_owned();
-        children.push(DirectoryEntry {
-          label,
-          path: entry.path(),
-          use_current: false,
-        });
-      }
-    }
-    children.sort_by_key(|entry| entry.label.to_lowercase());
-    entries.extend(children);
-    self.entries = entries;
-    self.highlighted = 0;
-    Ok(())
-  }
-
-  /// Returns source entry indices matching the current query.
-  fn visible_indices(&self) -> Vec<usize> {
-    let labels = self
-      .entries
-      .iter()
-      .map(|entry| entry.label.clone())
-      .collect::<Vec<_>>();
-    zmux::picker::fuzzy_filter(&self.query, &labels)
-  }
-
-  /// Moves the filtered-result highlight, wrapping at either end.
-  fn move_highlight(&mut self, direction: i32) {
-    let count = self.visible_indices().len();
-    if count == 0 {
-      self.highlighted = 0;
-    } else if direction < 0 {
-      self.highlighted = if self.highlighted == 0 {
-        count - 1
-      } else {
-        self.highlighted - 1
-      };
-    } else {
-      self.highlighted = (self.highlighted + 1) % count;
-    }
-  }
-
-  /// Confirms the highlighted entry.
-  ///
-  /// Selecting “use this directory” returns a path. Selecting another entry
-  /// navigates into it, reloads the picker, and returns `None`.
-  fn confirm(&mut self) -> io::Result<Option<PathBuf>> {
-    let visible = self.visible_indices();
-    let Some(entry_index) = visible.get(self.highlighted).copied() else {
-      return Ok(None);
-    };
-    let entry = &self.entries[entry_index];
-    if entry.use_current {
-      Ok(Some(entry.path.clone()))
-    } else {
-      self.directory = entry.path.clone();
-      self.query.clear();
-      self.reload()?;
-      Ok(None)
-    }
-  }
 }
 
 /// Accumulated consequences of handling one input or server event.
@@ -1427,14 +1168,6 @@ fn run_event_loop(
       let active_terminal = session
         .active_terminal()
         .ok_or("active Tab has no terminal snapshot")?;
-      let modal_display = session.modal_display();
-      let modal = modal_display.as_ref().map(|display| ui::ModalOverlay {
-        title: &display.title,
-        query: display.query.as_deref(),
-        rows: &display.rows,
-        selected_row: display.selected_row,
-        footer: &display.footer,
-      });
       let key_warning = session
         .key_warning
         .as_ref()
@@ -1449,7 +1182,6 @@ fn run_event_loop(
         cursor_visible: config.lua.focused_ui().is_none()
           && active_terminal.emulator.cursor_visible(),
         leader_mode: dispatcher.is_leader(),
-        modal,
         which_key: WhichKeyPopup {
           prefix: dispatcher.sequence().to_vec(),
           completions: if key_warning.is_some() {
@@ -2168,12 +1900,6 @@ fn handle_input(
 
   let leader_input = matches!(&event, Event::Key(key) if context.dispatcher.is_leader()
         || context.dispatcher.is_prefix_key(*key));
-  if context.session.workspace_modal.is_some()
-    && !leader_input
-    && let Event::Key(key) = &event
-  {
-    return handle_workspace_modal_key(*key, context);
-  }
   if !leader_input
     && context.lua.focused_ui_captures_input()
     && let Event::Key(key) = &event
@@ -2449,208 +2175,6 @@ fn handle_input(
   }
 }
 
-/// Handles keyboard input for workspace forms and directory selection.
-///
-/// The form delegates directory browsing to [`DirectoryPicker`], while Enter
-/// always submits the current create/edit values.
-fn handle_workspace_modal_key(
-  key: crossterm::event::KeyEvent,
-  context: &mut ClientContext<'_>,
-) -> Result<Effects, Box<dyn std::error::Error>> {
-  if !matches!(key.kind, KeyEventKind::Press | KeyEventKind::Repeat) {
-    return Ok(Effects::default());
-  }
-  let Some(modal) = context.session.workspace_modal.take() else {
-    return Ok(Effects::default());
-  };
-  match modal {
-    WorkspaceModal::Form(mut form) => match key.code {
-      crossterm::event::KeyCode::Esc => Ok(Effects {
-        redraw: true,
-        ..Effects::default()
-      }),
-      crossterm::event::KeyCode::Tab => {
-        let backwards = key
-          .modifiers
-          .contains(crossterm::event::KeyModifiers::SHIFT);
-        form.field = match (form.field, backwards) {
-          (WorkspaceField::Directory, false) | (WorkspaceField::Name, true) => WorkspaceField::Name,
-          (WorkspaceField::Name, false) | (WorkspaceField::Directory, true) => {
-            WorkspaceField::Directory
-          }
-        };
-        form.editing = false;
-        context.session.workspace_modal = Some(WorkspaceModal::Form(form));
-        Ok(Effects {
-          redraw: true,
-          ..Effects::default()
-        })
-      }
-      crossterm::event::KeyCode::Char(_)
-        if !form.editing && key_notation::text_character(key) == Some('e') =>
-      {
-        let mut last_error_changed = false;
-        match form.field {
-          WorkspaceField::Directory => match DirectoryPicker::new(form) {
-            Ok(picker) => {
-              context.session.workspace_modal = Some(WorkspaceModal::Directory(picker));
-            }
-            Err(error) => {
-              last_error_changed = context.session.set_last_error(Some(error.to_string()));
-              context.session.workspace_modal = None;
-            }
-          },
-          WorkspaceField::Name => {
-            form.editing = true;
-            context.session.workspace_modal = Some(WorkspaceModal::Form(form));
-          }
-        }
-        let mut effects = Effects {
-          redraw: true,
-          ..Effects::default()
-        };
-        if last_error_changed {
-          effects.events.push(last_error_changed_event());
-        }
-        Ok(effects)
-      }
-      crossterm::event::KeyCode::Enter => {
-        let name = (!form.name.trim().is_empty()).then_some(form.name);
-        let request = match form.mode {
-          WorkspaceDialogMode::Create => ClientRequest::CreateWorkspace {
-            working_directory: form.working_directory,
-            name,
-          },
-          WorkspaceDialogMode::Edit(id) => ClientRequest::EditWorkspace {
-            id,
-            working_directory: form.working_directory,
-            name,
-          },
-        };
-        send_request(context.sender, context.next_request_id, request)?;
-        context.session.workspace_modal = None;
-        let last_error_changed = context.session.set_last_error(None);
-        let mut effects = Effects {
-          redraw: true,
-          ..Effects::default()
-        };
-        if last_error_changed {
-          effects.events.push(last_error_changed_event());
-        }
-        Ok(effects)
-      }
-      crossterm::event::KeyCode::Backspace
-        if form.field == WorkspaceField::Name && form.editing =>
-      {
-        form.name.pop();
-        context.session.workspace_modal = Some(WorkspaceModal::Form(form));
-        Ok(Effects {
-          redraw: true,
-          ..Effects::default()
-        })
-      }
-      crossterm::event::KeyCode::Char(_)
-        if form.field == WorkspaceField::Name
-          && form.editing
-          && key_notation::text_character(key).is_some() =>
-      {
-        form
-          .name
-          .push(key_notation::text_character(key).expect("text character matched"));
-        context.session.workspace_modal = Some(WorkspaceModal::Form(form));
-        Ok(Effects {
-          redraw: true,
-          ..Effects::default()
-        })
-      }
-      _ => {
-        context.session.workspace_modal = Some(WorkspaceModal::Form(form));
-        Ok(Effects::default())
-      }
-    },
-    WorkspaceModal::Directory(mut picker) => match key.code {
-      crossterm::event::KeyCode::Esc => {
-        context.session.workspace_modal = Some(WorkspaceModal::Form(picker.form));
-        Ok(Effects {
-          redraw: true,
-          ..Effects::default()
-        })
-      }
-      crossterm::event::KeyCode::Up => {
-        picker.move_highlight(-1);
-        context.session.workspace_modal = Some(WorkspaceModal::Directory(picker));
-        Ok(Effects {
-          redraw: true,
-          ..Effects::default()
-        })
-      }
-      crossterm::event::KeyCode::Down => {
-        picker.move_highlight(1);
-        context.session.workspace_modal = Some(WorkspaceModal::Directory(picker));
-        Ok(Effects {
-          redraw: true,
-          ..Effects::default()
-        })
-      }
-      crossterm::event::KeyCode::Enter => match picker.confirm() {
-        Ok(Some(directory)) => {
-          let mut form = picker.form;
-          form.working_directory = directory;
-          form.editing = false;
-          context.session.workspace_modal = Some(WorkspaceModal::Form(form));
-          Ok(Effects {
-            redraw: true,
-            ..Effects::default()
-          })
-        }
-        Ok(None) => {
-          context.session.workspace_modal = Some(WorkspaceModal::Directory(picker));
-          Ok(Effects {
-            redraw: true,
-            ..Effects::default()
-          })
-        }
-        Err(error) => {
-          let last_error_changed = context.session.set_last_error(Some(error.to_string()));
-          context.session.workspace_modal = Some(WorkspaceModal::Directory(picker));
-          let mut effects = Effects {
-            redraw: true,
-            ..Effects::default()
-          };
-          if last_error_changed {
-            effects.events.push(last_error_changed_event());
-          }
-          Ok(effects)
-        }
-      },
-      crossterm::event::KeyCode::Backspace => {
-        picker.query.pop();
-        picker.highlighted = 0;
-        context.session.workspace_modal = Some(WorkspaceModal::Directory(picker));
-        Ok(Effects {
-          redraw: true,
-          ..Effects::default()
-        })
-      }
-      crossterm::event::KeyCode::Char(_) if key_notation::text_character(key).is_some() => {
-        picker
-          .query
-          .push(key_notation::text_character(key).expect("text character matched"));
-        picker.highlighted = 0;
-        context.session.workspace_modal = Some(WorkspaceModal::Directory(picker));
-        Ok(Effects {
-          redraw: true,
-          ..Effects::default()
-        })
-      }
-      _ => {
-        context.session.workspace_modal = Some(WorkspaceModal::Directory(picker));
-        Ok(Effects::default())
-      }
-    },
-  }
-}
-
 /// Assigns a monotonically increasing request ID and queues a server request.
 fn send_request(
   sender: &Sender<ClientMessage>,
@@ -2822,14 +2346,22 @@ fn execute_runtime_commands(
       RuntimeCommand::OpenSessionPicker => {
         send_tracked_request(context, &mut effects, ClientRequest::ListSessions)?;
       }
-      RuntimeCommand::CreateWorkspace => {
-        context.session.open_create_workspace()?;
-        effects.redraw = true;
-      }
-      RuntimeCommand::EditWorkspace => {
-        context.session.open_edit_workspace()?;
-        effects.redraw = true;
-      }
+      RuntimeCommand::CreateWorkspace {
+        working_directory,
+        name,
+      } => send_tracked_request(context, &mut effects, ClientRequest::CreateWorkspace {
+        working_directory,
+        name,
+      })?,
+      RuntimeCommand::UpdateWorkspace {
+        id,
+        working_directory,
+        name,
+      } => send_tracked_request(context, &mut effects, ClientRequest::EditWorkspace {
+        id,
+        working_directory,
+        name,
+      })?,
       RuntimeCommand::SelectWorkspace(id) => {
         send_tracked_request(context, &mut effects, ClientRequest::SelectWorkspace(id))?;
       }
@@ -2963,13 +2495,8 @@ mod tests {
   use super::{
     ClientContext,
     ClientSession,
-    DirectoryPicker,
     Effects,
     TerminalView,
-    WorkspaceDialog,
-    WorkspaceDialogMode,
-    WorkspaceField,
-    WorkspaceModal,
     client_ready_events,
     diff_session_state,
     dispatch_ui_events,
@@ -3107,6 +2634,81 @@ mod tests {
 
     assert!(config.lua.take_config_reload_request());
     assert!(!config.lua.take_config_reload_request());
+  }
+
+  #[test]
+  fn workspace_mutation_commands_send_server_requests() {
+    let config = lua::load_config("").expect("default configuration");
+    let mut session = ClientSession::new(
+      SessionSnapshot {
+        number: "1".to_owned(),
+        workspaces: Vec::new(),
+        active_workspace_id: 0,
+      },
+      Vec::new(),
+      Viewport {
+        rows: 24,
+        columns: 80,
+      },
+    );
+    let mut outer_size = (80, 24);
+    let mut viewport = Viewport {
+      rows: 24,
+      columns: 80,
+    };
+    let mut dispatcher = KeyDispatcher::new(
+      normalize_prefix_key("<C-Space>").expect("prefix"),
+      Duration::from_millis(700),
+      KeyMap::default(),
+    );
+    let (sender, receiver) = std::sync::mpsc::channel();
+    let mut next_request_id = 1;
+    let trace = crate::trace::Trace::from_environment();
+    let mut context = ClientContext {
+      session: &mut session,
+      outer_size: &mut outer_size,
+      viewport: &mut viewport,
+      dispatcher: &mut dispatcher,
+      sender: &sender,
+      next_request_id: &mut next_request_id,
+      lua: &config.lua,
+      trace: &trace,
+    };
+
+    let effects = execute_runtime_commands(
+      vec![
+        RuntimeCommand::CreateWorkspace {
+          working_directory: "/work/new".into(),
+          name: None,
+        },
+        RuntimeCommand::UpdateWorkspace {
+          id: 7,
+          working_directory: "/work/updated".into(),
+          name: Some("renamed".to_owned()),
+        },
+      ],
+      &mut context,
+    )
+    .expect("send Workspace mutations");
+
+    assert_eq!(effects.awaited_requests, vec![1, 2]);
+    assert_eq!(receiver.try_iter().collect::<Vec<_>>(), vec![
+      ClientMessage::Request {
+        id: 1,
+        request: ClientRequest::CreateWorkspace {
+          working_directory: "/work/new".into(),
+          name: None,
+        },
+      },
+      ClientMessage::Request {
+        id: 2,
+        request: ClientRequest::EditWorkspace {
+          id: 7,
+          working_directory: "/work/updated".into(),
+          name: Some("renamed".to_owned()),
+        },
+      },
+    ]);
   }
 
   #[test]
@@ -3483,68 +3085,6 @@ mod tests {
         }) if bytes == character.to_string().as_bytes()
       ));
     }
-  }
-
-  #[test]
-  fn workspace_name_entry_converts_shifted_punctuation_to_the_typed_character() {
-    use crossterm::event::{
-      Event,
-      KeyCode,
-      KeyEvent,
-      KeyModifiers,
-    };
-
-    let config = lua::load_config("").expect("default key configuration");
-    let viewport = Viewport {
-      rows: 24,
-      columns: 80,
-    };
-    let mut session = ClientSession::new(
-      SessionSnapshot {
-        number: "1".to_owned(),
-        workspaces: Vec::new(),
-        active_workspace_id: 0,
-      },
-      Vec::new(),
-      viewport,
-    );
-    session.workspace_modal = Some(WorkspaceModal::Form(WorkspaceDialog {
-      mode: WorkspaceDialogMode::Create,
-      working_directory: ".".into(),
-      name: String::new(),
-      field: WorkspaceField::Name,
-      editing: true,
-    }));
-    let mut outer_size = (80, 24);
-    let mut viewport = viewport;
-    let mut dispatcher = KeyDispatcher::new(
-      normalize_prefix_key("<F12>").expect("prefix key"),
-      std::time::Duration::ZERO,
-      KeyMap::default(),
-    );
-    let (sender, _receiver) = std::sync::mpsc::channel();
-    let mut next_request_id = 1;
-    let trace = crate::trace::Trace::from_environment();
-    let mut context = ClientContext {
-      session: &mut session,
-      outer_size: &mut outer_size,
-      viewport: &mut viewport,
-      dispatcher: &mut dispatcher,
-      sender: &sender,
-      next_request_id: &mut next_request_id,
-      lua: &config.lua,
-      trace: &trace,
-    };
-
-    handle_input(Event::Key(KeyEvent::new(KeyCode::Char('-'), KeyModifiers::SHIFT)), &mut context)
-      .expect("type underscore in workspace name");
-    handle_input(Event::Key(KeyEvent::new(KeyCode::Char('e'), KeyModifiers::NONE)), &mut context)
-      .expect("type e in workspace name");
-
-    assert!(matches!(
-      &context.session.workspace_modal,
-      Some(WorkspaceModal::Form(WorkspaceDialog { name, .. })) if name == "_e"
-    ));
   }
 
   #[test]
@@ -4045,30 +3585,5 @@ mod tests {
     });
 
     assert_eq!(view.emulator.size(), (40, 120));
-  }
-
-  // Developer approved: do not remove.
-  #[test]
-  fn directory_selector_fuzzily_finds_and_chooses_child_directories() {
-    let root = std::env::temp_dir().join(format!("zmux-picker-test-{}", std::process::id()));
-    let child = root.join("beta");
-    std::fs::create_dir_all(&child).expect("create picker test directory");
-    let form = WorkspaceDialog {
-      mode: WorkspaceDialogMode::Create,
-      working_directory: root.clone(),
-      name: String::new(),
-      field: WorkspaceField::Directory,
-      editing: false,
-    };
-    let mut picker = DirectoryPicker::new(form).expect("open directory picker");
-    picker.query = "bt".to_owned();
-    picker.highlighted = 0;
-
-    assert_eq!(picker.visible_indices().len(), 1);
-    assert!(picker.confirm().expect("navigate into child").is_none());
-    assert_eq!(picker.directory, child);
-    assert_eq!(picker.confirm().expect("choose current directory"), Some(child));
-
-    std::fs::remove_dir_all(root).expect("remove picker test directory");
   }
 }

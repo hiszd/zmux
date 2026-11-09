@@ -1,0 +1,130 @@
+local ui = cmd.ui
+local style = cmd.style
+local text = require("zmux.ui.text")
+
+local workspace_ui = {}
+
+local function directory_name(path)
+	local trimmed = path:gsub("[\\/]+$", "")
+	return trimmed:match("([^\\/]+)$") or path
+end
+
+local function open_dialog(mode, workspace)
+	local working_directory = workspace and workspace.working_directory
+		or (g.active_workspace and g.active_workspace.working_directory)
+		or launch.working_directory
+	local workspace_id = workspace and workspace.id
+	local current_name = workspace and workspace.name or nil
+	local explicit_name = workspace and workspace.explicit_name ~= nil
+	local name = workspace and workspace.explicit_name or ""
+	local field = "directory"
+	local editing_name = false
+
+	local directory_text = ui.text({ text = "" })
+	local name_text = ui.text({ text = "" })
+	local footer = ui.text({ text = "" })
+	local dialog
+
+	local function update()
+		directory_text.set("text", string.format(
+			"%sDirectory: %s",
+			field == "directory" and "> " or "  ",
+			working_directory
+		))
+		directory_text.set("style", style.ref(field == "directory" and "Modal.Selected" or "Modal.Item"))
+
+		local name_display = name
+		if name_display == "" then
+			if mode == "edit" and explicit_name then
+				name_display = "(keep current: " .. current_name .. ")"
+			elseif mode == "edit" then
+				name_display = "(derived from directory)"
+			else
+				name_display = "(automatic: " .. directory_name(working_directory) .. ")"
+			end
+		elseif editing_name then
+			name_display = name_display .. "▏"
+		end
+		name_text.set("text", string.format(
+			"%sName (optional): %s",
+			field == "name" and "> " or "  ",
+			name_display
+		))
+		name_text.set("style", style.ref(field == "name" and "Modal.Selected" or "Modal.Item"))
+		footer.set("text", "Tab: next  Shift+Tab: previous  e: edit/select  Enter: save  Esc: cancel")
+	end
+
+	local function submit()
+		local submitted_name = name:match("%S") and name or nil
+		if mode == "create" then
+			cmd.workspace.create({
+				working_directory = working_directory,
+				name = submitted_name,
+			})
+		else
+			cmd.workspace.update(workspace_id, {
+				working_directory = working_directory,
+				name = submitted_name,
+			})
+		end
+		dialog.hide()
+	end
+
+	update()
+	dialog = ui.create({
+		type = "modal",
+		title = mode == "create" and "Create Workspace" or "Edit Workspace",
+		content = ui.column({ directory_text, name_text, footer }),
+		on_key = function(_, key)
+			if key.key == "<Esc>" then
+				dialog.hide()
+			elseif key.key == "<Tab>" or key.key == "<S-Tab>" then
+				field = field == "directory" and "name" or "directory"
+				editing_name = false
+				update()
+			elseif key.text == "e" and not editing_name then
+				if field == "directory" then
+					ui.pick.dir(working_directory, function(path)
+						if path then
+							working_directory = path
+							update()
+						end
+					end)
+				else
+					editing_name = true
+					update()
+				end
+			elseif key.key == "<CR>" then
+				submit()
+			elseif field == "name" and editing_name and key.key == "<BS>" then
+				name = text.remove_last_character(name)
+				update()
+			elseif field == "name" and editing_name and key.text then
+				name = name .. key.text
+				update()
+			end
+		end,
+		on_paste = function(_, text)
+			if field == "name" and editing_name then
+				name = name .. text
+				update()
+			end
+		end,
+	})
+	dialog.show()
+end
+
+function workspace_ui.create()
+	open_dialog("create")
+end
+
+function workspace_ui.edit()
+	local workspace = g.active_workspace
+	if not workspace then
+		ui.notify("There is no active Workspace to edit", { level = "err" })
+		return
+	end
+	open_dialog("edit", workspace)
+end
+
+return workspace_ui

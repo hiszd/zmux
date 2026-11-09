@@ -1,7 +1,7 @@
 -- User configuration for zmux.
 -- `opt.config_version` must be the first executable statement.
 -- Run `zmux config init` to install LuaLS definitions and library source files.
-opt.config_version = 4
+opt.config_version = 5
 
 -- Uncomment to customize the prefix key, sequence timeout, or default shell.
 -- opt.prefix_key = "<C-Space>"
@@ -151,7 +151,7 @@ cmd.event.on({
 -- end, { desc = "Reload config" })
 -- The picker includes the built-in "default" theme and themes defined above.
 cmd.key.bind("th", function()
-    cmd.ui.pick(cmd.style.themes(), function(theme)
+    cmd.ui.pick.item(cmd.style.themes(), function(theme)
         if theme then cmd.style.apply_theme(theme) end
     end)
 end, { desc = "Choose a style theme" })

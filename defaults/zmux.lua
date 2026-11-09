@@ -1,6 +1,6 @@
 -- Built-in configuration. LuaLS types come from lua/zmux.lua.
 --
-opt.config_version = 4
+opt.config_version = 5
 -- The cursor shape used while the PTY is focused: "block", "underline", or
 -- "bar".
 opt.cursor_shape = "block"
@@ -153,7 +153,7 @@ cmd.event.on({
 -- 	if args[1] ~= "new" or launch.session ~= nil then
 -- 		return
 -- 	end
--- 	cmd.ui.pick({ "work", "personal" }, function(session)
+-- 	cmd.ui.pick.item({ "work", "personal" }, function(session)
 -- 		if session then
 -- 			launch.session = session
 -- 			launch.create_if_missing = false
@@ -203,7 +203,7 @@ end, { desc = "Create a tab" })
 
 -- Workspace
 cmd.key.bind("we", function()
-	cmd.workspace.edit()
+	cmd.ui.workspace_edit()
 end, { desc = "Edit the active workspace" })
 cmd.key.bind("wn", function()
 	cmd.workspace.next()
@@ -212,7 +212,7 @@ cmd.key.bind("wp", function()
 	cmd.workspace.previous()
 end, { desc = "Focus the previous workspace" })
 cmd.key.bind("wc", function()
-	cmd.workspace.create()
+	cmd.ui.workspace_create()
 end, { desc = "Create a workspace" })
 cmd.key.bind("wx", function()
 	cmd.workspace.close()
@@ -226,7 +226,7 @@ cmd.key.bind("sw", function()
 	cmd.session.switch()
 end, { desc = "Switch active session" })
 cmd.key.bind("th", function()
-	cmd.ui.pick(cmd.style.themes(), function(theme)
+	cmd.ui.pick.item(cmd.style.themes(), function(theme)
 		if theme then
 			cmd.style.apply_theme(theme)
 		end

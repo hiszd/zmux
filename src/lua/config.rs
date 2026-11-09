@@ -72,13 +72,16 @@ use crate::{
   },
 };
 
-pub const CONFIG_API_VERSION: u32 = 4;
+pub const CONFIG_API_VERSION: u32 = 5;
 pub const DEFAULT_CONFIG_SOURCE: &str = include_str!("../../defaults/zmux.lua");
 const DEFAULT_LUA_API_SOURCE: &str = include_str!("../../lua/defaults.lua");
 const MAX_UI_LIFECYCLE_CALLBACKS: usize = 1024;
 const EMBEDDED_LUA_MODULES: &[(&str, &str)] = &[
   ("fun", include_str!("../../lua/vendor/fun.lua")),
   ("switch", include_str!("../../lua/vendor/switch.lua")),
+  ("zmux.ui.pick", include_str!("../../lua/ui/pick.lua")),
+  ("zmux.ui.text", include_str!("../../lua/ui/text.lua")),
+  ("zmux.ui.workspace", include_str!("../../lua/ui/workspace.lua")),
 ];
 
 pub struct AppConfig {
@@ -159,8 +162,15 @@ pub enum RuntimeCommand {
     workspace_name: Option<String>,
   },
   StopServer,
-  CreateWorkspace,
-  EditWorkspace,
+  CreateWorkspace {
+    working_directory: PathBuf,
+    name: Option<String>,
+  },
+  UpdateWorkspace {
+    id: u64,
+    working_directory: PathBuf,
+    name: Option<String>,
+  },
   SelectWorkspace(u64),
   CloseWorkspace,
   NewTab,
@@ -669,6 +679,10 @@ impl LuaConfig {
       .ok_or_else(|| mlua::Error::external("unsupported UI key event"))?;
     let key_value = self.lua.create_table()?;
     key_value.set("key", crate::input::key_notation::key_stroke_to_string(&key_stroke))?;
+    key_value.set(
+      "text",
+      crate::input::key_notation::text_character(key).map(|character| character.to_string()),
+    )?;
     key_value.set("ctrl", key_stroke.ctrl)?;
     key_value.set("alt", key_stroke.alt)?;
     key_value.set("shift", key_stroke.shift)?;
@@ -788,7 +802,8 @@ impl LuaConfig {
   ) -> LuaResult<Vec<RuntimeCommand>> {
     let command: Table = self.lua.globals().get("cmd")?;
     let ui: Table = command.get("ui")?;
-    let picker: Function = ui.get("pick")?;
+    let pick: Table = ui.get("pick")?;
+    let picker: Function = pick.get("item")?;
     let values = self
       .lua
       .create_sequence_from(items.iter().map(String::as_str))?;
@@ -1112,7 +1127,7 @@ fn register_embedded_lua_modules(lua: &Lua) -> LuaResult<()> {
   let package = lua.globals().get::<Table>("package")?;
   let preload = package.get::<Table>("preload")?;
   for &(module_name, source) in EMBEDDED_LUA_MODULES {
-    let chunk_name = format!("@embedded/lua/vendor/{module_name}.lua");
+    let chunk_name = format!("@embedded/lua/{module_name}.lua");
     let loader = lua.create_function(move |lua, _: Value| {
       lua
         .load(source)
@@ -1310,6 +1325,20 @@ fn register_fs_api(lua: &Lua, fs: &Table) -> LuaResult<()> {
         result.set(index + 1, entry)?;
       }
       Ok(result)
+    })?,
+  )?;
+  fs.set(
+    "parent",
+    lua.create_function(|_, path: String| {
+      let path = PathBuf::from(path);
+      if !path.is_absolute() {
+        return Err(mlua::Error::external("cmd.fs.parent path must be absolute"));
+      }
+      Ok(
+        path
+          .parent()
+          .map(|parent| parent.to_string_lossy().into_owned()),
+      )
     })?,
   )
 }
@@ -1593,22 +1622,51 @@ fn load_config_with_source_path(
       })?,
     )?;
   }
-  register_command(
-    &lua,
-    &workspace,
-    &commands,
-    &in_event_callback,
-    "create",
-    RuntimeCommand::CreateWorkspace,
-  )?;
-  register_command(
-    &lua,
-    &workspace,
-    &commands,
-    &in_event_callback,
-    "edit",
-    RuntimeCommand::EditWorkspace,
-  )?;
+  {
+    let commands = Rc::clone(&commands);
+    let in_event_callback = Rc::clone(&in_event_callback);
+    workspace.set(
+      "create",
+      lua.create_function(move |_, options: Table| {
+        ensure_command_context(&in_event_callback)?;
+        let working_directory = options
+          .get::<Option<String>>("working_directory")?
+          .ok_or_else(|| {
+            mlua::Error::external("Workspace creation requires 'working_directory'")
+          })?;
+        let name = options.get::<Option<String>>("name")?;
+        commands
+          .borrow_mut()
+          .push_back(RuntimeCommand::CreateWorkspace {
+            working_directory: working_directory.into(),
+            name,
+          });
+        Ok(())
+      })?,
+    )?;
+  }
+  {
+    let commands = Rc::clone(&commands);
+    let in_event_callback = Rc::clone(&in_event_callback);
+    workspace.set(
+      "update",
+      lua.create_function(move |_, (id, options): (u64, Table)| {
+        ensure_command_context(&in_event_callback)?;
+        let working_directory = options
+          .get::<Option<String>>("working_directory")?
+          .ok_or_else(|| mlua::Error::external("Workspace update requires 'working_directory'"))?;
+        let name = options.get::<Option<String>>("name")?;
+        commands
+          .borrow_mut()
+          .push_back(RuntimeCommand::UpdateWorkspace {
+            id,
+            working_directory: working_directory.into(),
+            name,
+          });
+        Ok(())
+      })?,
+    )?;
+  }
   register_command(
     &lua,
     &workspace,
@@ -3092,10 +3150,25 @@ pub fn load_file_with_context(
 mod tests {
   use super::*;
 
+  fn invoke_focused_key(
+    config: &AppConfig,
+    code: crossterm::event::KeyCode,
+    modifiers: crossterm::event::KeyModifiers,
+  ) -> Vec<RuntimeCommand> {
+    let (_, callback, handle) = config
+      .lua
+      .focused_ui_on_key()
+      .expect("focused UI has an on_key callback");
+    config
+      .lua
+      .invoke_ui_key_callback(&callback, handle, crossterm::event::KeyEvent::new(code, modifiers))
+      .expect("invoke focused UI key callback")
+  }
+
   #[test]
   fn lua_exposes_program_and_config_api_versions() {
     load_config(
-      "assert(type(zmux.version) == 'string' and #zmux.version > 0)\nassert(zmux.config_api_version == 4)",
+      "assert(type(zmux.version) == 'string' and #zmux.version > 0)\nassert(zmux.config_api_version == 5)",
     )
     .expect("runtime version metadata");
   }
@@ -3104,7 +3177,7 @@ mod tests {
   fn embedded_vendor_modules_are_available_through_require_and_import() {
     load_config(
       r#"
-        opt.config_version = 4
+        opt.config_version = 5
         local fun = require("fun")
         assert(type(fun.map) == "function")
         assert(require("fun") == fun)
@@ -3115,6 +3188,261 @@ mod tests {
       "#,
     )
     .expect("embedded vendor modules should load without package.path changes");
+  }
+
+  #[test]
+  fn ui_picker_namespace_exposes_item_file_and_directory_pickers() {
+    load_config(
+      r#"
+        assert(type(cmd.ui.pick) == "table")
+        assert(type(cmd.ui.pick.item) == "function")
+        assert(type(cmd.ui.pick.file) == "function")
+        assert(type(cmd.ui.pick.dir) == "function")
+      "#,
+    )
+    .expect("built-in picker namespace");
+  }
+
+  #[test]
+  fn focused_ui_key_exposes_typed_text_without_losing_key_modifiers() {
+    let config = load_config(
+      r#"
+        local modal = cmd.ui.create({
+          type = "modal",
+          content = cmd.ui.text({ text = "Key test" }),
+          on_key = function(_, key)
+            last_key = key.key
+            last_text = key.text
+            last_ctrl = key.ctrl
+          end,
+        })
+        modal.show()
+      "#,
+    )
+    .expect("focused UI key test");
+    let (_, callback, handle) = config
+      .lua
+      .focused_ui_on_key()
+      .expect("focused modal callback");
+    config
+      .lua
+      .invoke_ui_key_callback(
+        &callback,
+        handle.clone(),
+        crossterm::event::KeyEvent::new(
+          crossterm::event::KeyCode::Char('-'),
+          crossterm::event::KeyModifiers::SHIFT,
+        ),
+      )
+      .expect("invoke shifted punctuation");
+    assert_eq!(
+      config
+        .lua
+        .lua
+        .globals()
+        .get::<String>("last_text")
+        .expect("typed text"),
+      "_"
+    );
+    assert!(
+      !config
+        .lua
+        .lua
+        .globals()
+        .get::<bool>("last_ctrl")
+        .expect("Ctrl state")
+    );
+
+    let (_, callback, handle) = config
+      .lua
+      .focused_ui_on_key()
+      .expect("focused modal callback");
+    config
+      .lua
+      .invoke_ui_key_callback(
+        &callback,
+        handle,
+        crossterm::event::KeyEvent::new(
+          crossterm::event::KeyCode::Char('i'),
+          crossterm::event::KeyModifiers::CONTROL,
+        ),
+      )
+      .expect("invoke Ctrl-I");
+    assert_eq!(
+      config
+        .lua
+        .lua
+        .globals()
+        .get::<String>("last_key")
+        .expect("key notation"),
+      "<C-i>"
+    );
+    assert!(
+      config
+        .lua
+        .lua
+        .globals()
+        .get::<bool>("last_ctrl")
+        .expect("Ctrl state")
+    );
+    assert!(
+      config
+        .lua
+        .lua
+        .globals()
+        .get::<Option<String>>("last_text")
+        .expect("no typed text")
+        .is_none()
+    );
+  }
+
+  #[test]
+  fn generic_item_picker_returns_selected_value() {
+    use crossterm::event::{
+      KeyCode,
+      KeyModifiers,
+    };
+
+    let config = load_config(
+      r#"
+        selected_item = nil
+        cmd.key.bind("pi", function()
+          cmd.ui.pick.item({ "one", "two" }, function(value)
+            selected_item = value
+          end)
+        end)
+      "#,
+    )
+    .expect("item picker binding");
+    let binding = config
+      .keymap
+      .binding_for(&parse_key_notation("pi").expect("item picker key"))
+      .expect("item picker binding");
+    config
+      .lua
+      .invoke_key_callback(&binding)
+      .expect("open item picker");
+
+    invoke_focused_key(&config, KeyCode::Down, KeyModifiers::NONE);
+    invoke_focused_key(&config, KeyCode::Enter, KeyModifiers::NONE);
+
+    assert_eq!(
+      config
+        .lua
+        .lua
+        .globals()
+        .get::<String>("selected_item")
+        .expect("selected item"),
+      "two"
+    );
+  }
+
+  #[test]
+  fn directory_picker_selects_start_directory_and_file_picker_filters_files() {
+    use crossterm::event::{
+      KeyCode,
+      KeyModifiers,
+    };
+
+    let directory = std::env::temp_dir().join(format!(
+      "zmux-config-path-picker-test-{}-{}",
+      std::process::id(),
+      std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .expect("system clock after epoch")
+        .as_nanos(),
+    ));
+    std::fs::create_dir_all(&directory).expect("create picker directory");
+    let child_directory = directory.join("child");
+    std::fs::create_dir_all(&child_directory).expect("create child picker directory");
+    let file = directory.join("target-file.txt");
+    std::fs::write(&file, "content").expect("create picker file");
+    let source = format!(
+      r#"
+        selected_directory = nil
+        selected_file = nil
+        selected_child = nil
+        cmd.key.bind("pd", function()
+          cmd.ui.pick.dir([=[{}]=], function(path) selected_directory = path end)
+        end)
+        cmd.key.bind("pf", function()
+          cmd.ui.pick.file([=[{}]=], function(path) selected_file = path end)
+        end)
+        cmd.key.bind("pn", function()
+          cmd.ui.pick.dir([=[{}]=], function(path) selected_child = path end)
+        end)
+      "#,
+      directory.display(),
+      directory.display(),
+      directory.display(),
+    );
+    let config = load_config(&source).expect("path picker bindings");
+
+    let directory_binding = config
+      .keymap
+      .binding_for(&parse_key_notation("pd").expect("directory picker key"))
+      .expect("directory picker binding");
+    config
+      .lua
+      .invoke_key_callback(&directory_binding)
+      .expect("open directory picker");
+    invoke_focused_key(&config, KeyCode::Enter, KeyModifiers::NONE);
+    assert_eq!(
+      config
+        .lua
+        .lua
+        .globals()
+        .get::<String>("selected_directory")
+        .expect("selected directory"),
+      directory.to_string_lossy()
+    );
+
+    let file_binding = config
+      .keymap
+      .binding_for(&parse_key_notation("pf").expect("file picker key"))
+      .expect("file picker binding");
+    config
+      .lua
+      .invoke_key_callback(&file_binding)
+      .expect("open file picker");
+    for character in "target-file".chars() {
+      invoke_focused_key(&config, KeyCode::Char(character), KeyModifiers::NONE);
+    }
+    invoke_focused_key(&config, KeyCode::Enter, KeyModifiers::NONE);
+    assert_eq!(
+      config
+        .lua
+        .lua
+        .globals()
+        .get::<String>("selected_file")
+        .expect("selected file"),
+      file.to_string_lossy()
+    );
+
+    let child_binding = config
+      .keymap
+      .binding_for(&parse_key_notation("pn").expect("child directory picker key"))
+      .expect("child directory picker binding");
+    config
+      .lua
+      .invoke_key_callback(&child_binding)
+      .expect("open child directory picker");
+    for character in "child".chars() {
+      invoke_focused_key(&config, KeyCode::Char(character), KeyModifiers::NONE);
+    }
+    invoke_focused_key(&config, KeyCode::Enter, KeyModifiers::NONE);
+    invoke_focused_key(&config, KeyCode::Enter, KeyModifiers::NONE);
+    assert_eq!(
+      config
+        .lua
+        .lua
+        .globals()
+        .get::<String>("selected_child")
+        .expect("selected child directory"),
+      child_directory.to_string_lossy()
+    );
+
+    std::fs::remove_dir_all(directory).expect("remove picker directory");
   }
 
   #[test]
@@ -3138,7 +3466,7 @@ mod tests {
 
     let source = format!(
       r#"
-        opt.config_version = 4
+        opt.config_version = 5
         local entries = cmd.fs.read_dir([=[{}]=])
         assert(#entries == 2)
         assert(entries[1].name == "a-file.txt")
@@ -3176,6 +3504,38 @@ mod tests {
   }
 
   #[test]
+  fn fs_parent_returns_absolute_parent_and_nil_at_root() {
+    let directory = std::env::temp_dir().join(format!(
+      "zmux-config-parent-test-{}-{}",
+      std::process::id(),
+      std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .expect("system clock after epoch")
+        .as_nanos(),
+    ));
+    let parent = directory
+      .parent()
+      .expect("temporary directory has a parent");
+    let current_directory = std::env::current_dir().expect("current directory");
+    let root = current_directory
+      .ancestors()
+      .last()
+      .expect("absolute paths have a root");
+    let source = format!(
+      r#"
+        local parent = cmd.fs.parent([=[{}]=])
+        assert(parent == [=[{}]=])
+        assert(cmd.fs.parent([=[{}]=]) == nil)
+        assert(not pcall(cmd.fs.parent, "relative"))
+      "#,
+      directory.display(),
+      parent.display(),
+      root.display(),
+    );
+    load_config(&source).expect("parent path helper");
+  }
+
+  #[test]
   fn require_searches_the_config_directory_before_standard_paths() {
     let directory = std::env::temp_dir().join(format!(
       "zmux-config-require-test-{}-{}",
@@ -3191,7 +3551,7 @@ mod tests {
     std::fs::write(
       &root,
       format!(
-        "opt.config_version = 4\nlocal bars = require('{module_name}')\nassert(bars.value == 'from config directory')\nassert(import('{module_name}') == bars)"
+        "opt.config_version = 5\nlocal bars = require('{module_name}')\nassert(bars.value == 'from config directory')\nassert(import('{module_name}') == bars)"
       ),
     )
     .expect("write root configuration");
@@ -3227,7 +3587,7 @@ mod tests {
       &root,
       format!(
         r#"
-          opt.config_version = 4
+          opt.config_version = 5
           package.path = [=[{package_path}/?.lua;]=] .. package.path
           local bare = import("bare.main")
           assert(bare.value == "bare:nested" and bare.name == "bare.main")
@@ -3277,12 +3637,12 @@ mod tests {
 
   #[test]
   fn declared_config_api_version_must_be_supported() {
-    let error = match load_config("opt.config_version = 5") {
+    let error = match load_config("opt.config_version = 6") {
       Ok(_) => panic!("unsupported config API must be rejected"),
       Err(error) => error,
     };
-    assert!(error.to_string().contains("config API version 5"));
-    assert!(error.to_string().contains("supports version 4"));
+    assert!(error.to_string().contains("config API version 6"));
+    assert!(error.to_string().contains("supports version 5"));
   }
 
   #[test]
@@ -3307,21 +3667,21 @@ mod tests {
     assert!(
       error
         .to_string()
-        .contains("must declare opt.config_version = 4")
+        .contains("must declare opt.config_version = 5")
     );
 
-    std::fs::write(&path, "opt.config_version = 5\nerror('stale config must not execute')")
+    std::fs::write(&path, "opt.config_version = 6\nerror('stale config must not execute')")
       .expect("write unsupported config");
     let error = match load_file_with_context(&path, &[], LaunchState::default()) {
       Ok(_) => panic!("unsupported config files must be rejected"),
       Err(error) => error,
     };
-    assert!(error.to_string().contains("config API version 5"));
+    assert!(error.to_string().contains("config API version 6"));
     assert!(!error.to_string().contains("stale config must not execute"));
 
     std::fs::write(
       &path,
-      "--[[ config header\nmultiline comment ]]\nopt.config_version = 4 -- current API",
+      "--[[ config header\nmultiline comment ]]\nopt.config_version = 5 -- current API",
     )
     .expect("write versioned config");
     let config = load_file_with_context(&path, &[], LaunchState::default())
@@ -3759,7 +4119,7 @@ mod tests {
       r#"
         selected_item = "unset"
         cmd.event.on("TabSelected", function()
-          cmd.ui.pick({"alpha", {label = "beta", value = 42}}, function(item)
+          cmd.ui.pick.item({"alpha", {label = "beta", value = 42}}, function(item)
             selected_item = item
           end)
         end)
@@ -3831,18 +4191,18 @@ mod tests {
     let config = load_config(
       r#"
         selected = nil
-        local default_pick = cmd.ui.pick
-        cmd.ui.pick = function(items, callback)
-          assert(default_pick ~= nil)
+        local default_pick_item = cmd.ui.pick.item
+        cmd.ui.pick.item = function(items, callback)
+          assert(default_pick_item ~= nil)
           custom_picker_called = true
           callback(items[1])
         end
         cmd.event.on("TabSelected", function()
-          cmd.ui.pick({"custom"}, function(item) selected = item end)
+          cmd.ui.pick.item({"custom"}, function(item) selected = item end)
         end)
       "#,
     )
-    .expect("config overriding cmd.ui.pick");
+    .expect("config overriding cmd.ui.pick.item");
     let callback = config.lua.event_handlers("TabSelected").remove(0);
     config
       .lua
@@ -3894,11 +4254,11 @@ mod tests {
   }
 
   #[test]
-  fn built_in_session_switch_uses_the_overloadable_lua_picker() {
+  fn built_in_session_switch_uses_the_overloadable_item_picker() {
     let config = load_config(
       r#"
         picker_called = false
-        cmd.ui.pick = function(items, callback)
+        cmd.ui.pick.item = function(items, callback)
           picker_called = true
           callback(items[2])
         end
@@ -4007,6 +4367,297 @@ mod tests {
       .expect("invoke previous navigation callbacks");
 
     assert_eq!(commands, vec![RuntimeCommand::SelectTab(2), RuntimeCommand::SelectWorkspace(8)]);
+  }
+
+  #[test]
+  fn default_workspace_bindings_call_overridable_lua_ui_functions() {
+    let source = format!(
+      "{}\ncmd.ui.workspace_create = function() workspace_create_overridden = true end\ncmd.ui.workspace_edit = function() workspace_edit_overridden = true end",
+      DEFAULT_CONFIG_SOURCE,
+    );
+    let config = load_config(&source).expect("default Workspace bindings with overrides");
+
+    for (sequence, global) in
+      [("wc", "workspace_create_overridden"), ("we", "workspace_edit_overridden")]
+    {
+      let binding = config
+        .keymap
+        .binding_for(&parse_key_notation(sequence).expect("Workspace key sequence"))
+        .expect("default Workspace binding");
+      assert!(
+        config
+          .lua
+          .invoke_key_callback(&binding)
+          .expect("invoke binding")
+          .is_empty()
+      );
+      assert!(
+        config
+          .lua
+          .lua
+          .globals()
+          .get::<bool>(global)
+          .expect("override called")
+      );
+    }
+    assert!(load_config(DEFAULT_CONFIG_SOURCE).is_ok());
+  }
+
+  #[test]
+  fn workspace_edit_dialog_submits_blank_name_as_keep_existing() {
+    use crossterm::event::{
+      KeyCode,
+      KeyModifiers,
+    };
+
+    let config = load_config("cmd.key.bind('we', function() cmd.ui.workspace_edit() end)")
+      .expect("Workspace edit binding");
+    let mut state = snapshot();
+    state.session = Some(SessionSnapshot {
+      number: "project".to_owned(),
+      active_workspace_id: 42,
+      workspaces: vec![zmux::protocol::WorkspaceSnapshot {
+        id: 42,
+        name: "frontend".to_owned(),
+        explicit_name: Some("frontend".to_owned()),
+        working_directory: "/work/frontend".into(),
+        tabs: Vec::new(),
+        active_tab_id: 0,
+      }],
+    });
+    config
+      .lua
+      .sync_state(&state)
+      .expect("sync active Workspace");
+    let binding = config
+      .keymap
+      .binding_for(&parse_key_notation("we").expect("Workspace edit key"))
+      .expect("Workspace edit binding");
+    config
+      .lua
+      .invoke_key_callback(&binding)
+      .expect("open edit dialog");
+
+    invoke_focused_key(&config, KeyCode::Tab, KeyModifiers::NONE);
+    invoke_focused_key(&config, KeyCode::Char('e'), KeyModifiers::NONE);
+    for _ in 0.."frontend".chars().count() {
+      invoke_focused_key(&config, KeyCode::Backspace, KeyModifiers::NONE);
+    }
+    let commands = invoke_focused_key(&config, KeyCode::Enter, KeyModifiers::NONE);
+
+    assert_eq!(commands, vec![
+      RuntimeCommand::UpdateWorkspace {
+        id: 42,
+        working_directory: "/work/frontend".into(),
+        name: None,
+      },
+      RuntimeCommand::Redraw,
+    ]);
+  }
+
+  #[test]
+  fn workspace_edit_uses_directory_picker_and_keeps_derived_name() {
+    use crossterm::event::{
+      KeyCode,
+      KeyModifiers,
+    };
+
+    let directory = std::env::temp_dir().join(format!(
+      "zmux-workspace-edit-test-{}-{}",
+      std::process::id(),
+      std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .expect("system clock after epoch")
+        .as_nanos(),
+    ));
+    let child_directory = directory.join("child");
+    std::fs::create_dir_all(&child_directory).expect("create Workspace test directory");
+    let source = "cmd.key.bind('we', function() cmd.ui.workspace_edit() end)";
+    let config = load_config(source).expect("Workspace edit binding");
+    let mut state = snapshot();
+    state.session = Some(SessionSnapshot {
+      number: "project".to_owned(),
+      active_workspace_id: 42,
+      workspaces: vec![zmux::protocol::WorkspaceSnapshot {
+        id: 42,
+        name: "project".to_owned(),
+        explicit_name: None,
+        working_directory: directory.clone(),
+        tabs: Vec::new(),
+        active_tab_id: 0,
+      }],
+    });
+    config
+      .lua
+      .sync_state(&state)
+      .expect("sync active Workspace");
+    let binding = config
+      .keymap
+      .binding_for(&parse_key_notation("we").expect("Workspace edit key"))
+      .expect("Workspace edit binding");
+    config
+      .lua
+      .invoke_key_callback(&binding)
+      .expect("open edit dialog");
+
+    invoke_focused_key(&config, KeyCode::Char('e'), KeyModifiers::NONE);
+    for character in "child".chars() {
+      invoke_focused_key(&config, KeyCode::Char(character), KeyModifiers::NONE);
+    }
+    invoke_focused_key(&config, KeyCode::Enter, KeyModifiers::NONE);
+    invoke_focused_key(&config, KeyCode::Enter, KeyModifiers::NONE);
+    let commands = invoke_focused_key(&config, KeyCode::Enter, KeyModifiers::NONE);
+
+    assert_eq!(commands[0], RuntimeCommand::UpdateWorkspace {
+      id: 42,
+      working_directory: child_directory.clone(),
+      name: None,
+    });
+    std::fs::remove_dir_all(directory).expect("remove Workspace test directory");
+  }
+
+  #[test]
+  fn workspace_edit_inserts_shifted_text_but_not_control_commands() {
+    use crossterm::event::{
+      KeyCode,
+      KeyModifiers,
+    };
+
+    let config = load_config("cmd.key.bind('we', function() cmd.ui.workspace_edit() end)")
+      .expect("Workspace edit binding");
+    let mut state = snapshot();
+    state.session = Some(SessionSnapshot {
+      number: "project".to_owned(),
+      active_workspace_id: 42,
+      workspaces: vec![zmux::protocol::WorkspaceSnapshot {
+        id: 42,
+        name: "frontend".to_owned(),
+        explicit_name: None,
+        working_directory: "/work/frontend".into(),
+        tabs: Vec::new(),
+        active_tab_id: 0,
+      }],
+    });
+    config
+      .lua
+      .sync_state(&state)
+      .expect("sync active Workspace");
+    let binding = config
+      .keymap
+      .binding_for(&parse_key_notation("we").expect("Workspace edit key"))
+      .expect("Workspace edit binding");
+    config
+      .lua
+      .invoke_key_callback(&binding)
+      .expect("open edit dialog");
+
+    invoke_focused_key(&config, KeyCode::Tab, KeyModifiers::NONE);
+    invoke_focused_key(&config, KeyCode::Char('e'), KeyModifiers::NONE);
+    invoke_focused_key(&config, KeyCode::Char('-'), KeyModifiers::SHIFT);
+    invoke_focused_key(&config, KeyCode::Char('i'), KeyModifiers::CONTROL);
+    let commands = invoke_focused_key(&config, KeyCode::Enter, KeyModifiers::NONE);
+
+    assert_eq!(commands[0], RuntimeCommand::UpdateWorkspace {
+      id: 42,
+      working_directory: "/work/frontend".into(),
+      name: Some("_".to_owned()),
+    });
+  }
+
+  #[test]
+  fn workspace_create_dialog_submits_automatic_name_and_active_directory() {
+    use crossterm::event::{
+      KeyCode,
+      KeyModifiers,
+    };
+
+    let config = load_config("cmd.key.bind('wc', function() cmd.ui.workspace_create() end)")
+      .expect("Workspace create binding");
+    let mut state = snapshot();
+    state.session = Some(SessionSnapshot {
+      number: "project".to_owned(),
+      active_workspace_id: 42,
+      workspaces: vec![zmux::protocol::WorkspaceSnapshot {
+        id: 42,
+        name: "frontend".to_owned(),
+        explicit_name: None,
+        working_directory: "/work/frontend".into(),
+        tabs: Vec::new(),
+        active_tab_id: 0,
+      }],
+    });
+    config
+      .lua
+      .sync_state(&state)
+      .expect("sync active Workspace");
+    let binding = config
+      .keymap
+      .binding_for(&parse_key_notation("wc").expect("Workspace create key"))
+      .expect("Workspace create binding");
+    config
+      .lua
+      .invoke_key_callback(&binding)
+      .expect("open create dialog");
+
+    let commands = invoke_focused_key(&config, KeyCode::Enter, KeyModifiers::NONE);
+
+    assert_eq!(commands, vec![
+      RuntimeCommand::CreateWorkspace {
+        working_directory: "/work/frontend".into(),
+        name: None,
+      },
+      RuntimeCommand::Redraw,
+    ]);
+  }
+
+  #[test]
+  fn workspace_operations_queue_server_mutations() {
+    let config = load_config(
+      r#"
+        assert(cmd.workspace.edit == nil)
+        cmd.key.bind("wc", function()
+          cmd.workspace.create({ working_directory = "/work/new" })
+        end)
+        cmd.key.bind("we", function()
+          cmd.workspace.update(42, {
+            working_directory = "/work/changed",
+            name = "renamed",
+          })
+        end)
+      "#,
+    )
+    .expect("Workspace operations");
+
+    let create = config
+      .keymap
+      .binding_for(&parse_key_notation("wc").expect("create key"))
+      .expect("create binding");
+    assert_eq!(
+      config
+        .lua
+        .invoke_key_callback(&create)
+        .expect("invoke create"),
+      vec![RuntimeCommand::CreateWorkspace {
+        working_directory: "/work/new".into(),
+        name: None,
+      }]
+    );
+
+    let update = config
+      .keymap
+      .binding_for(&parse_key_notation("we").expect("update key"))
+      .expect("update binding");
+    assert_eq!(
+      config
+        .lua
+        .invoke_key_callback(&update)
+        .expect("invoke update"),
+      vec![RuntimeCommand::UpdateWorkspace {
+        id: 42,
+        working_directory: "/work/changed".into(),
+        name: Some("renamed".to_owned()),
+      }]
+    );
   }
 
   #[test]
