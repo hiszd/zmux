@@ -4535,6 +4535,63 @@ mod tests {
   }
 
   #[test]
+  fn workspace_name_input_is_visually_distinct_while_editing() {
+    use crossterm::event::{
+      KeyCode,
+      KeyModifiers,
+    };
+    use ratatui::{
+      buffer::Buffer,
+      layout::Rect,
+      style::Modifier,
+    };
+
+    let config = load_config("cmd.key.bind('we', function() cmd.ui.workspace_edit() end)")
+      .expect("Workspace edit binding");
+    let mut state = snapshot();
+    state.session = Some(SessionSnapshot {
+      number: "project".to_owned(),
+      active_workspace_id: 42,
+      workspaces: vec![zmux::protocol::WorkspaceSnapshot {
+        id: 42,
+        name: "frontend".to_owned(),
+        explicit_name: Some("frontend".to_owned()),
+        working_directory: "/work/frontend".into(),
+        tabs: Vec::new(),
+        active_tab_id: 0,
+      }],
+    });
+    config
+      .lua
+      .sync_state(&state)
+      .expect("sync active Workspace");
+    let binding = config
+      .keymap
+      .binding_for(&parse_key_notation("we").expect("Workspace edit key"))
+      .expect("Workspace edit binding");
+    config
+      .lua
+      .invoke_key_callback(&binding)
+      .expect("open editor");
+    invoke_focused_key(&config, KeyCode::Tab, KeyModifiers::NONE);
+    invoke_focused_key(&config, KeyCode::Char('e'), KeyModifiers::NONE);
+
+    let area = Rect::new(0, 0, 60, 16);
+    let mut buffer = Buffer::empty(area);
+    config.lua.render_ui_elements(area, &mut buffer);
+    let caret = buffer
+      .content
+      .iter()
+      .find(|cell| cell.symbol() == "▏")
+      .expect("name input caret is visible");
+
+    assert!(
+      caret.style().add_modifier.contains(Modifier::REVERSED),
+      "editing the name should invert the input style"
+    );
+  }
+
+  #[test]
   fn workspace_edit_dialog_submits_blank_name_as_keep_existing() {
     use crossterm::event::{
       KeyCode,

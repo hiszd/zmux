@@ -125,9 +125,9 @@ Key bindings use neovim-style notation and Lua callbacks: `cmd.key.bind('tw', fu
 
 ### Style groups and themes
 
-Each Client starts with the built-in `default` theme and named groups for native UI and the default Bars (`Bar`, `Bar.TabActive`, `Modal.Selected`, `WhichKey.Border`, and others). Rust- and Lua-managed UI resolve these groups through the same per-Client registry. Set a UI style to `cmd.style.ref("GroupName")` to keep a live reference; changing the group updates existing elements on the next redraw.
+Each Client starts with the built-in `default` theme and named groups for native UI and the default Bars (`Bar`, `Bar.TabActive`, `Modal.Selected`, `Modal.Input`, `WhichKey.Border`, and others). Rust- and Lua-managed UI resolve these groups through the same per-Client registry. Set a UI style to `cmd.style.ref("GroupName")` to keep a live reference; changing the group updates existing elements on the next redraw.
 
-Built-in groups are `Pty.Border`; `Bar`, `Bar.Tab`, `Bar.TabActive`, `Bar.Leader`, `Bar.LeaderIndicator`, `Bar.Status`, and `Bar.Error`; `Modal.Border`, `Modal.Background`, `Modal.Query`, `Modal.Selected`, `Modal.Item`, and `Modal.Footer`; `WhichKey.Border`, `WhichKey.Background`, `WhichKey.Header`, `WhichKey.Prefix`, `WhichKey.Footer`, `WhichKey.Key`, and `WhichKey.Description`; and `Warning.Key` and `Warning.Reload`.
+Built-in groups are `Pty.Border`; `Bar`, `Bar.Tab`, `Bar.TabActive`, `Bar.Leader`, `Bar.LeaderIndicator`, `Bar.Status`, and `Bar.Error`; `Modal.Border`, `Modal.Background`, `Modal.Query`, `Modal.Selected`, `Modal.Input`, `Modal.Item`, and `Modal.Footer`; `WhichKey.Border`, `WhichKey.Background`, `WhichKey.Header`, `WhichKey.Prefix`, `WhichKey.Footer`, `WhichKey.Key`, and `WhichKey.Description`; and `Warning.Key` and `Warning.Reload`.
 
 `cmd.style.create(name, definition)` creates or updates one active group. A property can be a literal color/boolean or `cmd.style.ref("OtherGroup")`, which reads that same property from the other group. Omitted properties resolve to neutral defaults. For example:
 

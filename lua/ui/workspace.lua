@@ -44,7 +44,9 @@ local function open_dialog(mode, workspace)
 		directory_text.set("style", style.ref(field == "directory" and "Modal.Selected" or "Modal.Item"))
 
 		local name_display = name
-		if name_display == "" then
+		if editing_name then
+			name_display = name == "" and "▏" or name .. "▏"
+		elseif name_display == "" then
 			if mode == "edit" and explicit_name then
 				name_display = "(keep current: " .. current_name .. ")"
 			elseif mode == "edit" then
@@ -52,15 +54,15 @@ local function open_dialog(mode, workspace)
 			else
 				name_display = "(automatic: " .. directory_name(working_directory) .. ")"
 			end
-		elseif editing_name then
-			name_display = name_display .. "▏"
 		end
 		name_text.set("text", string.format(
 			"%sName (optional): %s",
 			field == "name" and "> " or "  ",
 			name_display
 		))
-		name_text.set("style", style.ref(field == "name" and "Modal.Selected" or "Modal.Item"))
+		local name_group = editing_name and "Modal.Input"
+			or (field == "name" and "Modal.Selected" or "Modal.Item")
+		name_text.set("style", style.ref(name_group))
 		footer.set("text", "Tab: next  Shift+Tab: previous  e: edit/select  Enter: save  Esc: cancel")
 	end
 

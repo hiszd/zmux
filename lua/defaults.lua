@@ -17,6 +17,12 @@ style.define_theme("default", {
 	["Modal.Background"] = { fg = "gray", bg = "black" },
 	["Modal.Query"] = { fg = "yellow", bg = "black" },
 	["Modal.Selected"] = { fg = "black", bg = "cyan", bold = true },
+	["Modal.Input"] = {
+		fg = style.ref("Modal.Selected"),
+		bg = style.ref("Modal.Selected"),
+		reverse = true,
+		bold = true,
+	},
 	["Modal.Item"] = { fg = "white", bg = "black" },
 	["Modal.Footer"] = { fg = "gray", bg = "black" },
 	["Toast.Border"] = { fg = "gray", bg = "reset" },
