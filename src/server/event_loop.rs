@@ -138,14 +138,17 @@ enum ServerEvent {
 }
 
 pub fn run(endpoint: Endpoint) -> Result<(), Box<dyn std::error::Error>> {
+  let trace = Trace::from_environment();
+  trace.operation("server", "starting");
   let listener = transport::bind(&endpoint)?;
   let (events, receiver) = mpsc::channel();
   let (pty_events, pty_receiver) = mpsc::channel();
   forward_pty_events(pty_receiver, events.clone())?;
   let stop_accepting = Arc::new(AtomicBool::new(false));
-  let accept_thread = accept_connections(listener, events.clone(), stop_accepting.clone())?;
+  let accept_thread =
+    accept_connections(listener, events.clone(), stop_accepting.clone(), trace.clone())?;
 
-  let mut server = ServerState::new(pty_events, Trace::from_environment());
+  let mut server = ServerState::new(pty_events, trace.clone());
   loop {
     match receiver.recv_timeout(PROCESS_POLL_INTERVAL) {
       Ok(event) => server.handle_event(event)?,
@@ -159,6 +162,7 @@ pub fn run(endpoint: Endpoint) -> Result<(), Box<dyn std::error::Error>> {
   stop_accepting.store(true, Ordering::SeqCst);
   let _ = transport::connect(&endpoint);
   let _ = accept_thread.join();
+  trace.operation("server", "stopped");
   Ok(())
 }
 
@@ -166,6 +170,7 @@ fn accept_connections(
   listener: LocalSocketListener,
   events: Sender<ServerEvent>,
   stop: Arc<AtomicBool>,
+  trace: Trace,
 ) -> io::Result<thread::JoinHandle<()>> {
   thread::Builder::new()
     .name("zmux-ipc-accept".to_owned())
@@ -177,12 +182,14 @@ fn accept_connections(
           Ok(stream) => {
             let client_id = next_client_id;
             next_client_id = next_client_id.saturating_add(1);
-            if spawn_connection(stream, client_id, events.clone()).is_err() {
+            if let Err(error) = spawn_connection(stream, client_id, events.clone()) {
+              trace.error("server.connection", &error);
               continue;
             }
+            trace.operation("server.connection", &format!("accepted client_id={client_id}"));
           }
           Err(_) if stop.load(Ordering::SeqCst) => break,
-          Err(error) => eprintln!("zmux server: failed to accept client: {error}"),
+          Err(error) => trace.error("server.accept", &error),
         }
       }
     })
@@ -648,10 +655,26 @@ impl ServerState {
     };
     let session_name = connection.session_name.clone();
     let request_label = match &request {
-      ClientRequest::SelectTab(_) => "select-tab",
+      ClientRequest::Input(_) => "input",
+      ClientRequest::ListSessions => "list-sessions",
+      ClientRequest::SwitchSession(_) => "switch-session",
       ClientRequest::CreateSession { .. } => "create-session",
-      _ => "other",
+      ClientRequest::Resize(_) => "resize",
+      ClientRequest::NewTab => "new-tab",
+      ClientRequest::CloseTab => "close-tab",
+      ClientRequest::SelectTab(_) => "select-tab",
+      ClientRequest::CreateWorkspace { .. } => "create-workspace",
+      ClientRequest::EditWorkspace { .. } => "edit-workspace",
+      ClientRequest::SelectWorkspace(_) => "select-workspace",
+      ClientRequest::CloseWorkspace => "close-workspace",
+      ClientRequest::Detach => "detach",
+      ClientRequest::KillSession => "kill-session",
+      ClientRequest::StopServer => "stop-server",
     };
+    let log_operation = !matches!(
+      &request,
+      ClientRequest::Input(_) | ClientRequest::Resize(_) | ClientRequest::ListSessions
+    );
     let request_started = Instant::now();
     self.trace.mark(&format!(
       "server-request-start client_id={client_id} request_id={request_id} type={request_label}"
@@ -719,6 +742,15 @@ impl ServerState {
         id: request_id,
         result: result.clone(),
       });
+    }
+    match &result {
+      Ok(()) if log_operation => self
+        .trace
+        .operation("server.request", &format!("client_id={client_id} operation={request_label}")),
+      Err(error) => self
+        .trace
+        .error("server.request", &io::Error::other(error.clone())),
+      _ => {}
     }
     self.trace.duration(
       "server-request-complete",
@@ -1142,12 +1174,19 @@ impl ServerState {
   }
 
   fn handle_pty_output(&mut self, tab_id: u64, bytes: Vec<u8>) {
+    let trace = self.trace.clone();
     let Some((number, events)) = self.sessions.iter_mut().find_map(|session| {
       let tab = session
         .tabs
         .values_mut()
         .find(|tab| tab.id.get() == tab_id)?;
-      let events = tab.pane.process_output(&bytes).ok()?;
+      let events = match tab.pane.process_output(&bytes) {
+        Ok(events) => events,
+        Err(error) => {
+          trace.error("server.pty_output", &error);
+          return None;
+        }
+      };
       if let Some(title) = events.title.as_ref() {
         tab.explicit_title = !title.is_empty();
         tab.title = if title.is_empty() {
@@ -1196,11 +1235,15 @@ impl ServerState {
         }
         if let Some(exit_code) = tab.pane.poll_exit()? {
           tab.exit_code = Some(exit_code);
-          closed_tabs.push((number.clone(), tab.id));
+          closed_tabs.push((number.clone(), tab.id, exit_code));
         }
       }
     }
-    for (number, tab_id) in closed_tabs {
+    for (number, tab_id, exit_code) in closed_tabs {
+      self.trace.operation(
+        "server.pty",
+        &format!("tab exited session={number} tab_id={} exit_code={exit_code}", tab_id.get()),
+      );
       if self.session(&number).is_some() {
         self.close_tab(&number, tab_id).map_err(io::Error::other)?;
       }

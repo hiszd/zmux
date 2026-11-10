@@ -33,6 +33,15 @@ use zmux::{
   },
 };
 
+fn log_script_error(message: &str) {
+  tracing::error!(
+    target: "zmux::operation",
+    context = "headless.script",
+    error = ?message,
+    "headless script failed"
+  );
+}
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum ScriptInput {
   File(PathBuf),
@@ -123,6 +132,7 @@ pub fn run(
   register_commands(&lua, &session, &workspace, &tab, &server, &queue)?;
   let mut failed = false;
   if let Err(error) = lua.load(source).set_name(chunk_name).exec() {
+    log_script_error(&error.to_string());
     eprintln!("zmux run: {error}");
     g.set("last_error", error.to_string())?;
     failed = true;
@@ -186,6 +196,7 @@ pub fn run(
           let lua_value = result_to_lua(&lua, value)?;
           if let Err(error) = callback.call::<()>(lua_value) {
             let message = error.to_string();
+            log_script_error(&message);
             eprintln!("zmux run: {message}");
             g.set("last_error", message)?;
             failed = true;
@@ -193,6 +204,7 @@ pub fn run(
         }
       }
       Err(error) => {
+        log_script_error(&error);
         eprintln!("zmux run: {error}");
         g.set("last_error", error)?;
         failed = true;

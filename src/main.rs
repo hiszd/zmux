@@ -182,20 +182,22 @@ fn default_config_path() -> Option<PathBuf> {
 }
 
 fn main() {
-  let trace_guard = match Trace::init_from_environment() {
-    Ok(guard) => guard,
+  let log_guards = match Trace::init_from_environment() {
+    Ok(guards) => guards,
     Err(error) => {
-      eprintln!("Could not initialize trace log: {error}");
-      None
+      eprintln!("Could not initialize application log: {error}");
+      std::process::exit(1);
     }
   };
   let trace = Trace::from_environment();
+  trace.operation("application", "started");
   if let Err(error) = run() {
     trace.error("application", error.as_ref());
     eprintln!("Error: {error}");
-    drop(trace_guard);
+    drop(log_guards);
     std::process::exit(1);
   }
+  trace.operation("application", "stopped normally");
 }
 
 fn run() -> Result<(), Box<dyn std::error::Error>> {
@@ -213,19 +215,46 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
   }
   if let Some(data_directory) = default_data_directory() {
     if let Err(error) = fs::create_dir_all(&data_directory) {
+      tracing::error!(
+        target: "zmux::operation",
+        context = "lua_ls.data_directory",
+        path = %data_directory.display(),
+        error = ?error,
+        "could not create LuaLS data directory"
+      );
       eprintln!("Could not create LuaLS data directory {}: {error}", data_directory.display());
     }
     if let Some(config_path) = default_config_path() {
       if let Some(config_directory) = config_path.parent() {
         if let Err(error) = migrate_legacy_definitions(config_directory, &data_directory) {
+          tracing::error!(
+            target: "zmux::operation",
+            context = "lua_ls.migrate_definitions",
+            error = ?error,
+            "could not migrate LuaLS definitions"
+          );
           eprintln!("Could not migrate LuaLS definitions: {error}");
         }
         if let Err(error) = sync_lua_ls_config(config_directory) {
+          tracing::error!(
+            target: "zmux::operation",
+            context = "lua_ls.sync_config",
+            path = %config_directory.display(),
+            error = ?error,
+            "could not update LuaLS config"
+          );
           eprintln!("Could not update LuaLS config in {}: {error}", config_directory.display());
         }
       }
     }
     if let Err(error) = sync_lua_ls_data_files(&data_directory) {
+      tracing::error!(
+        target: "zmux::operation",
+        context = "lua_ls.sync_data_files",
+        path = %data_directory.display(),
+        error = ?error,
+        "could not update LuaLS support files"
+      );
       eprintln!("Could not update LuaLS support files in {}: {error}", data_directory.display());
     }
   }

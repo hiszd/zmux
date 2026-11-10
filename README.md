@@ -123,6 +123,10 @@ end, { await = true })
 
 Key bindings use neovim-style notation and Lua callbacks: `cmd.key.bind('tw', function() cmd.tab.close() end, { desc = 'Close the focused tab' })`; bind `cmd.config.reload()` to a key to reload on demand. Pass `nil` as the callback to unbind a sequence. Bindings are entered after the required prefix (`opt.prefix_key`, default `<C-Space>`); multi-key sequences are supported and `opt.sequence_timeout_ms` defaults to 700 ms; set it to `0` to disable leader/sequence timeouts. Completing a binding exits leader mode, including when timeouts are disabled; an unbound key also exits leader mode and shows a yellow warning. The Leader key and all subsequent sequence keys always take precedence over focused UI input, including Modal and Popover input. When a sequence has continuations, zmux displays a bottom-anchored, full-width which-key popup. Unknown keys appear briefly in yellow at the bottom right. Recoverable callback and application errors appear as error notifications and remain available in notification history.
 
+### Application logs
+
+zmux appends normal operating messages and errors to `zmux.log`. The default location is `$XDG_STATE_HOME/zmux/zmux.log` (or `~/.local/state/zmux/zmux.log`) on Linux and other Unix-like systems, `~/Library/Logs/zmux/zmux.log` on macOS, and `%LOCALAPPDATA%/zmux/logs/zmux.log` on Windows. Set `ZMUX_LOG` to choose a different file. Detailed trace events and timings are separate and opt-in with `ZMUX_TRACE=1`; they go to `zmux-trace.log` beside the normal log, or to the path in `ZMUX_TRACE_LOG`.
+
 ### Style groups and themes
 
 Each Client starts with the built-in `default` theme and named groups for native UI and the default Bars (`Bar`, `Bar.TabActive`, `Modal.Selected`, `Modal.Input`, `WhichKey.Border`, and others). Rust- and Lua-managed UI resolve these groups through the same per-Client registry. Set a UI style to `cmd.style.ref("GroupName")` to keep a live reference; changing the group updates existing elements on the next redraw.

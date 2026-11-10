@@ -168,6 +168,7 @@ pub fn run(
   config_arguments: Vec<String>,
 ) -> Result<(), Box<dyn std::error::Error>> {
   let trace = Trace::from_environment();
+  trace.operation("client", "starting");
   trace.mark("client-start");
   let size = crossterm::terminal::size().inspect_err(|error| {
     trace.error("client.terminal_size", error);
@@ -207,10 +208,14 @@ pub fn run(
   .inspect_err(|error| {
     trace.error("client.connect", error.as_ref());
   })?;
+  trace.operation(
+    "client",
+    &format!("attached client_id={} session={}", connection.client_id, connection.session.number),
+  );
   let (reader, writer) = connection.stream.split();
   let (event_sender, receiver) = mpsc::channel();
-  spawn_server_reader(reader, event_sender.clone())?;
-  let request_sender = spawn_server_writer(writer, event_sender.clone())?;
+  spawn_server_reader(reader, event_sender.clone(), trace.clone())?;
+  let request_sender = spawn_server_writer(writer, event_sender.clone(), trace.clone())?;
   let input_stop = Arc::new(AtomicBool::new(false));
   let input_thread = spawn_input_reader(event_sender, input_stop.clone(), trace.clone())?;
   let result = run_event_loop(
@@ -233,6 +238,14 @@ pub fn run(
   if let Err(error) = &result {
     trace.error("client.event_loop", error.as_ref());
   }
+  trace.operation(
+    "client",
+    &format!(
+      "detached client_id={} outcome={}",
+      connection.client_id,
+      if result.is_ok() { "normal" } else { "error" }
+    ),
+  );
   trace.mark(&format!(
     "shutdown-event-loop-returned outcome={}",
     if result.is_ok() { "ok" } else { "error" }
@@ -258,6 +271,12 @@ fn list_sessions(
   let mut stream = match transport::connect(endpoint) {
     Ok(stream) => stream,
     Err(error) => {
+      tracing::error!(
+        target: "zmux::operation",
+        context = "client.session_picker",
+        error = ?error,
+        "could not list Sessions"
+      );
       config
         .lua
         .notify_error(&format!("Could not list Sessions: {error}"))?;
@@ -1132,6 +1151,7 @@ fn run_event_loop(
             trace: &trace,
           }) {
             Ok(effects) => {
+              trace.operation("config.reload", "succeeded");
               reload_warning = None;
               needs_draw |= effects.redraw;
               if effects.quit {
@@ -1548,6 +1568,7 @@ fn run_event_loop(
 fn spawn_server_reader(
   mut reader: impl io::Read + Send + 'static,
   sender: Sender<ClientEvent>,
+  trace: Trace,
 ) -> io::Result<()> {
   thread::Builder::new()
     .name("zmux-server-reader".to_owned())
@@ -1559,7 +1580,8 @@ fn spawn_server_reader(
               break;
             }
           }
-          Err(_) => {
+          Err(error) => {
+            trace.operation("client.server_reader", &format!("connection closed: {error}"));
             let _ = sender.send(ClientEvent::Server(ServerMessage::ServerStopping));
             break;
           }
@@ -1577,13 +1599,15 @@ fn spawn_server_reader(
 fn spawn_server_writer(
   mut writer: impl io::Write + Send + 'static,
   sender: Sender<ClientEvent>,
+  trace: Trace,
 ) -> io::Result<Sender<ClientMessage>> {
   let (outgoing, receiver) = mpsc::channel::<ClientMessage>();
   thread::Builder::new()
     .name("zmux-server-writer".to_owned())
     .spawn(move || {
       while let Ok(message) = receiver.recv() {
-        if write_frame(&mut writer, &message).is_err() {
+        if let Err(error) = write_frame(&mut writer, &message) {
+          trace.error("client.server_writer", &error);
           let _ = sender.send(ClientEvent::Server(ServerMessage::ServerStopping));
           break;
         }

@@ -35,6 +35,12 @@ impl Endpoint {
     {
       let (runtime_dir, used_fallback) = runtime_directory()?;
       if used_fallback {
+        tracing::warn!(
+          target: "zmux::operation",
+          context = "transport.runtime_directory",
+          path = %runtime_dir.display(),
+          "using private runtime directory because XDG_RUNTIME_DIR is missing or unusable"
+        );
         eprintln!(
           "zmux: $XDG_RUNTIME_DIR is missing or unusable; using private runtime directory {}",
           runtime_dir.display()
