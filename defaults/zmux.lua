@@ -180,7 +180,7 @@ cmd.event.on({
 for index = 1, 9 do
 	local tab_index = index
 	cmd.key.bind(tostring(index), function()
-		cmd.tab.select(tab_index)
+		cmd.tab.focus(tab_index)
 	end, {
 		desc = "Select tab " .. tab_index,
 	})
@@ -189,7 +189,7 @@ cmd.key.bind("tc", function()
 	cmd.tab.create()
 end, { desc = "Create a tab" })
 cmd.key.bind("tx", function()
-	cmd.tab.close()
+	cmd.tab.remove()
 end, { desc = "Close the focused tab" })
 cmd.key.bind("n", function()
 	cmd.tab.next()
@@ -215,7 +215,7 @@ cmd.key.bind("wc", function()
 	cmd.ui.workspace_create()
 end, { desc = "Create a workspace" })
 cmd.key.bind("wx", function()
-	cmd.workspace.close()
+	cmd.workspace.remove()
 end, { desc = "Close the active workspace" })
 
 -- Session

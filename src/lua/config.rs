@@ -825,8 +825,8 @@ impl LuaConfig {
       if let Some(selected) = selected {
         let command: Table = lua.globals().get("cmd")?;
         let session: Table = command.get("session")?;
-        let select: Function = session.get("select")?;
-        select.call::<()>(selected)?;
+        let focus: Function = session.get("focus")?;
+        focus.call::<()>(selected)?;
       }
       Ok(())
     })?;
@@ -1607,7 +1607,7 @@ fn load_config_with_source_path(
     &session,
     &commands,
     &in_event_callback,
-    "kill",
+    "remove",
     RuntimeCommand::KillSession,
   )?;
   register_command(
@@ -1622,7 +1622,7 @@ fn load_config_with_source_path(
     let commands = Rc::clone(&commands);
     let in_event_callback = Rc::clone(&in_event_callback);
     session.set(
-      "select",
+      "focus",
       lua.create_function(move |_, name: String| {
         ensure_command_context(&in_event_callback)?;
         commands
@@ -1682,14 +1682,14 @@ fn load_config_with_source_path(
     &workspace,
     &commands,
     &in_event_callback,
-    "close",
+    "remove",
     RuntimeCommand::CloseWorkspace,
   )?;
   {
     let commands = Rc::clone(&commands);
     let in_event_callback = Rc::clone(&in_event_callback);
     workspace.set(
-      "select",
+      "focus",
       lua.create_function(move |_, id: u64| {
         ensure_command_context(&in_event_callback)?;
         commands
@@ -1700,12 +1700,12 @@ fn load_config_with_source_path(
     )?;
   }
   register_command(&lua, &tab, &commands, &in_event_callback, "create", RuntimeCommand::NewTab)?;
-  register_command(&lua, &tab, &commands, &in_event_callback, "close", RuntimeCommand::CloseTab)?;
+  register_command(&lua, &tab, &commands, &in_event_callback, "remove", RuntimeCommand::CloseTab)?;
   {
     let commands = Rc::clone(&commands);
     let in_event_callback = Rc::clone(&in_event_callback);
     tab.set(
-      "select",
+      "focus",
       lua.create_function(move |_, index: usize| {
         if index == 0 {
           return Err(mlua::Error::external("tab indexes are one-based"));
@@ -5085,7 +5085,7 @@ mod tests {
   #[test]
   fn callbacks_can_be_bound_unbound_and_invoked() {
     let config = load_config(
-            "cmd.key.bind('tw', function() cmd.tab.close() end, { desc = 'Close focused tab' })\ncmd.key.bind('x', function() cmd.tab.next() end)\ncmd.key.bind('x', nil)",
+            "cmd.key.bind('tw', function() cmd.tab.remove() end, { desc = 'Close focused tab' })\ncmd.key.bind('x', function() cmd.tab.next() end)\ncmd.key.bind('x', nil)",
         )
         .expect("callback bindings");
     assert_eq!(config.keymap.binding_count(), 1);
@@ -5131,7 +5131,7 @@ mod tests {
   #[test]
   fn lua_remains_usable_after_a_key_callback_errors() {
     let config = load_config(
-      "cmd.key.bind('x', function() error('expected callback failure') end)\ncmd.key.bind('y', function() cmd.tab.close() end)",
+      "cmd.key.bind('x', function() error('expected callback failure') end)\ncmd.key.bind('y', function() cmd.tab.remove() end)",
     )
     .expect("callback bindings");
     let failed = config
@@ -5206,7 +5206,7 @@ mod tests {
   // Developer approved: do not remove.
   #[test]
   fn runtime_commands_cannot_be_called_during_config_loading() {
-    assert!(load_config("cmd.tab.select(1)").is_err());
+    assert!(load_config("cmd.tab.focus(1)").is_err());
   }
 
   #[test]

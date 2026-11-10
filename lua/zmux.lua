@@ -352,9 +352,9 @@
 
 ---@class ZmuxSessionApi
 ---@field create fun(name?: string, options?: ZmuxSessionCreateOptions) Create a new Session and switch this Client to it; omitted names use the first available numeric name, and existing names are errors.
----@field kill fun() Kill the current Session.
+---@field remove fun() Remove the current Session and all of its Workspaces and Tabs.
 ---@field switch fun() Open the Session picker.
----@field select fun(name: string) Switch to an existing Session by name.
+---@field focus fun(name: string) Switch this Client to an existing Session by name.
 
 ---@class ZmuxWorkspaceCreateOptions
 ---@field working_directory string Directory for the new Workspace.
@@ -367,17 +367,17 @@
 ---@class ZmuxWorkspaceApi
 ---@field create fun(options: ZmuxWorkspaceCreateOptions) Create a Workspace and its initial Tab.
 ---@field update fun(id: integer, options: ZmuxWorkspaceUpdateOptions) Update a Workspace's directory and optionally its explicit name.
----@field close fun() Close the active Workspace and all of its Tabs.
----@field next fun() Select the next Workspace.
----@field previous fun() Select the previous Workspace.
----@field select fun(id: integer) Select a Workspace by stable identifier.
+---@field remove fun() Remove the active Workspace and all of its Tabs.
+---@field next fun() Focus the next Workspace.
+---@field previous fun() Focus the previous Workspace.
+---@field focus fun(id: integer) Focus a Workspace by stable identifier.
 
 ---@class ZmuxTabApi
 ---@field create fun() Request creation of a terminal Tab.
----@field close fun() Request closure of the active Tab.
----@field next fun() Request selection of the next Tab.
----@field previous fun() Request selection of the previous Tab.
----@field select fun(index: integer) Request selection of a one-based Tab index.
+---@field remove fun() Request removal of the active Tab.
+---@field next fun() Request focus of the next Tab.
+---@field previous fun() Request focus of the previous Tab.
+---@field focus fun(index: integer) Request focus of a one-based Tab index.
 
 ---@class ZmuxPreAttachSessionApi
 ---@field rename fun(name: string) Rename the Session selected for this Client.

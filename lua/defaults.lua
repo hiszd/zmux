@@ -63,28 +63,28 @@ cmd.tab.next = function()
 	local items = g.tabs or {}
 	local index = adjacent_index(items, 1)
 	if index then
-		cmd.tab.select(items[index].index)
+		cmd.tab.focus(items[index].index)
 	end
 end
 cmd.tab.previous = function()
 	local items = g.tabs or {}
 	local index = adjacent_index(items, -1)
 	if index then
-		cmd.tab.select(items[index].index)
+		cmd.tab.focus(items[index].index)
 	end
 end
 cmd.workspace.next = function()
 	local items = g.workspaces or {}
 	local index = adjacent_index(items, 1)
 	if index then
-		cmd.workspace.select(items[index].id)
+		cmd.workspace.focus(items[index].id)
 	end
 end
 cmd.workspace.previous = function()
 	local items = g.workspaces or {}
 	local index = adjacent_index(items, -1)
 	if index then
-		cmd.workspace.select(items[index].id)
+		cmd.workspace.focus(items[index].id)
 	end
 end
 

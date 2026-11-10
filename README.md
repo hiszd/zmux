@@ -121,7 +121,7 @@ end, { await = true })
 
 `cmd.pre_attach` provides server-owned Session, Workspace, and Tab mutations that execute before Client attachment. Workspace and Tab operations that identify existing objects use qualified IDs (`session:workspace` and `session:workspace:tab`). Requests run in order after each Lua callback returns; a server error aborts startup rather than silently attaching with a partially applied plan.
 
-Key bindings use neovim-style notation and Lua callbacks: `cmd.key.bind('tw', function() cmd.tab.close() end, { desc = 'Close the focused tab' })`; bind `cmd.config.reload()` to a key to reload on demand. Pass `nil` as the callback to unbind a sequence. Bindings are entered after the required prefix (`opt.prefix_key`, default `<C-Space>`); multi-key sequences are supported and `opt.sequence_timeout_ms` defaults to 700 ms; set it to `0` to disable leader/sequence timeouts. Completing a binding exits leader mode, including when timeouts are disabled; an unbound key also exits leader mode and shows a yellow warning. The Leader key and all subsequent sequence keys always take precedence over focused UI input, including Modal and Popover input. When a sequence has continuations, zmux displays a bottom-anchored, full-width which-key popup. Unknown keys appear briefly in yellow at the bottom right. Recoverable callback and application errors appear as error notifications and remain available in notification history.
+Key bindings use neovim-style notation and Lua callbacks: `cmd.key.bind('tw', function() cmd.tab.remove() end, { desc = 'Close the focused tab' })`; bind `cmd.config.reload()` to a key to reload on demand. Pass `nil` as the callback to unbind a sequence. Bindings are entered after the required prefix (`opt.prefix_key`, default `<C-Space>`); multi-key sequences are supported and `opt.sequence_timeout_ms` defaults to 700 ms; set it to `0` to disable leader/sequence timeouts. Completing a binding exits leader mode, including when timeouts are disabled; an unbound key also exits leader mode and shows a yellow warning. The Leader key and all subsequent sequence keys always take precedence over focused UI input, including Modal and Popover input. When a sequence has continuations, zmux displays a bottom-anchored, full-width which-key popup. Unknown keys appear briefly in yellow at the bottom right. Recoverable callback and application errors appear as error notifications and remain available in notification history.
 
 ### Application logs
 
@@ -251,7 +251,7 @@ local dialog = ui.create({
     keys = {
         { key = "y", action = function(element)
             element.hide()
-            cmd.tab.close()
+            cmd.tab.remove()
         end, desc = "Close this tab" },
     },
 })

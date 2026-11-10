@@ -7,7 +7,7 @@ opt.prefix_key = "<C-Space>"
 opt.sequence_timeout_ms = 700
 
 cmd.key.bind("tw", function()
-    cmd.tab.close()
+    cmd.tab.remove()
 end, { desc = "Close the focused tab" })
 
 -- Remove a binding

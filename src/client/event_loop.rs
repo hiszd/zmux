@@ -3305,13 +3305,13 @@ mod tests {
           type = "drawer",
           content = cmd.ui.column({ label }),
           on_focus = function() end,
-          on_blur = function() cmd.tab.close() end,
+          on_blur = function() cmd.tab.remove() end,
           keys = {
             { key = "x", action = function(_, key)
               assert(key.key == "x")
               label.set("text", "Changed")
             end },
-            { key = "a", action = function() cmd.tab.close() end },
+            { key = "a", action = function() cmd.tab.remove() end },
             { key = "n", action = function() end },
           },
         })
