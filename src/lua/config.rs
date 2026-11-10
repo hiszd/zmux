@@ -5395,6 +5395,108 @@ mod tests {
     );
   }
 
+  fn row_text(buffer: &ratatui::buffer::Buffer, y: u16, x_start: u16, x_end: u16) -> String {
+    (x_start..x_end)
+      .map(|x| buffer[(x, y)].symbol())
+      .collect::<String>()
+      .trim_end()
+      .to_owned()
+  }
+
+  #[test]
+  fn long_notifications_wrap_within_half_of_the_screen_width() {
+    use ratatui::{
+      buffer::Buffer,
+      layout::Rect,
+    };
+
+    let config = load_config(
+      r#"
+        cmd.ui.notify("alpha beta gamma delta epsilon zeta eta theta")
+        collectgarbage("collect")
+      "#,
+    )
+    .expect("long notification config");
+    let area = Rect::new(0, 0, 40, 12);
+    let mut buffer = Buffer::empty(area);
+    config.lua.render_ui_elements(area, &mut buffer);
+
+    assert_eq!(row_text(&buffer, 0, 0, 20), "", "toast must stay in the right half");
+    assert_eq!(row_text(&buffer, 1, 21, 39), "alpha beta gamma");
+    assert_eq!(row_text(&buffer, 2, 21, 39), "delta epsilon zeta");
+    assert_eq!(row_text(&buffer, 3, 21, 39), "eta theta");
+  }
+
+  #[test]
+  fn unbreakable_notification_words_split_at_the_toast_width() {
+    use ratatui::{
+      buffer::Buffer,
+      layout::Rect,
+    };
+
+    let config = load_config(
+      r#"
+        cmd.ui.notify("abcdefghijklmnopqrstuvwxyz")
+        collectgarbage("collect")
+      "#,
+    )
+    .expect("unbreakable notification config");
+    let area = Rect::new(0, 0, 40, 12);
+    let mut buffer = Buffer::empty(area);
+    config.lua.render_ui_elements(area, &mut buffer);
+
+    assert_eq!(row_text(&buffer, 1, 21, 39), "abcdefghijklmnopqr");
+    assert_eq!(row_text(&buffer, 2, 21, 39), "stuvwxyz");
+  }
+
+  #[test]
+  fn stacked_wrapped_notifications_do_not_overlap() {
+    use ratatui::{
+      buffer::Buffer,
+      layout::Rect,
+    };
+
+    let config = load_config(
+      r#"
+        cmd.ui.notify("Older words wrap onto several lines")
+        cmd.ui.notify("Newer words wrap onto several lines too")
+        collectgarbage("collect")
+      "#,
+    )
+    .expect("stacked notification config");
+    let area = Rect::new(0, 0, 40, 12);
+    let mut buffer = Buffer::empty(area);
+    config.lua.render_ui_elements(area, &mut buffer);
+
+    assert_eq!(row_text(&buffer, 1, 21, 39), "Newer words wrap");
+    assert_eq!(row_text(&buffer, 2, 21, 39), "onto several lines");
+    assert_eq!(row_text(&buffer, 3, 21, 39), "too");
+    assert_eq!(row_text(&buffer, 6, 21, 39), "Older words wrap");
+    assert_eq!(row_text(&buffer, 7, 21, 39), "onto several lines");
+  }
+
+  #[test]
+  fn non_toast_text_is_clipped_rather_than_wrapped() {
+    use ratatui::{
+      buffer::Buffer,
+      layout::Rect,
+    };
+
+    let config = load_config(
+      r#"
+        local content = cmd.ui.text({ text = "abcdefghijklmnop" })
+        keep_modal = cmd.ui.create({ type = "modal", width = 10, height = 3, border = "none", visible = true, content = content })
+      "#,
+    )
+    .expect("modal config");
+    let area = Rect::new(0, 0, 40, 12);
+    let mut buffer = Buffer::empty(area);
+    config.lua.render_ui_elements(area, &mut buffer);
+
+    assert_eq!(row_text(&buffer, 4, 15, 25), "abcdefghij");
+    assert_eq!(row_text(&buffer, 5, 15, 25), "");
+  }
+
   #[test]
   fn notification_durations_fall_back_to_info_and_allow_call_overrides() {
     use ratatui::{

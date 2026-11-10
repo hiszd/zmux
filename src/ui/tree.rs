@@ -1481,6 +1481,108 @@ impl UiTree {
     Ok(size)
   }
 
+  /// Measures a node tree when its text is word-wrapped to `max_width`.
+  fn wrapped_size(&mut self, id: u64, max_width: u16) -> IntrinsicSize {
+    let Some(kind) = self.nodes.get(&id).map(|node| node.kind.clone()) else {
+      return IntrinsicSize::default();
+    };
+    match kind {
+      UiNodeKind::Text { text, .. } => {
+        let lines = wrap_text_lines(&text, max_width);
+        let width = lines
+          .iter()
+          .map(|line| UnicodeWidthStr::width(line.as_str()))
+          .max()
+          .unwrap_or_default();
+        IntrinsicSize {
+          width: width.min(usize::from(max_width)) as u16,
+          height: lines.len().min(usize::from(u16::MAX)) as u16,
+        }
+      }
+      UiNodeKind::Layout {
+        axis: LayoutAxis::Horizontal,
+        children,
+      } => {
+        let mut measures = Vec::with_capacity(children.len());
+        for child in &children {
+          let size = self.effective_child_size(LayoutAxis::Horizontal, child);
+          let intrinsic = self.intrinsic_size(child.node_id).unwrap_or_default().width;
+          measures.push(ChildMeasure { size, intrinsic });
+        }
+        let sizes = allocate_main_axis(max_width, &measures);
+        let mut size = IntrinsicSize::default();
+        for (child, allocated) in children.iter().zip(sizes) {
+          let child_size = self.wrapped_size(child.node_id, allocated);
+          size.width = size.width.saturating_add(allocated);
+          size.height = size.height.max(child_size.height);
+        }
+        size
+      }
+      UiNodeKind::Layout {
+        axis: LayoutAxis::Vertical,
+        children,
+      } => {
+        let mut size = IntrinsicSize::default();
+        for child in &children {
+          let child_size = self.wrapped_size(child.node_id, max_width);
+          size.width = size.width.max(child_size.width);
+          size.height = size.height.saturating_add(match child.size {
+            ChildSize::Fixed(fixed) => fixed,
+            ChildSize::Auto | ChildSize::Fill => child_size.height,
+          });
+        }
+        size
+      }
+      UiNodeKind::Slices { slices, items } => {
+        let mut size = IntrinsicSize::default();
+        for item in items {
+          let (_, width) = slice_span(max_width, slices, item.index, item.width);
+          let child = self.wrapped_size(item.node_id, width);
+          size.width = size.width.max(child.width);
+          size.height = size.height.max(child.height);
+        }
+        size
+      }
+      UiNodeKind::Align { child_id, .. } => self.wrapped_size(child_id, max_width),
+    }
+  }
+
+  /// Returns the size of a toast given its natural width (including its border)
+  /// and the area it lives in. Toasts never exceed half the area's width, and
+  /// their content is word-wrapped to the remaining width.
+  fn toast_size(
+    &mut self,
+    content_id: u64,
+    border: DrawerBorder,
+    natural_width: u16,
+    area_width: u16,
+  ) -> IntrinsicSize {
+    let width = natural_width.min(area_width / 2);
+    let content_width = width.saturating_sub(border.horizontal_inset());
+    let content = self.wrapped_size(content_id, content_width);
+    IntrinsicSize {
+      width,
+      height: content.height.saturating_add(border.horizontal_inset()),
+    }
+  }
+
+  fn effective_child_size(&self, axis: LayoutAxis, child: &UiChild) -> ChildSize {
+    if axis == LayoutAxis::Horizontal
+      && child.size == ChildSize::Auto
+      && matches!(
+        self.nodes.get(&child.node_id).map(|node| &node.kind),
+        Some(UiNodeKind::Align {
+          fill_width: true,
+          ..
+        })
+      )
+    {
+      ChildSize::Fill
+    } else {
+      child.size
+    }
+  }
+
   pub(crate) fn render_bars(
     &mut self,
     top: Rect,
@@ -1531,13 +1633,13 @@ impl UiTree {
         continue;
       };
       self.element_rects.insert(id, area);
-      self.layout_node(content_id, area);
+      self.layout_node(content_id, area, false);
       for y in area.y..area.y.saturating_add(area.height) {
         for x in area.x..area.x.saturating_add(area.width) {
           buffer[(x, y)].set_symbol(" ").set_style(style);
         }
       }
-      self.render_node(content_id, area, style, styles, buffer);
+      self.render_node(content_id, area, style, styles, buffer, false);
     }
   }
 
@@ -1590,7 +1692,8 @@ impl UiTree {
         }
       }
       block.render(element_area, buffer);
-      self.render_node(element.content_id, content_area, toast_style, styles, buffer);
+      let wrap = matches!(element.element_type, UiElementType::Toast { .. });
+      self.render_node(element.content_id, content_area, toast_style, styles, buffer, wrap);
       if matches!(element.element_type, UiElementType::Modal { .. })
         && !element.key_legend.is_empty()
         && key_legend_area.height > 0
@@ -1631,16 +1734,21 @@ impl UiTree {
       .collect();
     let mut top_right_offsets = HashMap::new();
     let mut top_right_height = 0_u16;
-    for (id, element_type, content_id, border, _, _) in visible.iter().rev() {
+    for (id, element_type, content_id, border, title, _) in visible.iter().rev() {
       if matches!(element_type, UiElementType::Toast {
         position: ToastPosition::TopRight,
         ..
       }) {
         top_right_offsets.insert(*id, top_right_height);
         let intrinsic = self.intrinsic_size(*content_id).unwrap_or_default();
-        let height = intrinsic
+        let title_width = UnicodeWidthStr::width(title.as_str()).min(usize::from(u16::MAX)) as u16;
+        let natural_width = intrinsic
+          .width
+          .max(title_width)
+          .saturating_add(border.horizontal_inset());
+        let height = self
+          .toast_size(*content_id, *border, natural_width, area.width)
           .height
-          .saturating_add(border.horizontal_inset())
           .min(area.height);
         top_right_height = top_right_height.saturating_add(height);
       }
@@ -1729,13 +1837,14 @@ impl UiTree {
           )
         }
         UiElementType::Toast { position, .. } => {
-          let width = auto_width.min(area.width);
+          let frame = self.toast_size(content_id, border, auto_width, area.width);
+          let width = frame.width;
           let stack_offset = if position == ToastPosition::TopRight {
             top_right_offsets.get(&id).copied().unwrap_or_default()
           } else {
             0
           };
-          let height = auto_height.min(area.height.saturating_sub(stack_offset));
+          let height = frame.height.min(area.height.saturating_sub(stack_offset));
           let x = match position {
             ToastPosition::TopRight | ToastPosition::BottomRight => {
               area.x.saturating_add(area.width.saturating_sub(width))
@@ -1763,13 +1872,14 @@ impl UiTree {
       if has_key_legend && content_area.height > 0 {
         content_area.height -= 1;
       }
-      self.layout_node(content_id, content_area);
+      let wrap = matches!(element_type, UiElementType::Toast { .. });
+      self.layout_node(content_id, content_area, wrap);
     }
     self.layout_area = Some(area);
     self.layout_dirty = false;
   }
 
-  fn layout_node(&mut self, id: u64, area: Rect) {
+  fn layout_node(&mut self, id: u64, area: Rect, wrap: bool) {
     self.node_rects.insert(id, area);
     let Some(node) = self.nodes.get(&id).map(|node| node.kind.clone()) else {
       return;
@@ -1778,27 +1888,18 @@ impl UiTree {
       UiNodeKind::Layout { axis, children } => {
         let mut measures = Vec::with_capacity(children.len());
         for child in &children {
-          let intrinsic = self.intrinsic_size(child.node_id).unwrap_or_default();
-          let size = if axis == LayoutAxis::Horizontal
-            && child.size == ChildSize::Auto
-            && matches!(
-              self.nodes.get(&child.node_id).map(|node| &node.kind),
-              Some(UiNodeKind::Align {
-                fill_width: true,
-                ..
-              })
-            ) {
-            ChildSize::Fill
-          } else {
-            child.size
+          let size = self.effective_child_size(axis, child);
+          let intrinsic = match axis {
+            LayoutAxis::Horizontal => self.intrinsic_size(child.node_id).unwrap_or_default().width,
+            LayoutAxis::Vertical if wrap => self.wrapped_size(child.node_id, area.width).height,
+            LayoutAxis::Vertical => {
+              self
+                .intrinsic_size(child.node_id)
+                .unwrap_or_default()
+                .height
+            }
           };
-          measures.push(ChildMeasure {
-            size,
-            intrinsic: match axis {
-              LayoutAxis::Horizontal => intrinsic.width,
-              LayoutAxis::Vertical => intrinsic.height,
-            },
-          });
+          measures.push(ChildMeasure { size, intrinsic });
         }
         let available = match axis {
           LayoutAxis::Horizontal => area.width,
@@ -1816,21 +1917,14 @@ impl UiTree {
             }
           };
           offset = offset.saturating_add(size);
-          self.layout_node(child.node_id, child_area);
+          self.layout_node(child.node_id, child_area, wrap);
         }
       }
       UiNodeKind::Slices { slices, items } => {
         for item in items {
-          let start = (u32::from(area.width) * u32::from(item.index - 1)) / u32::from(slices);
-          let end =
-            (u32::from(area.width) * u32::from(item.index - 1 + item.width)) / u32::from(slices);
-          let child_area = Rect::new(
-            area.x.saturating_add(start as u16),
-            area.y,
-            end.saturating_sub(start) as u16,
-            area.height,
-          );
-          self.layout_node(item.node_id, child_area);
+          let (start, width) = slice_span(area.width, slices, item.index, item.width);
+          let child_area = Rect::new(area.x.saturating_add(start), area.y, width, area.height);
+          self.layout_node(item.node_id, child_area, wrap);
         }
       }
       UiNodeKind::Align {
@@ -1848,6 +1942,7 @@ impl UiTree {
         self.layout_node(
           child_id,
           Rect::new(area.x.saturating_add(offset), area.y, width, area.height),
+          wrap,
         );
       }
       UiNodeKind::Text { .. } => {}
@@ -1861,6 +1956,7 @@ impl UiTree {
     inherited_style: Style,
     styles: &StyleRegistry,
     buffer: &mut Buffer,
+    wrap: bool,
   ) {
     if area.is_empty() {
       return;
@@ -1870,19 +1966,24 @@ impl UiTree {
     };
     match &node.kind {
       UiNodeKind::Text { text, style } => {
-        draw_text(buffer, area, text, inherited_style.patch(styles.resolve_source(style)))
+        let style = inherited_style.patch(styles.resolve_source(style));
+        if wrap {
+          draw_wrapped_text(buffer, area, text, style);
+        } else {
+          draw_text(buffer, area, text, style);
+        }
       }
       UiNodeKind::Layout { children, .. } => {
         for child in children {
           if let Some(child_area) = self.node_rects.get(&child.node_id).copied() {
-            self.render_node(child.node_id, child_area, inherited_style, styles, buffer);
+            self.render_node(child.node_id, child_area, inherited_style, styles, buffer, wrap);
           }
         }
       }
       UiNodeKind::Slices { items, .. } => {
         for item in items {
           if let Some(child_area) = self.node_rects.get(&item.node_id).copied() {
-            self.render_node(item.node_id, child_area, inherited_style, styles, buffer);
+            self.render_node(item.node_id, child_area, inherited_style, styles, buffer, wrap);
           }
         }
       }
@@ -1900,7 +2001,7 @@ impl UiTree {
               buffer[(x, y)].set_symbol(" ").set_style(inherited_style);
             }
           }
-          self.render_node(*child_id, child_area, inherited_style, styles, buffer);
+          self.render_node(*child_id, child_area, inherited_style, styles, buffer, wrap);
         }
       }
     }
@@ -1945,6 +2046,102 @@ fn measure_text(text: &str) -> IntrinsicSize {
     width: width.min(usize::from(u16::MAX)) as u16,
     height: height.min(usize::from(u16::MAX)) as u16,
   }
+}
+
+/// Splits a paragraph into alternating runs of whitespace and non-whitespace.
+fn whitespace_tokens(paragraph: &str) -> Vec<&str> {
+  let mut tokens = Vec::new();
+  let mut start = 0;
+  let mut previous: Option<bool> = None;
+  for (index, grapheme) in paragraph.grapheme_indices(true) {
+    let whitespace = grapheme.chars().all(char::is_whitespace);
+    if previous.is_some_and(|previous| previous != whitespace) {
+      tokens.push(&paragraph[start..index]);
+      start = index;
+    }
+    previous = Some(whitespace);
+  }
+  if start < paragraph.len() {
+    tokens.push(&paragraph[start..]);
+  }
+  tokens
+}
+
+fn push_wrapped_line(lines: &mut Vec<String>, current: &mut String) {
+  let trimmed = current.trim_end();
+  if !trimmed.is_empty() {
+    lines.push(trimmed.to_owned());
+  }
+  current.clear();
+}
+
+/// Word-wraps one paragraph (a single `\n`-delimited line) into `max` cells.
+/// Breaks happen at whitespace; words wider than `max` are split by grapheme.
+fn wrap_paragraph(paragraph: &str, max: usize, lines: &mut Vec<String>) {
+  let first_line = lines.len();
+  let mut current = String::new();
+  let mut current_width = 0_usize;
+  for token in whitespace_tokens(paragraph) {
+    let token_width = UnicodeWidthStr::width(token);
+    if current_width + token_width <= max {
+      current.push_str(token);
+      current_width += token_width;
+      continue;
+    }
+    if token.chars().all(char::is_whitespace) {
+      push_wrapped_line(lines, &mut current);
+      current_width = 0;
+      continue;
+    }
+    if current_width > 0 {
+      push_wrapped_line(lines, &mut current);
+      current_width = 0;
+    }
+    for grapheme in token.graphemes(true) {
+      let grapheme_width = UnicodeWidthStr::width(grapheme);
+      if current_width + grapheme_width > max && current_width > 0 {
+        push_wrapped_line(lines, &mut current);
+        current_width = 0;
+      }
+      current.push_str(grapheme);
+      current_width += grapheme_width;
+    }
+  }
+  let rest = current.trim_end();
+  if !rest.is_empty() || lines.len() == first_line {
+    lines.push(rest.to_owned());
+  }
+}
+
+/// Word-wraps text to `width` cells, preserving `\n` as hard line breaks.
+fn wrap_text_lines(text: &str, width: u16) -> Vec<String> {
+  let max = usize::from(width);
+  let mut lines = Vec::new();
+  if max == 0 {
+    return lines;
+  }
+  for paragraph in text.split('\n') {
+    wrap_paragraph(paragraph, max, &mut lines);
+  }
+  lines
+}
+
+fn draw_wrapped_text(buffer: &mut Buffer, area: Rect, text: &str, style: Style) {
+  for (row, line) in wrap_text_lines(text, area.width)
+    .iter()
+    .enumerate()
+    .take(usize::from(area.height))
+  {
+    let y = area.y.saturating_add(row as u16);
+    draw_text(buffer, Rect::new(area.x, y, area.width, 1), line, style);
+  }
+}
+
+/// Returns the `(start, width)` cells of a slice span within `total` cells.
+fn slice_span(total: u16, slices: u16, index: u16, width: u16) -> (u16, u16) {
+  let start = (u32::from(total) * u32::from(index - 1)) / u32::from(slices);
+  let end = (u32::from(total) * u32::from(index - 1 + width)) / u32::from(slices);
+  (start as u16, end.saturating_sub(start) as u16)
 }
 
 fn draw_text(buffer: &mut Buffer, area: Rect, text: &str, style: Style) {
