@@ -71,7 +71,7 @@ Rules:
 
 The current implementation uses numeric internal IDs and does not give Tabs explicit user-controlled names. Replace or adapt that model so stable user-facing names and qualified IDs are available to the command layer and protocol. Do not use live list indexes as names.
 
-A Tab's scriptable `name` is separate from its live terminal/process `title`.
+A Tab's scriptable `name` is separate from its live foreground `process` and `directory`.
 
 ## Lua API
 
@@ -207,7 +207,7 @@ end)
 
 cmd.tab.list("bob:larry", function(tabs)
   for _, tab in ipairs(tabs) do
-    print(tab.id, tab.name, tab.title)
+    print(tab.id, tab.name, tab.process, tab.directory)
   end
 end)
 ```
@@ -216,7 +216,7 @@ Expected common fields:
 
 - Session: `id`, `name`, and useful existing summary fields such as Workspace/Tab counts.
 - Workspace: `id`, `name`, `working_directory`, and relevant active/name metadata.
-- Tab: `id`, `name`, `title`, and relevant process/exit metadata.
+- Tab: `id`, `name`, `process`, `directory`, and relevant exit metadata.
 
 List callbacks may issue more commands. Callback execution and command dispatch must use the same asynchronous queue model as existing Lua callbacks.
 

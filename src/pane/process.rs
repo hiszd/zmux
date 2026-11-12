@@ -3,7 +3,10 @@ use std::{
     Read,
     Write,
   },
-  path::Path,
+  path::{
+    Path,
+    PathBuf,
+  },
   sync::mpsc::Sender,
   thread,
 };
@@ -18,6 +21,10 @@ use portable_pty::{
 
 use crate::{
   events::AppEvent,
+  platform::{
+    Current,
+    SystemInfo,
+  },
   terminal_emulator::{
     EmulatorEvents,
     TerminalEmulator,
@@ -122,21 +129,18 @@ impl Pane {
   /// Returns the executable name of the process group currently attached to
   /// this PTY, when the host platform exposes that information.
   ///
-  /// On Linux, the PTY foreground process group identifies the application
-  /// currently using the terminal: normally the shell while idle and an
-  /// interactive program such as `nvim` while it is running.
-  #[cfg(target_os = "linux")]
+  /// The PTY foreground process group identifies the application currently
+  /// using the terminal: normally the shell while idle and an interactive
+  /// program such as `nvim` while it is running.
   pub fn foreground_process_name(&self) -> Option<String> {
-    let process_group = self.master.process_group_leader()?;
-    let name = std::fs::read_to_string(format!("/proc/{process_group}/comm")).ok()?;
-    let name = name.trim();
-    (!name.is_empty()).then(|| name.to_owned())
+    Current::process_name(self.master.process_group_leader()?)
   }
 
-  /// Process inspection is unavailable on platforms without the Linux `/proc`
-  /// process-group interface; terminal-reported titles remain the fallback.
-  #[cfg(not(target_os = "linux"))]
-  pub fn foreground_process_name(&self) -> Option<String> { None }
+  /// Returns the working directory of the PTY's foreground process group, when
+  /// the host platform exposes it.
+  pub fn foreground_directory(&self) -> Option<PathBuf> {
+    Current::process_directory(self.master.process_group_leader()?)
+  }
 
   pub fn send(&mut self, bytes: &[u8]) -> std::io::Result<()> {
     self.writer.write_all(bytes)?;

@@ -5,6 +5,7 @@ mod headless;
 mod input;
 mod lua;
 mod pane;
+mod platform;
 mod server;
 mod terminal_emulator;
 mod trace;

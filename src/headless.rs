@@ -496,7 +496,13 @@ fn tab_to_lua(lua: &Lua, item: HeadlessTab) -> mlua::Result<Table> {
   let t = lua.create_table()?;
   t.set("id", item.id)?;
   t.set("name", item.name)?;
-  t.set("title", item.title)?;
+  t.set("process", item.process)?;
+  t.set(
+    "directory",
+    item
+      .directory
+      .map(|directory| directory.to_string_lossy().into_owned()),
+  )?;
   t.set("exit_code", item.exit_code)?;
   t.set("active", item.active)?;
   Ok(t)

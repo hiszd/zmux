@@ -11,7 +11,7 @@ use serde::{
 };
 
 /// Wire protocol version required by connected Clients.
-pub const PROTOCOL_VERSION: u16 = 10;
+pub const PROTOCOL_VERSION: u16 = 13;
 /// Maximum payload size accepted for one framed IPC message.
 pub const MAX_FRAME_BYTES: usize = 64 * 1024 * 1024;
 
@@ -69,8 +69,10 @@ pub struct TabSnapshot {
   pub id: u64,
   /// User-visible Tab name.
   pub name: String,
-  /// Current terminal title.
-  pub title: String,
+  /// Name of the Tab's foreground process, when it can be determined.
+  pub process: Option<String>,
+  /// Working directory of the Tab's foreground process, when it can be determined.
+  pub directory: Option<std::path::PathBuf>,
   /// Process exit code, or `None` while the process is running.
   pub exit_code: Option<u32>,
 }
@@ -78,6 +80,8 @@ pub struct TabSnapshot {
 /// Server-authoritative state for one Session.
 #[derive(Clone, Debug, Deserialize, PartialEq, Eq, Serialize)]
 pub struct SessionSnapshot {
+  /// Stable Session identifier. Unlike the name, it does not change on rename.
+  pub id: u64,
   /// Session's user-visible name.
   pub number: String,
   /// Workspaces in Session order.
@@ -97,8 +101,6 @@ pub struct TerminalSnapshot {
   pub columns: u16,
   /// Escape-sequence replay data used to reconstruct the terminal screen.
   pub bytes: Vec<u8>,
-  /// Current terminal title.
-  pub title: String,
   /// Process exit code, or `None` while the process is running.
   pub exit_code: Option<u32>,
 }
@@ -226,8 +228,10 @@ pub struct HeadlessTab {
   pub id: String,
   /// User-visible Tab name.
   pub name: String,
-  /// Current terminal title.
-  pub title: String,
+  /// Name of the Tab's foreground process, when it can be determined.
+  pub process: Option<String>,
+  /// Working directory of the Tab's foreground process, when it can be determined.
+  pub directory: Option<std::path::PathBuf>,
   /// Process exit code, or `None` while the process is running.
   pub exit_code: Option<u32>,
   /// Whether this Tab is active in its Workspace.
@@ -302,6 +306,13 @@ pub enum ClientRequest {
     name: Option<String>,
     working_directory: std::path::PathBuf,
     workspace_name: Option<String>,
+  },
+  RenameTab {
+    id: u64,
+    name: String,
+  },
+  RenameSession {
+    name: String,
   },
 }
 

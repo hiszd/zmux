@@ -655,13 +655,10 @@ fn connect(
 
 /// Client-side terminal state for one tab.
 ///
-/// The emulator owns the current terminal grid used by [`ui::draw`]. The title is
-/// copied separately because terminal output may update it incrementally.
+/// The emulator owns the current terminal grid used by [`ui::draw`].
 struct TerminalView {
   /// Alacritty terminal emulator and screen buffer.
   emulator: TerminalEmulator,
-  /// Most recently observed terminal title.
-  title: String,
   /// Process exit status, if the process has exited.
   exit_code: Option<u32>,
 }
@@ -671,15 +668,8 @@ impl TerminalView {
   fn from_snapshot(snapshot: TerminalSnapshot) -> Self {
     let mut emulator = TerminalEmulator::new(snapshot.rows, snapshot.columns);
     let _ = emulator.process(&snapshot.bytes, &mut io::sink());
-    let fallback_title = format!("Terminal {}", snapshot.tab_id);
-    let title = if snapshot.title.is_empty() {
-      fallback_title.clone()
-    } else {
-      snapshot.title
-    };
     Self {
       emulator,
-      title,
       exit_code: snapshot.exit_code,
     }
   }
@@ -816,10 +806,8 @@ impl ClientSession {
           id: tab.id,
           name: tab.name.clone(),
           index: index + 1,
-          title: self
-            .terminals
-            .get(&tab.id)
-            .map_or_else(|| tab.title.clone(), |view| view.title.clone()),
+          process: tab.process.clone(),
+          directory: tab.directory.clone(),
           selected: self.active_tab().is_some_and(|active| active.id == tab.id),
           exit_code,
         }
@@ -954,12 +942,14 @@ fn initial_session_events(session: &SessionSnapshot, created: bool) -> Vec<UiEve
     events.push(UiEvent {
       name: "SessionCreated".to_owned(),
       session_number: Some(session.number.clone()),
+      session_id: Some(session.id),
       ..UiEvent::default()
     });
   }
   events.push(UiEvent {
     name: "SessionChanged".to_owned(),
     session_number: Some(session.number.clone()),
+    session_id: Some(session.id),
     ..UiEvent::default()
   });
   let Some(active_workspace) = session
@@ -978,6 +968,7 @@ fn initial_session_events(session: &SessionSnapshot, created: bool) -> Vec<UiEve
     events.push(UiEvent {
       name: "WorkspaceCreated".to_owned(),
       session_number: Some(session.number.clone()),
+      session_id: Some(session.id),
       workspace_id: Some(active_workspace.id),
       workspace_index,
       ..UiEvent::default()
@@ -986,6 +977,7 @@ fn initial_session_events(session: &SessionSnapshot, created: bool) -> Vec<UiEve
       events.push(UiEvent {
         name: "TabCreated".to_owned(),
         session_number: Some(session.number.clone()),
+        session_id: Some(session.id),
         workspace_id: Some(active_workspace.id),
         workspace_index,
         tab_id: Some(tab.id),
@@ -997,6 +989,7 @@ fn initial_session_events(session: &SessionSnapshot, created: bool) -> Vec<UiEve
   events.push(UiEvent {
     name: "WorkspaceChanged".to_owned(),
     session_number: Some(session.number.clone()),
+    session_id: Some(session.id),
     workspace_id: Some(active_workspace.id),
     workspace_index,
     ..UiEvent::default()
@@ -1010,6 +1003,7 @@ fn initial_session_events(session: &SessionSnapshot, created: bool) -> Vec<UiEve
     events.push(UiEvent {
       name: "TabSelected".to_owned(),
       session_number: Some(session.number.clone()),
+      session_id: Some(session.id),
       workspace_id: Some(active_workspace.id),
       workspace_index,
       tab_id: Some(tab.id),
@@ -1759,6 +1753,7 @@ fn handle_server_message(message: ServerMessage, session: &mut ClientSession) ->
       events: vec![UiEvent {
         name: "SessionClosed".to_owned(),
         session_number: Some(session.snapshot.number.clone()),
+        session_id: Some(session.snapshot.id),
         ..UiEvent::default()
       }],
       ..Effects::default()
@@ -1777,7 +1772,7 @@ fn handle_server_message(message: ServerMessage, session: &mut ClientSession) ->
 
 /// Computes Lua lifecycle events between two server snapshots.
 ///
-/// The diff covers sessions, workspaces, tabs, titles, process exits, and
+/// The diff covers sessions, workspaces, tabs, terminal info, process exits, and
 /// active workspace/tab changes. It compares stable IDs rather than positions
 /// so reordering does not look like deletion and recreation.
 fn diff_session_state(old: &SessionSnapshot, new: &SessionSnapshot) -> Vec<UiEvent> {
@@ -1786,11 +1781,13 @@ fn diff_session_state(old: &SessionSnapshot, new: &SessionSnapshot) -> Vec<UiEve
     events.push(UiEvent {
       name: "SessionClosed".to_owned(),
       session_number: Some(old.number.clone()),
+      session_id: Some(old.id),
       ..UiEvent::default()
     });
     events.push(UiEvent {
       name: "SessionChanged".to_owned(),
       session_number: Some(new.number.clone()),
+      session_id: Some(new.id),
       ..UiEvent::default()
     });
   }
@@ -1803,6 +1800,7 @@ fn diff_session_state(old: &SessionSnapshot, new: &SessionSnapshot) -> Vec<UiEve
       events.push(UiEvent {
         name: "WorkspaceCreated".to_owned(),
         session_number: Some(new.number.clone()),
+        session_id: Some(new.id),
         workspace_id: Some(workspace.id),
         workspace_index: Some(index + 1),
         ..UiEvent::default()
@@ -1818,6 +1816,7 @@ fn diff_session_state(old: &SessionSnapshot, new: &SessionSnapshot) -> Vec<UiEve
       events.push(UiEvent {
         name: "WorkspaceClosed".to_owned(),
         session_number: Some(new.number.clone()),
+        session_id: Some(new.id),
         workspace_id: Some(workspace.id),
         workspace_index: Some(index + 1),
         ..UiEvent::default()
@@ -1836,6 +1835,7 @@ fn diff_session_state(old: &SessionSnapshot, new: &SessionSnapshot) -> Vec<UiEve
         events.push(UiEvent {
           name: "TabCreated".to_owned(),
           session_number: Some(new.number.clone()),
+          session_id: Some(new.id),
           workspace_id: Some(workspace.id),
           workspace_index: Some(workspace_index + 1),
           tab_id: Some(tab.id),
@@ -1844,13 +1844,28 @@ fn diff_session_state(old: &SessionSnapshot, new: &SessionSnapshot) -> Vec<UiEve
         });
       }
       if let Some(previous) = previous {
-        if previous.title != tab.title {
+        if previous.process != tab.process || previous.directory != tab.directory {
           events.push(UiEvent {
-            name: "TerminalTitleChanged".to_owned(),
+            name: "TerminalInfoChanged".to_owned(),
             session_number: Some(new.number.clone()),
+            session_id: Some(new.id),
             workspace_id: Some(workspace.id),
             tab_id: Some(tab.id),
-            title: Some(tab.title.clone()),
+            process: tab.process.clone(),
+            directory: tab.directory.clone(),
+            ..UiEvent::default()
+          });
+        }
+        if previous.name != tab.name {
+          events.push(UiEvent {
+            name: "TabRenamed".to_owned(),
+            session_number: Some(new.number.clone()),
+            session_id: Some(new.id),
+            workspace_id: Some(workspace.id),
+            workspace_index: Some(workspace_index + 1),
+            tab_id: Some(tab.id),
+            index: Some(tab_index + 1),
+            tab_name: Some(tab.name.clone()),
             ..UiEvent::default()
           });
         }
@@ -1858,6 +1873,7 @@ fn diff_session_state(old: &SessionSnapshot, new: &SessionSnapshot) -> Vec<UiEve
           events.push(UiEvent {
             name: "ProcessExited".to_owned(),
             session_number: Some(new.number.clone()),
+            session_id: Some(new.id),
             workspace_id: Some(workspace.id),
             workspace_index: Some(workspace_index + 1),
             tab_id: Some(tab.id),
@@ -1880,6 +1896,7 @@ fn diff_session_state(old: &SessionSnapshot, new: &SessionSnapshot) -> Vec<UiEve
         events.push(UiEvent {
           name: "TabClosed".to_owned(),
           session_number: Some(new.number.clone()),
+          session_id: Some(new.id),
           workspace_id: Some(workspace.id),
           workspace_index: Some(workspace_index + 1),
           tab_id: Some(tab.id),
@@ -1898,6 +1915,7 @@ fn diff_session_state(old: &SessionSnapshot, new: &SessionSnapshot) -> Vec<UiEve
     events.push(UiEvent {
       name: "WorkspaceChanged".to_owned(),
       session_number: Some(new.number.clone()),
+      session_id: Some(new.id),
       workspace_id: Some(new.active_workspace_id),
       workspace_index: workspace.and_then(|workspace| {
         new
@@ -1946,6 +1964,7 @@ fn diff_session_state(old: &SessionSnapshot, new: &SessionSnapshot) -> Vec<UiEve
     events.push(UiEvent {
       name: "TabSelected".to_owned(),
       session_number: Some(new.number.clone()),
+      session_id: Some(new.id),
       workspace_id: Some(new.active_workspace_id),
       tab_id: current_tab,
       index,
@@ -2353,21 +2372,20 @@ fn dispatch_ui_events(
     if dispatched > MAX_CALLBACK_COMMANDS {
       return Err("Lua callback command/event loop exceeded its safety limit".into());
     }
-    for (handler_index, callback) in context
-      .lua
-      .event_handlers(&event.name)
-      .into_iter()
-      .enumerate()
-    {
+    let callbacks = context.lua.matching_event_handlers(&event);
+    let node_callbacks = context.lua.ui_node_event_handlers(&event);
+    if !callbacks.is_empty() || !node_callbacks.is_empty() {
       traced_lua(
         context.trace,
-        "lua.sync_state event callback",
+        "lua.sync_state event dispatch",
         context.lua.sync_state(&context.session.snapshot_for_lua(
           context.dispatcher.is_leader(),
           context.outer_size.0,
           context.outer_size.1,
         )),
       )?;
+    }
+    for (handler_index, callback) in callbacks.into_iter().enumerate() {
       let callback_context =
         format!("lua.event_callback event={} handler={handler_index}", event.name);
       context.trace.mark(&format!("{callback_context} start"));
@@ -2398,22 +2416,17 @@ fn dispatch_ui_events(
       pending.extend(command_effects.events.drain(..));
       effects.merge(command_effects);
     }
-    for (node_id, setter, callback) in context.lua.ui_node_event_handlers(&event.name) {
-      traced_lua(
-        context.trace,
-        "lua.sync_state UI node event callback",
-        context.lua.sync_state(&context.session.snapshot_for_lua(
-          context.dispatcher.is_leader(),
-          context.outer_size.0,
-          context.outer_size.1,
-        )),
-      )?;
+    for (node_id, functions, callback) in node_callbacks {
+      // An earlier callback in this dispatch may have destroyed this node.
+      if !context.lua.ui_node_exists(node_id) {
+        continue;
+      }
       let callback_context =
         format!("lua.ui_node_event_callback event={} node={node_id}", event.name);
       context.trace.mark(&format!("{callback_context} start"));
       let commands = match context
         .lua
-        .invoke_ui_node_event_handler(&setter, &callback, &event)
+        .invoke_ui_node_event_handler(&functions, &callback, &event)
       {
         Ok(commands) => commands,
         Err(error) => {
@@ -2444,8 +2457,24 @@ fn dispatch_ui_events(
       pending.extend(command_effects.events.drain(..));
       effects.merge(command_effects);
     }
+    if closes_scope(&event.name) {
+      let snapshot = context.session.snapshot_for_lua(
+        context.dispatcher.is_leader(),
+        context.outer_size.0,
+        context.outer_size.1,
+      );
+      context.lua.prune_closed_scopes(&snapshot);
+    }
   }
   Ok(effects)
+}
+
+/// Returns whether an event reports that a Session, Workspace, or Tab is gone.
+///
+/// Subscriptions scoped to such an object are removed after the event is
+/// dispatched, so the closing event itself still reaches them.
+fn closes_scope(name: &str) -> bool {
+  matches!(name, "SessionClosed" | "WorkspaceClosed" | "TabClosed")
 }
 
 /// Applies commands emitted by Lua callbacks.
@@ -2518,6 +2547,12 @@ fn execute_runtime_commands(
       }
       RuntimeCommand::SelectTab(index) => {
         send_tracked_request(context, &mut effects, ClientRequest::SelectTab(index))?
+      }
+      RuntimeCommand::RenameTab { id, name } => {
+        send_tracked_request(context, &mut effects, ClientRequest::RenameTab { id, name })?
+      }
+      RuntimeCommand::RenameSession { name } => {
+        send_tracked_request(context, &mut effects, ClientRequest::RenameSession { name })?
       }
       RuntimeCommand::ReloadConfig => context.lua.request_config_reload(),
       RuntimeCommand::PreAttachServer(_) => {
@@ -2654,6 +2689,7 @@ mod tests {
   #[test]
   fn initial_session_events_report_active_context_changes() {
     let snapshot = SessionSnapshot {
+      id: 1,
       number: "1".to_owned(),
       workspaces: vec![WorkspaceSnapshot {
         id: 7,
@@ -2685,6 +2721,7 @@ mod tests {
   #[test]
   fn state_diff_reports_session_and_active_workspace_id_changes() {
     let snapshot = |number: &str, workspace_id| SessionSnapshot {
+      id: 1,
       number: number.to_owned(),
       workspaces: vec![WorkspaceSnapshot {
         id: workspace_id,
@@ -2715,9 +2752,88 @@ mod tests {
   }
 
   #[test]
+  fn tab_name_changes_emit_tab_renamed_with_the_new_name() {
+    let snapshot = |name: &str| SessionSnapshot {
+      id: 1,
+      number: "1".to_owned(),
+      workspaces: vec![zmux::protocol::WorkspaceSnapshot {
+        id: 1,
+        name: "project".to_owned(),
+        explicit_name: None,
+        working_directory: std::path::PathBuf::from("/work"),
+        tabs: vec![zmux::protocol::TabSnapshot {
+          id: 3,
+          name: name.to_owned(),
+          process: None,
+          directory: None,
+          exit_code: None,
+        }],
+        active_tab_id: 3,
+      }],
+      active_workspace_id: 1,
+    };
+
+    let events = diff_session_state(&snapshot("1"), &snapshot("build"));
+    let renamed = events
+      .iter()
+      .find(|event| event.name == "TabRenamed")
+      .expect("TabRenamed event");
+    assert_eq!(renamed.tab_name.as_deref(), Some("build"));
+    assert_eq!(renamed.tab_id, Some(3));
+    assert_eq!(renamed.session_id, Some(1));
+
+    let unchanged = diff_session_state(&snapshot("build"), &snapshot("build"));
+    assert!(unchanged.iter().all(|event| event.name != "TabRenamed"));
+  }
+
+  #[test]
+  fn terminal_info_changes_emit_process_and_directory() {
+    let snapshot = |process: Option<&str>, directory: Option<&str>| SessionSnapshot {
+      id: 1,
+      number: "1".to_owned(),
+      workspaces: vec![zmux::protocol::WorkspaceSnapshot {
+        id: 1,
+        name: "project".to_owned(),
+        explicit_name: None,
+        working_directory: std::path::PathBuf::from("/work"),
+        tabs: vec![zmux::protocol::TabSnapshot {
+          id: 3,
+          name: "1".to_owned(),
+          process: process.map(str::to_owned),
+          directory: directory.map(std::path::PathBuf::from),
+          exit_code: None,
+        }],
+        active_tab_id: 3,
+      }],
+      active_workspace_id: 1,
+    };
+
+    let events = diff_session_state(
+      &snapshot(Some("shell"), Some("/work")),
+      &snapshot(Some("nvim"), Some("/work/src")),
+    );
+    let info = events
+      .iter()
+      .find(|event| event.name == "TerminalInfoChanged")
+      .expect("TerminalInfoChanged event");
+    assert_eq!(info.process.as_deref(), Some("nvim"));
+    assert_eq!(info.directory.as_deref(), Some(std::path::Path::new("/work/src")));
+    assert_eq!(info.tab_id, Some(3));
+
+    let unchanged =
+      diff_session_state(&snapshot(Some("nvim"), None), &snapshot(Some("nvim"), None));
+    assert!(
+      unchanged
+        .iter()
+        .all(|event| event.name != "TerminalInfoChanged")
+    );
+  }
+
+  #[test]
   fn manual_reload_commands_set_a_client_reload_request() {
     let config = lua::load_config("").expect("default config");
     let snapshot = SessionSnapshot {
+      id: 1,
       number: "1".to_owned(),
       workspaces: Vec::new(),
       active_workspace_id: 0,
@@ -2762,6 +2878,7 @@ mod tests {
     let config = lua::load_config("").expect("default configuration");
     let mut session = ClientSession::new(
       SessionSnapshot {
+        id: 1,
         number: "1".to_owned(),
         workspaces: Vec::new(),
         active_workspace_id: 0,
@@ -2843,6 +2960,7 @@ mod tests {
       lua::load_config(r#"cmd.key.bind("nh", function() cmd.ui.show_notifications() end)"#)
         .expect("notification history keybinding");
     let snapshot = SessionSnapshot {
+      id: 1,
       number: "1".to_owned(),
       workspaces: Vec::new(),
       active_workspace_id: 0,
@@ -3041,6 +3159,7 @@ mod tests {
     )
     .expect("event callback config");
     let snapshot = SessionSnapshot {
+      id: 1,
       number: "9".to_owned(),
       workspaces: vec![WorkspaceSnapshot {
         id: 4,
@@ -3051,13 +3170,15 @@ mod tests {
           TabSnapshot {
             id: 20,
             name: "1".to_owned(),
-            title: "shell-one".to_owned(),
+            process: Some("shell-one".to_owned()),
+            directory: None,
             exit_code: None,
           },
           TabSnapshot {
             id: 21,
             name: "2".to_owned(),
-            title: "shell-two".to_owned(),
+            process: Some("shell-two".to_owned()),
+            directory: None,
             exit_code: None,
           },
         ],
@@ -3168,6 +3289,7 @@ mod tests {
       columns: 80,
     };
     let snapshot = SessionSnapshot {
+      id: 1,
       number: "1".to_owned(),
       workspaces: Vec::new(),
       active_workspace_id: 0,
@@ -3218,6 +3340,7 @@ mod tests {
       columns: 80,
     };
     let snapshot = SessionSnapshot {
+      id: 1,
       number: "1".to_owned(),
       workspaces: Vec::new(),
       active_workspace_id: 0,
@@ -3325,6 +3448,7 @@ mod tests {
       columns: 80,
     };
     let snapshot = SessionSnapshot {
+      id: 1,
       number: "1".to_owned(),
       workspaces: vec![WorkspaceSnapshot {
         id: 1,
@@ -3335,13 +3459,15 @@ mod tests {
           TabSnapshot {
             id: 1,
             name: "1".to_owned(),
-            title: "first".to_owned(),
+            process: Some("first".to_owned()),
+            directory: None,
             exit_code: None,
           },
           TabSnapshot {
             id: 2,
             name: "2".to_owned(),
-            title: "second".to_owned(),
+            process: Some("second".to_owned()),
+            directory: None,
             exit_code: None,
           },
         ],
@@ -3437,6 +3563,7 @@ mod tests {
       columns: 80,
     };
     let snapshot = SessionSnapshot {
+      id: 1,
       number: "1".to_owned(),
       workspaces: vec![WorkspaceSnapshot {
         id: 1,
@@ -3447,13 +3574,15 @@ mod tests {
           TabSnapshot {
             id: 1,
             name: "1".to_owned(),
-            title: "first".to_owned(),
+            process: Some("first".to_owned()),
+            directory: None,
             exit_code: None,
           },
           TabSnapshot {
             id: 2,
             name: "2".to_owned(),
-            title: "second".to_owned(),
+            process: Some("second".to_owned()),
+            directory: None,
             exit_code: None,
           },
         ],
@@ -3634,6 +3763,7 @@ mod tests {
       columns: 80,
     };
     let snapshot = SessionSnapshot {
+      id: 1,
       number: "1".to_owned(),
       workspaces: vec![WorkspaceSnapshot {
         id: 1,
@@ -3644,13 +3774,15 @@ mod tests {
           TabSnapshot {
             id: 1,
             name: "1".to_owned(),
-            title: "shell".to_owned(),
+            process: Some("shell".to_owned()),
+            directory: None,
             exit_code: None,
           },
           TabSnapshot {
             id: 2,
             name: "2".to_owned(),
-            title: "shell-two".to_owned(),
+            process: Some("shell-two".to_owned()),
+            directory: None,
             exit_code: None,
           },
         ],
@@ -3663,7 +3795,6 @@ mod tests {
       rows: 24,
       columns: 80,
       bytes: Vec::new(),
-      title: "shell".to_owned(),
       exit_code: None,
     };
     let mut session = ClientSession::new(snapshot, vec![terminal], viewport);
@@ -3723,6 +3854,7 @@ mod tests {
   #[test]
   fn selection_snapshot_retains_existing_terminal_parsers_and_removes_closed_tabs() {
     let snapshot = |active_tab_id| SessionSnapshot {
+      id: 1,
       number: "1".to_owned(),
       workspaces: vec![WorkspaceSnapshot {
         id: 1,
@@ -3733,13 +3865,15 @@ mod tests {
           TabSnapshot {
             id: 1,
             name: "1".to_owned(),
-            title: "first".to_owned(),
+            process: Some("first".to_owned()),
+            directory: None,
             exit_code: None,
           },
           TabSnapshot {
             id: 2,
             name: "2".to_owned(),
-            title: "second".to_owned(),
+            process: Some("second".to_owned()),
+            directory: None,
             exit_code: None,
           },
         ],
@@ -3752,7 +3886,6 @@ mod tests {
       rows: 24,
       columns: 80,
       bytes: Vec::new(),
-      title: format!("terminal {tab_id}"),
       exit_code: None,
     };
     let mut session = ClientSession::new(snapshot(2), vec![terminal(1), terminal(2)], Viewport {
@@ -3781,7 +3914,6 @@ mod tests {
       rows: 40,
       columns: 120,
       bytes: Vec::new(),
-      title: "shell".to_owned(),
       exit_code: None,
     });
 

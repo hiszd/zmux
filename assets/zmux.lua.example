@@ -1,7 +1,7 @@
 -- User configuration for zmux.
 -- `opt.config_version` must be the first executable statement.
 -- Run `zmux config init` to install LuaLS definitions and library source files.
-opt.config_version = 5
+opt.config_version = 6
 
 -- Uncomment to customize the prefix key, sequence timeout, or default shell.
 -- opt.prefix_key = "<C-Space>"
@@ -80,7 +80,7 @@ local bottom_bar = cmd.ui.create({
     visible = true,
 })
 
--- Update the Tab row only when its membership, order, selection, or titles change.
+-- Update the Tab row only when its membership, order, selection, or process names change.
 local function update_tabs()
     local children = {}
     local active_tabs = {}
@@ -92,7 +92,7 @@ local function update_tabs()
         end
         table.insert(children, node)
         active_tabs[tab.id] = true
-        node.set("text", string.format(" %d %s ", tab.index, tab.title))
+        node.set("text", string.format(" %d %s ", tab.index, tab.process or tab.name))
         -- The selected Tab uses our derived group; other labels use the shared Bar group.
         node.set("style", style.ref(tab.selected and "Example.TabActive" or "Bar.Tab"))
     end
@@ -105,7 +105,7 @@ local function update_tabs()
 end
 cmd.event.on({
     "ClientLoaded", "SessionChanged", "WorkspaceChanged",
-    "TabCreated", "TabClosed", "TabSelected", "TerminalTitleChanged",
+    "TabCreated", "TabClosed", "TabSelected", "TerminalInfoChanged",
 }, update_tabs)
 
 -- The leader label and top Bar background depend only on leader mode.
@@ -123,13 +123,13 @@ local function update_status()
         status.set("text", " No active tab ")
     else
         local state = g.active_tab.running and "running" or "exited"
-        status.set("text", string.format(" %s · %s ", g.active_tab.title, state))
+        status.set("text", string.format(" %s · %s ", g.active_tab.process or g.active_tab.name, state))
     end
     bottom_bar.set("style", style.ref(g.last_error and "Bar.Error" or "Bar.Status"))
 end
 cmd.event.on({
     "ClientLoaded", "LastErrorChanged", "SessionChanged", "WorkspaceChanged",
-    "TabCreated", "TabClosed", "TabSelected", "TerminalTitleChanged", "ProcessExited",
+    "TabCreated", "TabClosed", "TabSelected", "TerminalInfoChanged", "ProcessExited",
 }, update_status)
 
 -- Session number changes on SessionChanged; terminal dimensions change on resize.
