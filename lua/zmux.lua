@@ -22,7 +22,8 @@
 ---@class ZmuxTab
 ---@field id integer Stable tab identifier for this application run.
 ---@field index integer One-based tab number.
----@field title string Display title for the tab.
+---@field process? string Name of the tab's foreground process, or nil when unknown.
+---@field directory? string Working directory of the tab's foreground process, or nil when unknown.
 ---@field selected boolean Whether this tab is currently selected.
 ---@field running boolean Whether the tab's shell process is still running.
 ---@field exit_code? integer Exit code when the process has exited.
@@ -38,6 +39,7 @@
 ---@field active_tab ZmuxTab|nil Last active Tab in this Workspace.
 
 ---@class ZmuxSession
+---@field id integer Stable Session identifier; unlike the name, it does not change on rename.
 ---@field number string Session name; automatically created sessions use numeric names represented as strings.
 ---@field active_workspace_id integer Identifier of the active Workspace.
 ---@field workspaces ZmuxWorkspace[] Workspaces in creation order.
@@ -51,6 +53,7 @@
 ---@field active_tab ZmuxTab|nil Currently selected tab.
 ---@field last_error? string Most recent server command error, if any.
 ---@field leader_mode boolean Whether the prefix/leader key mode is active.
+---@field machine? string Host name of the machine running zmux, or nil when unknown.
 ---@field terminal ZmuxTerminalState Current outer terminal dimensions.
 
 ---@alias ZmuxEventName
@@ -68,20 +71,25 @@
 ---| "TabClosed"
 ---| "TabSelected"
 ---| "LeaderModeChanged"
----| "TerminalTitleChanged"
+---| "TerminalInfoChanged"
+---| "TabRenamed"
+---| "SessionRenamed"
 ---| "ProcessExited"
 ---| "TerminalResized"
 
 ---@class ZmuxEvent
 ---@field name ZmuxEventName Event name.
 ---@field session_number? string Affected Session name, when applicable.
+---@field session_id? integer Affected Session identifier, when applicable.
 ---@field workspace_id? integer Affected Workspace identifier, when applicable.
 ---@field workspace_index? integer Current one-based Workspace position, when applicable.
 ---@field previous_workspace_id? integer Previously active Workspace identifier.
 ---@field tab_id? integer Affected tab identifier, when applicable.
 ---@field index? integer Current one-based tab number, when applicable.
 ---@field previous_index? integer Previously selected one-based tab number.
----@field title? string New terminal title, when applicable.
+---@field process? string Foreground process name, when applicable.
+---@field tab_name? string New Tab name, for TabRenamed.
+---@field directory? string Foreground process working directory, when applicable.
 ---@field exit_code? integer Process exit code, when available.
 ---@field rows? integer New terminal row count.
 ---@field columns? integer New terminal column count.
@@ -90,11 +98,16 @@
 ---@class ZmuxKeymapOptions
 ---@field desc? string Short description shown in the key-sequence popup.
 
----@class ZmuxEventOptions
+---@class ZmuxEventScopeOptions
+---@field session? integer Only receive events for this Session identifier (g.session.id).
+---@field workspace? integer Only receive events for this Workspace identifier.
+---@field tab? integer Only receive events for this Tab identifier.
+
+---@class ZmuxEventOptions: ZmuxEventScopeOptions
 ---@field await? boolean For PreAttach, wait for interactive work requested by this handler before attaching the Client.
 
 ---@class ZmuxEventApi
----@field on fun(name: ZmuxEventName|ZmuxEventName[], callback: fun(event: ZmuxEvent), opts?: ZmuxEventOptions) Register a callback for one or more application events.
+---@field on fun(name: ZmuxEventName|ZmuxEventName[], callback: fun(event: ZmuxEvent), opts?: ZmuxEventOptions): {unsubscribe: fun()} Register a callback for one or more application events. Returns a handle whose unsubscribe() removes the callback.
 
 ---@alias ZmuxPickerItem string|{label?: string, text?: string, value?: any}
 ---@alias ZmuxNotificationLevel "info"|"success"|"warn"|"err"
@@ -150,8 +163,16 @@
 
 ---@class ZmuxUiNodeHandle Lua keeps detached nodes alive while this handle is reachable; a parent Layout or Element owns attached nodes.
 ---@field set fun(property: ZmuxTextProperty|ZmuxLayoutProperty|ZmuxSlicesProperty|ZmuxAlignProperty, value: string|ZmuxStyleSource|ZmuxLayoutChild[]|ZmuxSlicesItems|integer|ZmuxUiNodeHandle|ZmuxHorizontalAlignment) Set a typed property; mutations automatically schedule a redraw.
+---@field destroy fun() Remove this node from its parent Layout or Slices and free it. Refused for an Align's content and an Element's content; the handle is invalid afterwards.
 
----@alias ZmuxUiNodeEvents table<string, fun(node: ZmuxUiNodeHandle, event: ZmuxEvent)> Event callbacks invoked with this node and the application event; a key may contain one event name or multiple comma-separated names.
+---@alias ZmuxUiNodeEventCallback fun(node: ZmuxUiNodeHandle, event: ZmuxEvent)
+
+---@class ZmuxUiNodeEventSubscription
+---@field [1] ZmuxEventName|ZmuxEventName[] Event name, or an array of names that share the callback.
+---@field [2] ZmuxUiNodeEventCallback Callback invoked with this node and the application event.
+---@field [3]? ZmuxEventScopeOptions Optional scope; the event must carry the scoped object.
+
+---@alias ZmuxUiNodeEvents ZmuxUiNodeEventSubscription[] Subscription tuples `{ names, callback, options? }`, registered when the node is created and removed when it is destroyed.
 
 ---@class ZmuxUiNodeEventOptions
 ---@field events? ZmuxUiNodeEvents Event handlers for application events.
@@ -317,6 +338,8 @@
 ---@field create fun(options: ZmuxUiElementOptions): ZmuxUiElementHandle Create a Bar, Drawer, Modal, Popover, Bottom Panel, or Toast.
 ---@field workspace_create fun() Open the default Workspace creation dialog; replace this function to customize it.
 ---@field workspace_edit fun() Open the default active Workspace editor; replace this function to customize it.
+---@field session_create fun() Open the default Session creation dialog; replace this function to customize it.
+---@field session_edit fun() Open the default active Session editor; replace this function to customize it.
 ---@field text fun(options: ZmuxTextOptions): ZmuxTextHandle Create a Text node.
 ---@field row fun(children: ZmuxLayoutChild[], options?: ZmuxUiNodeEventOptions): ZmuxLayoutHandle Create a horizontal Layout.
 ---@field column fun(children: ZmuxLayoutChild[], options?: ZmuxUiNodeEventOptions): ZmuxLayoutHandle Create a vertical Layout.
@@ -378,6 +401,7 @@
 ---@field next fun() Request focus of the next Tab.
 ---@field previous fun() Request focus of the previous Tab.
 ---@field focus fun(index: integer) Request focus of a one-based Tab index.
+---@field rename fun(id: integer, name: string) Rename a Tab by its stable identifier; names must be unique within its Workspace.
 
 ---@class ZmuxPreAttachSessionApi
 ---@field rename fun(name: string) Rename the Session selected for this Client.
@@ -399,6 +423,9 @@
 ---@field workspace ZmuxPreAttachWorkspaceApi
 ---@field tab ZmuxPreAttachTabApi
 
+---@class ZmuxUtilApi
+---@field merge fun(...) Merges any number of arrays, dictionaries, or nested tables
+
 ---@class ZmuxLaunchState
 ---@field command string Original CLI subcommand (informational; changing it does not change dispatch).
 ---@field session? string Session selected for the Client; resolve this before the PreAttach hook.
@@ -408,6 +435,7 @@
 ---@field working_directory string Working directory used when creating a Session.
 
 ---@class ZmuxCommandApi
+---@field util ZmuxUtilApi
 ---@field key ZmuxKeyApi
 ---@field event ZmuxEventApi
 ---@field ui ZmuxUiApi

@@ -92,8 +92,13 @@ cmd.ui.pick = require("zmux.ui.pick")
 local workspace_ui = require("zmux.ui.workspace")
 cmd.ui.workspace_create = workspace_ui.create
 cmd.ui.workspace_edit = workspace_ui.edit
+local session_ui = require("zmux.ui.session")
+cmd.ui.session_create = session_ui.create
+cmd.ui.session_edit = session_ui.edit
 local notifications = require("zmux.ui.notifications")
 cmd.ui.show_notifications = notifications.show
+local util = require("zmux.util")
+cmd.util = util
 
 local notification_styles = {
 	info = "Notify.Info",

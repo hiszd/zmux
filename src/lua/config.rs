@@ -72,7 +72,7 @@ use crate::{
   },
 };
 
-pub const CONFIG_API_VERSION: u32 = 5;
+pub const CONFIG_API_VERSION: u32 = 6;
 pub const DEFAULT_CONFIG_SOURCE: &str = include_str!("../../defaults/zmux.lua");
 const DEFAULT_LUA_API_SOURCE: &str = include_str!("../../lua/defaults.lua");
 const MAX_UI_LIFECYCLE_CALLBACKS: usize = 1024;
@@ -83,6 +83,8 @@ const EMBEDDED_LUA_MODULES: &[(&str, &str)] = &[
   ("zmux.ui.text", include_str!("../../lua/ui/text.lua")),
   ("zmux.ui.notifications", include_str!("../../lua/ui/notifications.lua")),
   ("zmux.ui.workspace", include_str!("../../lua/ui/workspace.lua")),
+  ("zmux.ui.session", include_str!("../../lua/ui/session.lua")),
+  ("zmux.util", include_str!("../../lua/util.lua")),
 ];
 
 pub struct AppConfig {
@@ -117,7 +119,8 @@ pub struct TabSnapshot {
   pub id: u64,
   pub name: String,
   pub index: usize,
-  pub title: String,
+  pub process: Option<String>,
+  pub directory: Option<PathBuf>,
   pub selected: bool,
   pub exit_code: Option<u32>,
 }
@@ -137,13 +140,16 @@ pub struct AppSnapshot {
 pub struct AppEvent {
   pub name: String,
   pub session_number: Option<String>,
+  pub session_id: Option<u64>,
   pub workspace_id: Option<u64>,
   pub workspace_index: Option<usize>,
   pub previous_workspace_id: Option<u64>,
   pub tab_id: Option<u64>,
   pub index: Option<usize>,
   pub previous_index: Option<usize>,
-  pub title: Option<String>,
+  pub process: Option<String>,
+  pub directory: Option<PathBuf>,
+  pub tab_name: Option<String>,
   pub exit_code: Option<u32>,
   pub rows: Option<u16>,
   pub columns: Option<u16>,
@@ -177,6 +183,13 @@ pub enum RuntimeCommand {
   NewTab,
   CloseTab,
   SelectTab(usize),
+  RenameTab {
+    id: u64,
+    name: String,
+  },
+  RenameSession {
+    name: String,
+  },
   ReloadConfig,
   PreAttachServer(HeadlessRequest),
 }
@@ -244,10 +257,153 @@ pub struct LuaCallback {
   pub await_completion: bool,
 }
 
+/// Who registered an event subscription, which decides when it is removed.
 #[derive(Clone)]
-struct RegisteredCallback {
-  function: Function,
+enum SubscriptionOwner {
+  /// Registered with `cmd.event.on`; kept for the loaded configuration.
+  Config,
+  /// Registered by a UI node; removed when the node is destroyed.
+  UiNode { id: u64, functions: UiNodeFunctions },
+}
+
+/// The Lua functions a UI node exposes to its event callbacks.
+///
+/// They capture the tree rather than the node's handle, so a subscription does
+/// not keep the handle, and therefore the node, alive.
+#[derive(Clone)]
+pub(crate) struct UiNodeFunctions {
+  set: Function,
+  destroy: Function,
+}
+
+/// Narrows a subscription to one Session, Workspace, or Tab.
+#[derive(Clone, Default)]
+struct EventScope {
+  session: Option<u64>,
+  workspace: Option<u64>,
+  tab: Option<u64>,
+}
+
+impl EventScope {
+  /// Returns the index bucket for this scope's most specific component.
+  fn index_key(&self) -> ScopeKey {
+    if let Some(tab) = self.tab {
+      ScopeKey::Tab(tab)
+    } else if let Some(workspace) = self.workspace {
+      ScopeKey::Workspace(workspace)
+    } else if let Some(session) = self.session {
+      ScopeKey::Session(session)
+    } else {
+      ScopeKey::Global
+    }
+  }
+
+  /// Returns whether every component of this scope names the event's object.
+  fn matches(&self, event: &AppEvent) -> bool {
+    self
+      .session
+      .is_none_or(|session| event.session_id == Some(session))
+      && self
+        .workspace
+        .is_none_or(|workspace| event.workspace_id == Some(workspace))
+      && self.tab.is_none_or(|tab| event.tab_id == Some(tab))
+  }
+}
+
+#[derive(Clone, PartialEq, Eq, Hash)]
+enum ScopeKey {
+  Global,
+  Session(u64),
+  Workspace(u64),
+  Tab(u64),
+}
+
+#[derive(Clone)]
+struct EventSubscription {
+  id: u64,
+  scope: EventScope,
+  owner: SubscriptionOwner,
   await_completion: bool,
+  function: Function,
+}
+
+/// Event subscriptions indexed by event name and most specific scope.
+///
+/// Dispatch looks up only the buckets that can contain a match for the event,
+/// so callbacks scoped to other objects are never called.
+#[derive(Default)]
+struct EventSubscriptions {
+  next_id: u64,
+  by_name_and_scope: HashMap<(&'static str, ScopeKey), Vec<EventSubscription>>,
+}
+
+impl EventSubscriptions {
+  fn allocate_id(&mut self) -> u64 {
+    self.next_id += 1;
+    self.next_id
+  }
+
+  fn insert(&mut self, name: &'static str, subscription: EventSubscription) {
+    let key = subscription.scope.index_key();
+    self
+      .by_name_and_scope
+      .entry((name, key))
+      .or_default()
+      .push(subscription);
+  }
+
+  fn retain(&mut self, mut keep: impl FnMut(&EventSubscription) -> bool) {
+    for subscriptions in self.by_name_and_scope.values_mut() {
+      subscriptions.retain(&mut keep);
+    }
+    self
+      .by_name_and_scope
+      .retain(|_, subscriptions| !subscriptions.is_empty());
+  }
+
+  fn remove(&mut self, id: u64) { self.retain(|subscription| subscription.id != id); }
+
+  /// Returns every subscription for `name`, whatever its scope.
+  fn named(&self, name: &str) -> Vec<EventSubscription> {
+    let mut found: Vec<_> = self
+      .by_name_and_scope
+      .iter()
+      .filter(|((candidate, _), _)| *candidate == name)
+      .flat_map(|(_, subscriptions)| subscriptions.iter().cloned())
+      .collect();
+    found.sort_by_key(|subscription| subscription.id);
+    found
+  }
+
+  /// Returns the subscriptions whose scope contains `event`, in registration order.
+  fn matching(&self, event: &AppEvent) -> Vec<EventSubscription> {
+    let Some(name) = canonical_event_name(&event.name) else {
+      return Vec::new();
+    };
+    let mut keys = vec![ScopeKey::Global];
+    if let Some(session) = event.session_id {
+      keys.push(ScopeKey::Session(session));
+    }
+    if let Some(workspace) = event.workspace_id {
+      keys.push(ScopeKey::Workspace(workspace));
+    }
+    if let Some(tab) = event.tab_id {
+      keys.push(ScopeKey::Tab(tab));
+    }
+    let mut found = Vec::new();
+    for key in keys {
+      if let Some(subscriptions) = self.by_name_and_scope.get(&(name, key)) {
+        found.extend(
+          subscriptions
+            .iter()
+            .filter(|subscription| subscription.scope.matches(event))
+            .cloned(),
+        );
+      }
+    }
+    found.sort_by_key(|subscription| subscription.id);
+    found
+  }
 }
 
 #[derive(Clone, Copy)]
@@ -278,11 +434,6 @@ impl UserData for StyleGroupReference {
 
 impl Drop for UiHandleLease {
   fn drop(&mut self) { let _ = self.sender.send(self.release); }
-}
-
-struct UiNodeEventHandlers {
-  setter: Function,
-  handlers: HashMap<String, Vec<Function>>,
 }
 
 #[derive(Clone, Copy)]
@@ -365,7 +516,8 @@ struct UiApiContext {
   handles: Table,
   leases: Table,
   release_sender: Sender<UiHandleRelease>,
-  node_event_handlers: Rc<RefCell<HashMap<u64, UiNodeEventHandlers>>>,
+  snapshot: Rc<RefCell<AppSnapshot>>,
+  subscriptions: Rc<RefCell<EventSubscriptions>>,
   pending_ui_lifecycle: Rc<RefCell<VecDeque<UiLifecycleEvent>>>,
   commands: Rc<RefCell<VecDeque<RuntimeCommand>>>,
   config_loading: Rc<Cell<bool>>,
@@ -376,15 +528,14 @@ pub struct LuaConfig {
   lua: Lua,
   options: Table,
   globals: Table,
-  snapshot: RefCell<AppSnapshot>,
-  handlers: Rc<RefCell<HashMap<String, Vec<RegisteredCallback>>>>,
+  snapshot: Rc<RefCell<AppSnapshot>>,
+  subscriptions: Rc<RefCell<EventSubscriptions>>,
   commands: Rc<RefCell<VecDeque<RuntimeCommand>>>,
   in_event_callback: Rc<Cell<bool>>,
   reload_requested: Cell<bool>,
   ui_tree: Rc<RefCell<UiTree>>,
   pending_ui_lifecycle: Rc<RefCell<VecDeque<UiLifecycleEvent>>>,
   styles: Rc<RefCell<StyleRegistry>>,
-  node_event_handlers: Rc<RefCell<HashMap<u64, UiNodeEventHandlers>>>,
   ui_handles: Table,
   _ui_leases: Table,
   ui_releases: RefCell<Receiver<UiHandleRelease>>,
@@ -413,7 +564,8 @@ impl LuaConfig {
       value.set("id", tab.id)?;
       value.set("name", tab.name.as_str())?;
       value.set("index", tab.index)?;
-      value.set("title", tab.title.as_str())?;
+      value.set("process", tab.process.as_deref())?;
+      value.set("directory", tab_directory(tab.directory.as_deref()))?;
       value.set("selected", tab.selected)?;
       value.set("exit_code", tab.exit_code)?;
       value.set("running", tab.exit_code.is_none())?;
@@ -450,7 +602,8 @@ impl LuaConfig {
           tab_value.set("id", tab.id)?;
           tab_value.set("name", tab.name.as_str())?;
           tab_value.set("index", tab_index + 1)?;
-          tab_value.set("title", tab.title.as_str())?;
+          tab_value.set("process", tab.process.as_deref())?;
+          tab_value.set("directory", tab_directory(tab.directory.as_deref()))?;
           tab_value.set("selected", tab.id == workspace.active_tab_id)?;
           tab_value.set("exit_code", tab.exit_code)?;
           tab_value.set("running", tab.exit_code.is_none())?;
@@ -473,6 +626,7 @@ impl LuaConfig {
         .position(|workspace| workspace.id == session.active_workspace_id)
         .and_then(|active| workspace_values.get(active).cloned());
       let session_value = self.lua.create_table()?;
+      session_value.set("id", session.id)?;
       session_value.set("number", session.number.clone())?;
       session_value.set("active_workspace_id", session.active_workspace_id)?;
       session_value.set("workspaces", workspaces.clone())?;
@@ -486,6 +640,7 @@ impl LuaConfig {
       mlua::Value::Nil
     };
     self.globals.set("mode", "tui")?;
+    self.globals.set("machine", crate::platform::host_name())?;
     self.globals.set("session", session_value)?;
     self
       .globals
@@ -495,37 +650,62 @@ impl LuaConfig {
     Ok(())
   }
 
+  /// Returns the `cmd.event.on` subscriptions for `name`, whatever their scope.
   pub fn event_handlers(&self, name: &str) -> Vec<LuaCallback> {
     let name = canonical_event_name(name).unwrap_or(name);
     self
-      .handlers
+      .subscriptions
       .borrow()
-      .get(name)
-      .cloned()
-      .unwrap_or_default()
+      .named(name)
       .into_iter()
-      .map(|handler| LuaCallback {
-        function: handler.function,
-        await_completion: handler.await_completion,
+      .filter(|subscription| matches!(subscription.owner, SubscriptionOwner::Config))
+      .map(lua_callback)
+      .collect()
+  }
+
+  /// Returns the `cmd.event.on` subscriptions that should receive `event`.
+  pub fn matching_event_handlers(&self, event: &AppEvent) -> Vec<LuaCallback> {
+    self
+      .subscriptions
+      .borrow()
+      .matching(event)
+      .into_iter()
+      .filter(|subscription| matches!(subscription.owner, SubscriptionOwner::Config))
+      .map(lua_callback)
+      .collect()
+  }
+
+  /// Returns the UI node subscriptions that should receive `event`, as
+  /// `(node id, setter, callback)`. Subscriptions of destroyed nodes are removed.
+  pub fn ui_node_event_handlers(&self, event: &AppEvent) -> Vec<(u64, UiNodeFunctions, Function)> {
+    self.reap_ui_releases();
+    let tree = self.ui_tree.borrow();
+    let mut subscriptions = self.subscriptions.borrow_mut();
+    subscriptions.retain(|subscription| match &subscription.owner {
+      SubscriptionOwner::Config => true,
+      SubscriptionOwner::UiNode { id, .. } => tree.contains_node(*id),
+    });
+    subscriptions
+      .matching(event)
+      .into_iter()
+      .filter_map(|subscription| match subscription.owner {
+        SubscriptionOwner::Config => None,
+        SubscriptionOwner::UiNode { id, functions } => Some((id, functions, subscription.function)),
       })
       .collect()
   }
 
-  pub fn ui_node_event_handlers(&self, name: &str) -> Vec<(u64, Function, Function)> {
-    self.reap_ui_releases();
-    let name = canonical_event_name(name).unwrap_or(name);
-    let tree = self.ui_tree.borrow();
-    let mut handlers = self.node_event_handlers.borrow_mut();
-    handlers.retain(|id, _| tree.contains_node(*id));
-    let mut callbacks = Vec::new();
-    for (id, node) in handlers.iter() {
-      if let Some(node_callbacks) = node.handlers.get(name) {
-        for callback in node_callbacks {
-          callbacks.push((*id, node.setter.clone(), callback.clone()));
-        }
-      }
-    }
-    callbacks
+  /// Returns whether a UI node is still in the tree. Dispatch checks this before
+  /// each node callback, because an earlier callback may have destroyed the node.
+  pub fn ui_node_exists(&self, id: u64) -> bool { self.ui_tree.borrow().contains_node(id) }
+
+  /// Removes subscriptions whose Session, Workspace, or Tab no longer exists in
+  /// `snapshot`. Call this after dispatching an event that reports a close.
+  pub fn prune_closed_scopes(&self, snapshot: &AppSnapshot) {
+    self
+      .subscriptions
+      .borrow_mut()
+      .retain(|subscription| check_scope_exists(&subscription.scope, snapshot).is_ok());
   }
 
   pub fn set_launch_session(&self, session_name: Option<&str>) -> LuaResult<()> {
@@ -726,12 +906,13 @@ impl LuaConfig {
 
   pub fn invoke_ui_node_event_handler(
     &self,
-    setter: &Function,
+    functions: &UiNodeFunctions,
     callback: &Function,
     event: &AppEvent,
   ) -> LuaResult<Vec<RuntimeCommand>> {
     let handle = self.lua.create_table()?;
-    handle.set("set", setter.clone())?;
+    handle.set("set", functions.set.clone())?;
+    handle.set("destroy", functions.destroy.clone())?;
     let value = self.event_value(event)?;
     self.invoke_callback(callback, (handle, value))
   }
@@ -893,18 +1074,33 @@ impl LuaConfig {
     let value = self.lua.create_table()?;
     value.set("name", canonical_event_name(&event.name).unwrap_or(&event.name))?;
     value.set("session_number", event.session_number.clone())?;
+    value.set("session_id", event.session_id)?;
     value.set("workspace_id", event.workspace_id)?;
     value.set("workspace_index", event.workspace_index)?;
     value.set("previous_workspace_id", event.previous_workspace_id)?;
     value.set("tab_id", event.tab_id)?;
     value.set("index", event.index)?;
     value.set("previous_index", event.previous_index)?;
-    value.set("title", event.title.clone())?;
+    value.set("process", event.process.clone())?;
+    value.set("tab_name", event.tab_name.clone())?;
+    value.set("directory", tab_directory(event.directory.as_deref()))?;
     value.set("exit_code", event.exit_code)?;
     value.set("rows", event.rows)?;
     value.set("columns", event.columns)?;
     value.set("active", event.active)?;
     Ok(value)
+  }
+}
+
+/// Converts a Tab's working directory to the string exposed to Lua.
+fn tab_directory(directory: Option<&Path>) -> Option<String> {
+  directory.map(|directory| directory.to_string_lossy().into_owned())
+}
+
+fn lua_callback(subscription: EventSubscription) -> LuaCallback {
+  LuaCallback {
+    function: subscription.function,
+    await_completion: subscription.await_completion,
   }
 }
 
@@ -1377,13 +1573,13 @@ fn load_config_with_source_path(
 ) -> LuaResult<AppConfig> {
   let lua = Lua::new();
   let keymap = Rc::new(RefCell::new(KeyMap::default()));
-  let handlers = Rc::new(RefCell::new(HashMap::<String, Vec<RegisteredCallback>>::new()));
+  let snapshot = Rc::new(RefCell::new(AppSnapshot::default()));
+  let subscriptions = Rc::new(RefCell::new(EventSubscriptions::default()));
   let commands = Rc::new(RefCell::new(VecDeque::<RuntimeCommand>::new()));
   let in_event_callback = Rc::new(Cell::new(false));
   let ui_tree = Rc::new(RefCell::new(UiTree::default()));
   let pending_ui_lifecycle = Rc::new(RefCell::new(VecDeque::new()));
   let styles = Rc::new(RefCell::new(StyleRegistry::default()));
-  let node_event_handlers = Rc::new(RefCell::new(HashMap::new()));
   let ui_handles = create_weak_table(&lua, "v")?;
   let ui_leases = create_weak_table(&lua, "k")?;
   let (ui_release_sender, ui_releases) = std::sync::mpsc::channel();
@@ -1438,57 +1634,30 @@ fn load_config_with_source_path(
     })?
   };
   let on = {
-    let handlers = Rc::clone(&handlers);
+    let subscriptions = Rc::clone(&subscriptions);
+    let snapshot = Rc::clone(&snapshot);
     let config_loading = Rc::clone(&config_loading);
+    let in_event_callback = Rc::clone(&in_event_callback);
     lua.create_function(
-      move |_, (events, callback, options): (Value, Function, Option<Table>)| {
-        if !config_loading.get() {
-          return Err(mlua::Error::external(
-            "cmd.event.on is only available while loading configuration",
-          ));
-        }
-        let names = match events {
-          Value::String(name) => vec![name.to_string_lossy()],
-          Value::Table(events) => events
-            .sequence_values::<Value>()
-            .map(|event| match event? {
-              Value::String(name) => Ok(name.to_string_lossy()),
-              _ => Err(mlua::Error::external("cmd.event.on event names must be strings")),
-            })
-            .collect::<LuaResult<Vec<_>>>()?,
-          other => {
-            return Err(mlua::Error::external(format!(
-              "cmd.event.on expects an event name or an array of event names, got {}",
-              other.type_name()
-            )));
-          }
+      move |lua, (events, callback, options): (Value, Function, Option<Table>)| {
+        ensure_ui_mutation_context(&config_loading, &in_event_callback)?;
+        let registration =
+          parse_event_registration(events, callback, options, &snapshot.borrow(), true)?;
+        let id = insert_registration(
+          &mut subscriptions.borrow_mut(),
+          registration,
+          SubscriptionOwner::Config,
+        );
+        let unsubscribe = {
+          let subscriptions = Rc::clone(&subscriptions);
+          lua.create_function(move |_, _: Value| {
+            subscriptions.borrow_mut().remove(id);
+            Ok(())
+          })?
         };
-        for name in &names {
-          if !valid_event_name(name) {
-            return Err(mlua::Error::external(format!("unknown event: {name}")));
-          }
-        }
-        let await_completion = options
-          .map(|options| options.get::<Option<bool>>("await"))
-          .transpose()?
-          .flatten()
-          .unwrap_or(false);
-        let mut handlers = handlers.borrow_mut();
-        let mut registered_names = Vec::new();
-        for name in names {
-          let name = canonical_event_name(&name)
-            .expect("validated event name")
-            .to_owned();
-          if registered_names.contains(&name) {
-            continue;
-          }
-          registered_names.push(name.clone());
-          handlers.entry(name).or_default().push(RegisteredCallback {
-            function: callback.clone(),
-            await_completion,
-          });
-        }
-        Ok(())
+        let handle = lua.create_table()?;
+        handle.set("unsubscribe", unsubscribe)?;
+        Ok(handle)
       },
     )?
   };
@@ -1526,7 +1695,8 @@ fn load_config_with_source_path(
     handles: ui_handles.clone(),
     leases: ui_leases.clone(),
     release_sender: ui_release_sender,
-    node_event_handlers: Rc::clone(&node_event_handlers),
+    snapshot: Rc::clone(&snapshot),
+    subscriptions: Rc::clone(&subscriptions),
     pending_ui_lifecycle: Rc::clone(&pending_ui_lifecycle),
     commands: Rc::clone(&commands),
     config_loading: Rc::clone(&config_loading),
@@ -1622,6 +1792,20 @@ fn load_config_with_source_path(
     let commands = Rc::clone(&commands);
     let in_event_callback = Rc::clone(&in_event_callback);
     session.set(
+      "rename",
+      lua.create_function(move |_, name: String| {
+        ensure_command_context(&in_event_callback)?;
+        commands
+          .borrow_mut()
+          .push_back(RuntimeCommand::RenameSession { name });
+        Ok(())
+      })?,
+    )?;
+  }
+  {
+    let commands = Rc::clone(&commands);
+    let in_event_callback = Rc::clone(&in_event_callback);
+    session.set(
       "focus",
       lua.create_function(move |_, name: String| {
         ensure_command_context(&in_event_callback)?;
@@ -1701,6 +1885,20 @@ fn load_config_with_source_path(
   }
   register_command(&lua, &tab, &commands, &in_event_callback, "create", RuntimeCommand::NewTab)?;
   register_command(&lua, &tab, &commands, &in_event_callback, "remove", RuntimeCommand::CloseTab)?;
+  {
+    let commands = Rc::clone(&commands);
+    let in_event_callback = Rc::clone(&in_event_callback);
+    tab.set(
+      "rename",
+      lua.create_function(move |_, (id, name): (u64, String)| {
+        ensure_command_context(&in_event_callback)?;
+        commands
+          .borrow_mut()
+          .push_back(RuntimeCommand::RenameTab { id, name });
+        Ok(())
+      })?,
+    )?;
+  }
   {
     let commands = Rc::clone(&commands);
     let in_event_callback = Rc::clone(&in_event_callback);
@@ -1789,15 +1987,14 @@ fn load_config_with_source_path(
       lua,
       options,
       globals,
-      snapshot: RefCell::new(AppSnapshot::default()),
-      handlers,
+      snapshot,
+      subscriptions,
       commands,
       in_event_callback,
       reload_requested: Cell::new(false),
       ui_tree,
       pending_ui_lifecycle,
       styles,
-      node_event_handlers,
       ui_handles,
       _ui_leases: ui_leases,
       ui_releases: RefCell::new(ui_releases),
@@ -2344,62 +2541,80 @@ fn parse_drawer_border(value: Value) -> LuaResult<DrawerBorder> {
   }
 }
 
-fn parse_ui_node_events(value: Value) -> LuaResult<HashMap<String, Vec<Function>>> {
-  let Value::Table(events) = value else {
-    return if matches!(value, Value::Nil) {
-      Ok(HashMap::new())
-    } else {
-      Err(mlua::Error::external("UI node 'events' must be a table"))
-    };
+const UI_NODE_EVENTS_FORMAT: &str =
+  "UI node 'events' must be a list of { names, callback, options? } tuples";
+
+/// Parses a UI node's `events` list. Each entry is `{ names, callback, options? }`.
+fn parse_ui_node_events(value: Value, snapshot: &AppSnapshot) -> LuaResult<Vec<EventRegistration>> {
+  let events = match value {
+    Value::Nil => return Ok(Vec::new()),
+    Value::Table(events) => events,
+    _ => return Err(mlua::Error::external(UI_NODE_EVENTS_FORMAT)),
   };
-  let mut handlers = HashMap::new();
-  for pair in events.pairs::<Value, Value>() {
-    let (key, value) = pair?;
-    let Value::String(names) = key else {
-      return Err(mlua::Error::external("UI node event names must be strings"));
+  let mut entries = events
+    .pairs::<i64, Value>()
+    .collect::<LuaResult<Vec<_>>>()
+    .map_err(|_| mlua::Error::external(UI_NODE_EVENTS_FORMAT))?;
+  // Keep the list order so subscriptions are dispatched in the order written.
+  entries.sort_by_key(|(index, _)| *index);
+  let mut registrations = Vec::new();
+  for (_, value) in entries {
+    let Value::Table(tuple) = value else {
+      return Err(mlua::Error::external(UI_NODE_EVENTS_FORMAT));
     };
-    let Value::Function(callback) = value else {
-      return Err(mlua::Error::external("UI node event handlers must be functions"));
+    let Value::Function(callback) = tuple.get::<Value>(2)? else {
+      return Err(mlua::Error::external("UI node event callbacks must be functions"));
     };
-    let names = names.to_string_lossy();
-    let mut registered_names = Vec::new();
-    for name in names.split(',').map(str::trim) {
-      if name.is_empty() {
-        return Err(mlua::Error::external(
-          "UI node event names cannot be empty; separate names with commas",
-        ));
-      }
-      let event = canonical_event_name(name)
-        .ok_or_else(|| mlua::Error::external(format!("unknown event: {name}")))?;
-      if !registered_names.contains(&event) {
-        registered_names.push(event);
-      }
-    }
-    for event in registered_names {
-      handlers
-        .entry(event.to_owned())
-        .or_insert_with(Vec::new)
-        .push(callback.clone());
-    }
+    let options = tuple.get::<Option<Table>>(3)?;
+    registrations.push(parse_event_registration(
+      tuple.get::<Value>(1)?,
+      callback,
+      options,
+      snapshot,
+      false,
+    )?);
   }
-  Ok(handlers)
+  Ok(registrations)
 }
 
+/// Creates the `destroy` function for a UI node, which removes it from its parent.
+fn create_node_destroy(lua: &Lua, context: &UiApiContext, id: u64) -> LuaResult<Function> {
+  let tree = Rc::clone(&context.tree);
+  let commands = Rc::clone(&context.commands);
+  let config_loading = Rc::clone(&context.config_loading);
+  let in_callback = Rc::clone(&context.in_callback);
+  lua.create_function(move |_, ()| {
+    ensure_ui_mutation_context(&config_loading, &in_callback)?;
+    let changed = tree
+      .borrow_mut()
+      .destroy_node(id)
+      .map_err(mlua::Error::external)?;
+    finish_ui_mutation(changed, &config_loading, &commands);
+    Ok(())
+  })
+}
+
+/// Adds `destroy` to a node's handle and registers its `events` subscriptions.
 fn register_ui_node_events(
+  lua: &Lua,
   context: &UiApiContext,
   id: u64,
-  setter: &Function,
+  handle: &Table,
+  set: &Function,
   events: Value,
 ) -> LuaResult<()> {
-  let handlers = parse_ui_node_events(events)?;
-  if !handlers.is_empty() {
-    context
-      .node_event_handlers
-      .borrow_mut()
-      .insert(id, UiNodeEventHandlers {
-        setter: setter.clone(),
-        handlers,
-      });
+  let destroy = create_node_destroy(lua, context, id)?;
+  handle.set("destroy", destroy.clone())?;
+  let registrations = parse_ui_node_events(events, &context.snapshot.borrow())?;
+  let mut subscriptions = context.subscriptions.borrow_mut();
+  for registration in registrations {
+    insert_registration(&mut subscriptions, registration, SubscriptionOwner::UiNode {
+      id,
+      functions: UiNodeFunctions {
+        set: set.clone(),
+        destroy: destroy.clone(),
+      },
+    });
   }
   Ok(())
 }
@@ -2449,7 +2664,7 @@ fn make_text_handle(
     })?
   };
   handle.set("set", set.clone())?;
-  register_ui_node_events(context, id, &set, events)?;
+  register_ui_node_events(lua, context, id, &handle, &set, events)?;
   track_ui_handle(lua, &context.leases, &context.release_sender, &handle, UiHandleKind::Node, id)?;
   Ok(handle)
 }
@@ -2497,7 +2712,7 @@ fn create_layout_constructor(
       })?
     };
     handle.set("set", set.clone())?;
-    register_ui_node_events(&context, id, &set, events)?;
+    register_ui_node_events(lua, &context, id, &handle, &set, events)?;
     track_ui_handle(
       lua,
       &context.leases,
@@ -2556,7 +2771,7 @@ fn create_slices_constructor(lua: &Lua, context: &UiApiContext) -> LuaResult<Fun
       })?
     };
     handle.set("set", set.clone())?;
-    register_ui_node_events(&context, id, &set, events)?;
+    register_ui_node_events(lua, &context, id, &handle, &set, events)?;
     track_ui_handle(
       lua,
       &context.leases,
@@ -2641,7 +2856,7 @@ fn create_align_constructor(lua: &Lua, context: &UiApiContext) -> LuaResult<Func
       })?
     };
     handle.set("set", set.clone())?;
-    register_ui_node_events(&context, id, &set, events)?;
+    register_ui_node_events(lua, &context, id, &handle, &set, events)?;
     track_ui_handle(
       lua,
       &context.leases,
@@ -3010,14 +3225,207 @@ fn canonical_event_name(name: &str) -> Option<&'static str> {
     "TabClosed" => "TabClosed",
     "TabSelected" => "TabSelected",
     "LeaderModeChanged" => "LeaderModeChanged",
-    "TerminalTitleChanged" => "TerminalTitleChanged",
+    "TerminalInfoChanged" => "TerminalInfoChanged",
+    "TabRenamed" => "TabRenamed",
+    "SessionRenamed" => "SessionRenamed",
     "ProcessExited" => "ProcessExited",
     "TerminalResized" => "TerminalResized",
     _ => return None,
   })
 }
 
-fn valid_event_name(name: &str) -> bool { canonical_event_name(name).is_some() }
+const SESSION_SCOPE: u8 = 1 << 0;
+const WORKSPACE_SCOPE: u8 = 1 << 1;
+const TAB_SCOPE: u8 = 1 << 2;
+
+/// Returns which scope components an event can be narrowed by.
+///
+/// Creation events cannot be scoped by the object they create, because the
+/// configuration cannot know that object's identifier yet.
+fn event_scope_mask(name: &str) -> u8 {
+  match name {
+    "SessionChanged" | "SessionClosed" | "WorkspaceCreated" => SESSION_SCOPE,
+    "WorkspaceChanged" | "WorkspaceClosed" | "TabCreated" => SESSION_SCOPE | WORKSPACE_SCOPE,
+    "TabSelected" | "TabClosed" | "TabRenamed" | "TerminalInfoChanged" | "ProcessExited" => {
+      SESSION_SCOPE | WORKSPACE_SCOPE | TAB_SCOPE
+    }
+    "SessionRenamed" => SESSION_SCOPE,
+    _ => 0,
+  }
+}
+
+/// Parses an event name or an array of event names into canonical names.
+fn parse_event_names(value: Value) -> LuaResult<Vec<&'static str>> {
+  let names = match value {
+    Value::String(name) => vec![name.to_string_lossy()],
+    Value::Table(names) => names
+      .sequence_values::<Value>()
+      .map(|name| match name? {
+        Value::String(name) => Ok(name.to_string_lossy()),
+        _ => Err(mlua::Error::external("event names must be strings")),
+      })
+      .collect::<LuaResult<Vec<_>>>()?,
+    other => {
+      return Err(mlua::Error::external(format!(
+        "event names must be a string or an array of strings, got {}",
+        other.type_name()
+      )));
+    }
+  };
+  if names.is_empty() {
+    return Err(mlua::Error::external("at least one event name is required"));
+  }
+  let mut canonical = Vec::new();
+  for name in names {
+    let event = canonical_event_name(&name)
+      .ok_or_else(|| mlua::Error::external(format!("unknown event: {name}")))?;
+    if !canonical.contains(&event) {
+      canonical.push(event);
+    }
+  }
+  Ok(canonical)
+}
+
+/// Parses a subscription's options table into its `await` flag and scope.
+///
+/// `await` is only accepted when `allow_await` is set; UI node callbacks never
+/// await completion.
+fn parse_event_options(options: Option<Table>, allow_await: bool) -> LuaResult<(bool, EventScope)> {
+  let Some(options) = options else {
+    return Ok((false, EventScope::default()));
+  };
+  for pair in options.pairs::<Value, Value>() {
+    let (key, _) = pair?;
+    let Value::String(key) = key else {
+      return Err(mlua::Error::external("event option names must be strings"));
+    };
+    match key.to_string_lossy().as_str() {
+      "await" if allow_await => {}
+      "await" => {
+        return Err(mlua::Error::external("await is not supported for UI node events"));
+      }
+      "session" | "workspace" | "tab" => {}
+      other => {
+        return Err(mlua::Error::external(format!("unknown event option: {other}")));
+      }
+    }
+  }
+  let await_completion = options.get::<Option<bool>>("await")?.unwrap_or(false);
+  if matches!(options.get::<Value>("session")?, Value::String(_)) {
+    return Err(mlua::Error::external(
+      "event option 'session' must be a Session id from g.session.id, not a name",
+    ));
+  }
+  let scope = EventScope {
+    session: options.get::<Option<u64>>("session")?,
+    workspace: options.get::<Option<u64>>("workspace")?,
+    tab: options.get::<Option<u64>>("tab")?,
+  };
+  Ok((await_completion, scope))
+}
+
+/// Rejects scope components that an event does not carry.
+fn validate_event_scope(names: &[&'static str], scope: &EventScope) -> LuaResult<()> {
+  let requested = [
+    (scope.session.is_some(), SESSION_SCOPE, "session"),
+    (scope.workspace.is_some(), WORKSPACE_SCOPE, "workspace"),
+    (scope.tab.is_some(), TAB_SCOPE, "tab"),
+  ];
+  for name in names {
+    let allowed = event_scope_mask(name);
+    for (is_requested, bit, component) in requested {
+      if is_requested && allowed & bit == 0 {
+        return Err(mlua::Error::external(format!(
+          "event '{name}' cannot be scoped by {component}"
+        )));
+      }
+    }
+  }
+  Ok(())
+}
+
+/// Checks that every component of `scope` names an object in `snapshot`.
+fn check_scope_exists(scope: &EventScope, snapshot: &AppSnapshot) -> Result<(), String> {
+  let workspaces = snapshot
+    .session
+    .iter()
+    .flat_map(|session| session.workspaces.iter());
+  if let Some(session) = scope.session
+    && snapshot
+      .session
+      .as_ref()
+      .is_none_or(|current| current.id != session)
+  {
+    return Err(format!("no Session with id {session} exists"));
+  }
+  if let Some(workspace) = scope.workspace
+    && !workspaces
+      .clone()
+      .any(|candidate| candidate.id == workspace)
+  {
+    return Err(format!("no Workspace with id {workspace} exists"));
+  }
+  if let Some(tab) = scope.tab
+    && !workspaces
+      .flat_map(|workspace| workspace.tabs.iter())
+      .any(|candidate| candidate.id == tab)
+  {
+    return Err(format!("no Tab with id {tab} exists"));
+  }
+  Ok(())
+}
+
+/// A validated event subscription that has not been stored yet.
+struct EventRegistration {
+  names: Vec<&'static str>,
+  scope: EventScope,
+  await_completion: bool,
+  function: Function,
+}
+
+fn parse_event_registration(
+  names: Value,
+  function: Function,
+  options: Option<Table>,
+  snapshot: &AppSnapshot,
+  allow_await: bool,
+) -> LuaResult<EventRegistration> {
+  let names = parse_event_names(names)?;
+  let (await_completion, scope) = parse_event_options(options, allow_await)?;
+  validate_event_scope(&names, &scope)?;
+  check_scope_exists(&scope, snapshot).map_err(mlua::Error::external)?;
+  Ok(EventRegistration {
+    names,
+    scope,
+    await_completion,
+    function,
+  })
+}
+
+/// Stores a validated subscription under each of its event names and returns its id.
+fn insert_registration(
+  subscriptions: &mut EventSubscriptions,
+  registration: EventRegistration,
+  owner: SubscriptionOwner,
+) -> u64 {
+  let id = subscriptions.allocate_id();
+  let EventRegistration {
+    names,
+    scope,
+    await_completion,
+    function,
+  } = registration;
+  for name in names {
+    subscriptions.insert(name, EventSubscription {
+      id,
+      scope: scope.clone(),
+      owner: owner.clone(),
+      await_completion,
+      function: function.clone(),
+    });
+  }
+  id
+}
 
 fn register_command(
   lua: &Lua,
@@ -3178,7 +3586,7 @@ mod tests {
   #[test]
   fn lua_exposes_program_and_config_api_versions() {
     load_config(
-      "assert(type(zmux.version) == 'string' and #zmux.version > 0)\nassert(zmux.config_api_version == 5)",
+      "assert(type(zmux.version) == 'string' and #zmux.version > 0)\nassert(zmux.config_api_version == 6)",
     )
     .expect("runtime version metadata");
   }
@@ -3187,7 +3595,7 @@ mod tests {
   fn embedded_vendor_modules_are_available_through_require_and_import() {
     load_config(
       r#"
-        opt.config_version = 5
+        opt.config_version = 6
         local fun = require("fun")
         assert(type(fun.map) == "function")
         assert(require("fun") == fun)
@@ -3476,7 +3884,7 @@ mod tests {
 
     let source = format!(
       r#"
-        opt.config_version = 5
+        opt.config_version = 6
         local entries = cmd.fs.read_dir([=[{}]=])
         assert(#entries == 2)
         assert(entries[1].name == "a-file.txt")
@@ -3561,7 +3969,7 @@ mod tests {
     std::fs::write(
       &root,
       format!(
-        "opt.config_version = 5\nlocal bars = require('{module_name}')\nassert(bars.value == 'from config directory')\nassert(import('{module_name}') == bars)"
+        "opt.config_version = 6\nlocal bars = require('{module_name}')\nassert(bars.value == 'from config directory')\nassert(import('{module_name}') == bars)"
       ),
     )
     .expect("write root configuration");
@@ -3597,7 +4005,7 @@ mod tests {
       &root,
       format!(
         r#"
-          opt.config_version = 5
+          opt.config_version = 6
           package.path = [=[{package_path}/?.lua;]=] .. package.path
           local bare = import("bare.main")
           assert(bare.value == "bare:nested" and bare.name == "bare.main")
@@ -3647,12 +4055,12 @@ mod tests {
 
   #[test]
   fn declared_config_api_version_must_be_supported() {
-    let error = match load_config("opt.config_version = 6") {
+    let error = match load_config("opt.config_version = 5") {
       Ok(_) => panic!("unsupported config API must be rejected"),
       Err(error) => error,
     };
-    assert!(error.to_string().contains("config API version 6"));
-    assert!(error.to_string().contains("supports version 5"));
+    assert!(error.to_string().contains("config API version 5"));
+    assert!(error.to_string().contains("supports version 6"));
   }
 
   #[test]
@@ -3677,21 +4085,21 @@ mod tests {
     assert!(
       error
         .to_string()
-        .contains("must declare opt.config_version = 5")
+        .contains("must declare opt.config_version = 6")
     );
 
-    std::fs::write(&path, "opt.config_version = 6\nerror('stale config must not execute')")
+    std::fs::write(&path, "opt.config_version = 5\nerror('stale config must not execute')")
       .expect("write unsupported config");
     let error = match load_file_with_context(&path, &[], LaunchState::default()) {
       Ok(_) => panic!("unsupported config files must be rejected"),
       Err(error) => error,
     };
-    assert!(error.to_string().contains("config API version 6"));
+    assert!(error.to_string().contains("config API version 5"));
     assert!(!error.to_string().contains("stale config must not execute"));
 
     std::fs::write(
       &path,
-      "--[[ config header\nmultiline comment ]]\nopt.config_version = 5 -- current API",
+      "--[[ config header\nmultiline comment ]]\nopt.config_version = 6 -- current API",
     )
     .expect("write versioned config");
     let config = load_file_with_context(&path, &[], LaunchState::default())
@@ -3710,7 +4118,8 @@ mod tests {
           id: 10,
           name: "1".to_owned(),
           index: 1,
-          title: "shell-one".to_owned(),
+          process: Some("shell-one".to_owned()),
+          directory: None,
           selected: false,
           exit_code: None,
         },
@@ -3718,7 +4127,8 @@ mod tests {
           id: 20,
           name: "2".to_owned(),
           index: 2,
-          title: "shell-two".to_owned(),
+          process: Some("shell-two".to_owned()),
+          directory: None,
           selected: true,
           exit_code: None,
         },
@@ -3887,6 +4297,356 @@ mod tests {
     for name in ["SessionChanged", "WorkspaceChanged"] {
       assert_eq!(config.lua.event_handlers(name).len(), 1);
     }
+  }
+
+  fn snapshot_with_tabs(tab_ids: &[u64]) -> AppSnapshot {
+    AppSnapshot {
+      session: Some(zmux::protocol::SessionSnapshot {
+        id: 1,
+        number: "main".to_owned(),
+        workspaces: vec![zmux::protocol::WorkspaceSnapshot {
+          id: 1,
+          name: "project".to_owned(),
+          explicit_name: None,
+          working_directory: PathBuf::from("/work"),
+          tabs: tab_ids
+            .iter()
+            .map(|&id| zmux::protocol::TabSnapshot {
+              id,
+              name: id.to_string(),
+              process: None,
+              directory: None,
+              exit_code: None,
+            })
+            .collect(),
+          active_tab_id: tab_ids[0],
+        }],
+        active_workspace_id: 1,
+      }),
+      ..AppSnapshot::default()
+    }
+  }
+
+  fn tab_event(name: &str, tab_id: u64) -> AppEvent {
+    AppEvent {
+      name: name.to_owned(),
+      session_number: Some("main".to_owned()),
+      session_id: Some(1),
+      workspace_id: Some(1),
+      tab_id: Some(tab_id),
+      ..AppEvent::default()
+    }
+  }
+
+  #[test]
+  fn scoped_subscriptions_registered_at_runtime_match_only_their_tab() {
+    let config = load_config(
+      r#"
+        cmd.event.on("ClientLoaded", function()
+          cmd.event.on("TerminalInfoChanged", function() end, {
+            session = 1,
+            workspace = 1,
+            tab = 2,
+          })
+        end)
+      "#,
+    )
+    .expect("config with a runtime scoped subscription");
+    config
+      .lua
+      .sync_state(&snapshot_with_tabs(&[1, 2]))
+      .expect("sync snapshot");
+    let callback = config.lua.event_handlers("ClientLoaded").remove(0);
+    config
+      .lua
+      .invoke_event_handler(&callback, &AppEvent {
+        name: "ClientLoaded".to_owned(),
+        ..AppEvent::default()
+      })
+      .expect("register scoped subscription");
+
+    assert!(
+      config
+        .lua
+        .matching_event_handlers(&tab_event("TerminalInfoChanged", 1))
+        .is_empty()
+    );
+    assert_eq!(
+      config
+        .lua
+        .matching_event_handlers(&tab_event("TerminalInfoChanged", 2))
+        .len(),
+      1
+    );
+  }
+
+  #[test]
+  fn event_scopes_must_be_valid_for_the_event_and_name_an_existing_object() {
+    let error = load_config("cmd.event.on('TabCreated', function() end, { tab = 1 })")
+      .err()
+      .expect("TabCreated cannot be scoped by tab")
+      .to_string();
+    assert!(error.contains("cannot be scoped by tab"), "{error}");
+    assert!(load_config("cmd.event.on('TabSelected', function() end, { tab = 1 })").is_err());
+    assert!(
+      load_config("cmd.event.on('ClientLoaded', function() end, { session = 'main' })").is_err()
+    );
+    assert!(load_config("cmd.event.on('ClientLoaded', function() end, { bogus = true })").is_err());
+  }
+
+  #[test]
+  fn session_scopes_use_session_ids_only() {
+    assert!(
+      load_config("cmd.event.on('SessionChanged', function() end, { session = 'main' })").is_err()
+    );
+    let config = load_config(
+      r#"
+        cmd.event.on("ClientLoaded", function()
+          cmd.event.on("SessionChanged", function() end, { session = 1 })
+          assert(not pcall(cmd.event.on, "SessionChanged", function() end, { session = 2 }))
+        end)
+      "#,
+    )
+    .expect("config with session ID scopes");
+    config
+      .lua
+      .sync_state(&snapshot_with_tabs(&[1]))
+      .expect("sync snapshot");
+    let callback = config.lua.event_handlers("ClientLoaded").remove(0);
+    config
+      .lua
+      .invoke_event_handler(&callback, &AppEvent {
+        name: "ClientLoaded".to_owned(),
+        ..AppEvent::default()
+      })
+      .expect("register session subscriptions");
+    // Session 2 does not exist, so its registration is rejected.
+    assert_eq!(config.lua.event_handlers("SessionChanged").len(), 1);
+    let event = AppEvent {
+      name: "SessionChanged".to_owned(),
+      session_number: Some("renamed".to_owned()),
+      session_id: Some(1),
+      ..AppEvent::default()
+    };
+    assert_eq!(config.lua.matching_event_handlers(&event).len(), 1);
+  }
+
+  #[test]
+  fn ui_node_tuples_scope_to_a_tab_created_at_runtime() {
+    let config = load_config(
+      r#"
+        cmd.event.on("ClientLoaded", function()
+          -- Kept in a Lua global: a node's subscriptions end when its handle is released.
+          kept_text = cmd.ui.text({
+            text = "",
+            events = {
+              { { "TabClosed", "TabSelected" }, function() end, { tab = 2 } },
+            },
+          })
+        end)
+      "#,
+    )
+    .expect("config that creates a scoped UI node at runtime");
+    config
+      .lua
+      .sync_state(&snapshot_with_tabs(&[1, 2]))
+      .expect("sync snapshot");
+    let callback = config.lua.event_handlers("ClientLoaded").remove(0);
+    config
+      .lua
+      .invoke_event_handler(&callback, &AppEvent {
+        name: "ClientLoaded".to_owned(),
+        ..AppEvent::default()
+      })
+      .expect("create scoped node");
+
+    assert!(
+      config
+        .lua
+        .ui_node_event_handlers(&tab_event("TabSelected", 1))
+        .is_empty()
+    );
+    assert_eq!(
+      config
+        .lua
+        .ui_node_event_handlers(&tab_event("TabSelected", 2))
+        .len(),
+      1
+    );
+  }
+
+  #[test]
+  fn cmd_tab_rename_queues_a_rename_and_tab_renamed_is_scopable_by_tab() {
+    let config = load_config(
+      r#"
+        cmd.event.on("ClientLoaded", function()
+          cmd.event.on("TabRenamed", function() end, { tab = 1 })
+          cmd.tab.rename(1, "build")
+        end)
+      "#,
+    )
+    .expect("config that renames a tab");
+    config
+      .lua
+      .sync_state(&snapshot_with_tabs(&[1]))
+      .expect("sync snapshot");
+    let callback = config.lua.event_handlers("ClientLoaded").remove(0);
+    let commands = config
+      .lua
+      .invoke_event_handler(&callback, &AppEvent {
+        name: "ClientLoaded".to_owned(),
+        ..AppEvent::default()
+      })
+      .expect("run rename callback");
+    assert_eq!(commands, vec![RuntimeCommand::RenameTab {
+      id: 1,
+      name: "build".to_owned(),
+    }]);
+    assert_eq!(config.lua.event_handlers("TabRenamed").len(), 1);
+    assert!(load_config("cmd.event.on('TabRenamed', function() end, { session = 1 })").is_err());
+  }
+
+  #[test]
+  fn ui_node_destroy_removes_only_that_node_during_its_own_event() {
+    let config = load_config(
+      r#"
+        a_text = cmd.ui.text({
+          text = "a",
+          events = {
+            { "TabSelected", function(self) self.destroy() end },
+          },
+        })
+        b_text = cmd.ui.text({ text = "b" })
+        kept_row = cmd.ui.row({ a_text, b_text })
+      "#,
+    )
+    .expect("config with self-destroying node");
+    let globals = config.lua.lua.globals();
+    let node_id = |name: &str| {
+      globals
+        .get::<Table>(name)
+        .expect("node handle")
+        .get::<u64>("__zmux_ui_node")
+        .expect("node id")
+    };
+    let (a_id, b_id) = (node_id("a_text"), node_id("b_text"));
+    let event = AppEvent {
+      name: "TabSelected".to_owned(),
+      ..AppEvent::default()
+    };
+    let callbacks = config.lua.ui_node_event_handlers(&event);
+    assert_eq!(callbacks.len(), 1);
+    for (node_id, functions, callback) in callbacks {
+      assert_eq!(node_id, a_id);
+      config
+        .lua
+        .invoke_ui_node_event_handler(&functions, &callback, &event)
+        .expect("self-destroying callback");
+    }
+    assert!(!config.lua.ui_node_exists(a_id));
+    assert!(config.lua.ui_node_exists(b_id));
+  }
+
+  #[test]
+  fn ui_node_destroy_refuses_align_content() {
+    let error = load_config(
+      "local t = cmd.ui.text({ text = '' })\ncmd.ui.align({ content = t })\nt.destroy()",
+    )
+    .err()
+    .expect("Align content cannot be destroyed")
+    .to_string();
+    assert!(error.contains("Align's content cannot be destroyed"), "{error}");
+  }
+
+  #[test]
+  fn ui_node_events_are_name_tuples_and_reject_await() {
+    assert!(
+      load_config("cmd.ui.text({ text = '', events = { ['ClientLoaded'] = function() end } })")
+        .is_err()
+    );
+    assert!(
+      load_config(
+        "cmd.ui.text({ text = '', events = { { 'ClientLoaded', function() end, { await = true } } } })",
+      )
+      .is_err()
+    );
+    load_config(
+      "cmd.ui.text({ text = '', events = { { { 'ClientLoaded', 'TabSelected' }, function() end } } })",
+    )
+    .expect("name list tuple should load");
+  }
+
+  #[test]
+  fn cmd_event_on_returns_a_handle_that_unsubscribes() {
+    let config = load_config(
+      r#"
+        local subscription = cmd.event.on("TabSelected", function() end)
+        subscription.unsubscribe()
+      "#,
+    )
+    .expect("config that unsubscribes");
+    assert!(config.lua.event_handlers("TabSelected").is_empty());
+  }
+
+  #[test]
+  fn scoped_subscriptions_are_pruned_when_their_object_closes() {
+    let config = load_config(
+      r#"
+        cmd.event.on("ClientLoaded", function()
+          cmd.event.on("TabSelected", function() end, { tab = 2 })
+          cmd.event.on("TabSelected", function() end)
+        end)
+      "#,
+    )
+    .expect("config with scoped and unscoped subscriptions");
+    config
+      .lua
+      .sync_state(&snapshot_with_tabs(&[1, 2]))
+      .expect("sync snapshot");
+    let callback = config.lua.event_handlers("ClientLoaded").remove(0);
+    config
+      .lua
+      .invoke_event_handler(&callback, &AppEvent {
+        name: "ClientLoaded".to_owned(),
+        ..AppEvent::default()
+      })
+      .expect("register subscriptions");
+    assert_eq!(config.lua.event_handlers("TabSelected").len(), 2);
+
+    config.lua.prune_closed_scopes(&snapshot_with_tabs(&[1]));
+    assert_eq!(config.lua.event_handlers("TabSelected").len(), 1);
+  }
+
+  #[test]
+  fn tabs_and_global_machine_expose_process_directory_and_host() {
+    let config = load_config("").expect("empty config");
+    let mut snapshot = snapshot_with_tabs(&[1]);
+    snapshot.tabs = vec![TabSnapshot {
+      id: 1,
+      name: "1".to_owned(),
+      index: 1,
+      process: Some("nvim".to_owned()),
+      directory: Some(PathBuf::from("/work/zmux")),
+      selected: true,
+      exit_code: None,
+    }];
+    snapshot.active_tab = Some(0);
+    config.lua.sync_state(&snapshot).expect("sync snapshot");
+
+    let active: Table = config.lua.globals.get("active_tab").expect("active tab");
+    assert_eq!(active.get::<Option<String>>("process").expect("process"), Some("nvim".to_owned()));
+    assert_eq!(
+      active
+        .get::<Option<String>>("directory")
+        .expect("directory"),
+      Some("/work/zmux".to_owned())
+    );
+    let machine = config
+      .lua
+      .globals
+      .get::<Option<String>>("machine")
+      .expect("machine");
+    assert_eq!(machine.as_deref(), crate::platform::host_name());
   }
 
   // Developer approved: do not remove.
@@ -4453,6 +5213,7 @@ mod tests {
         .expect("session-aware callback config");
     let mut state = snapshot();
     state.session = Some(zmux::protocol::SessionSnapshot {
+      id: 1,
       number: "9".to_owned(),
       active_workspace_id: 4,
       workspaces: vec![
@@ -4464,7 +5225,8 @@ mod tests {
           tabs: vec![zmux::protocol::TabSnapshot {
             id: 20,
             name: "2".to_owned(),
-            title: "shell-two".to_owned(),
+            process: Some("shell-two".to_owned()),
+            directory: None,
             exit_code: None,
           }],
           active_tab_id: 20,
@@ -4477,7 +5239,8 @@ mod tests {
           tabs: vec![zmux::protocol::TabSnapshot {
             id: 30,
             name: "1".to_owned(),
-            title: "shell-one".to_owned(),
+            process: Some("shell-one".to_owned()),
+            directory: None,
             exit_code: None,
           }],
           active_tab_id: 30,
@@ -4512,12 +5275,14 @@ mod tests {
       tabs: vec![zmux::protocol::TabSnapshot {
         id: tab_id,
         name: "1".to_owned(),
-        title: "shell".to_owned(),
+        process: Some("shell".to_owned()),
+        directory: None,
         exit_code: None,
       }],
       active_tab_id: tab_id,
     };
     state.session = Some(zmux::protocol::SessionSnapshot {
+      id: 1,
       number: "9".to_owned(),
       active_workspace_id: 4,
       workspaces: vec![workspace(4, "first", 40), workspace(8, "last", 80)],
@@ -4577,6 +5342,7 @@ mod tests {
       .expect("Workspace edit binding");
     let mut state = snapshot();
     state.session = Some(SessionSnapshot {
+      id: 1,
       number: "project".to_owned(),
       active_workspace_id: 42,
       workspaces: vec![zmux::protocol::WorkspaceSnapshot {
@@ -4635,6 +5401,7 @@ mod tests {
       .expect("Workspace edit binding");
     let mut state = snapshot();
     state.session = Some(SessionSnapshot {
+      id: 1,
       number: "project".to_owned(),
       active_workspace_id: 42,
       workspaces: vec![zmux::protocol::WorkspaceSnapshot {
@@ -4713,6 +5480,7 @@ mod tests {
       .expect("Workspace edit binding");
     let mut state = snapshot();
     state.session = Some(SessionSnapshot {
+      id: 1,
       number: "project".to_owned(),
       active_workspace_id: 42,
       workspaces: vec![zmux::protocol::WorkspaceSnapshot {
@@ -4765,6 +5533,7 @@ mod tests {
       .expect("Workspace edit binding");
     let mut state = snapshot();
     state.session = Some(SessionSnapshot {
+      id: 1,
       number: "project".to_owned(),
       active_workspace_id: 42,
       workspaces: vec![zmux::protocol::WorkspaceSnapshot {
@@ -4827,6 +5596,7 @@ mod tests {
     let config = load_config(source).expect("Workspace edit binding");
     let mut state = snapshot();
     state.session = Some(SessionSnapshot {
+      id: 1,
       number: "project".to_owned(),
       active_workspace_id: 42,
       workspaces: vec![zmux::protocol::WorkspaceSnapshot {
@@ -4878,6 +5648,7 @@ mod tests {
       .expect("Workspace edit binding");
     let mut state = snapshot();
     state.session = Some(SessionSnapshot {
+      id: 1,
       number: "project".to_owned(),
       active_workspace_id: 42,
       workspaces: vec![zmux::protocol::WorkspaceSnapshot {
@@ -4926,6 +5697,7 @@ mod tests {
       .expect("Workspace create binding");
     let mut state = snapshot();
     state.session = Some(SessionSnapshot {
+      id: 1,
       number: "project".to_owned(),
       active_workspace_id: 42,
       workspaces: vec![zmux::protocol::WorkspaceSnapshot {
@@ -5027,6 +5799,7 @@ mod tests {
     .expect("Session create bindings");
     let mut state = snapshot();
     state.session = Some(SessionSnapshot {
+      id: 1,
       number: "project".to_owned(),
       active_workspace_id: 4,
       workspaces: vec![zmux::protocol::WorkspaceSnapshot {
@@ -5037,7 +5810,8 @@ mod tests {
         tabs: vec![zmux::protocol::TabSnapshot {
           id: 10,
           name: "1".to_owned(),
-          title: "shell".to_owned(),
+          process: Some("shell".to_owned()),
+          directory: None,
           exit_code: None,
         }],
         active_tab_id: 10,
@@ -6204,27 +6978,35 @@ mod tests {
         local text = ui.text({
           text = "",
           events = {
-            ["LeaderModeChanged, ClientLoaded"] = function(self, event)
+            { { "LeaderModeChanged", "ClientLoaded" }, function(self, event)
               node_text_called = true
               self.set("text", global.leader_mode and "LEADER" or "")
-            end,
+            end },
           },
         })
         ui.align({
           content = text,
           events = {
-            ["LeaderModeChanged, ClientLoaded"] = function(self, event)
+            { { "LeaderModeChanged", "ClientLoaded" }, function(self, event)
               node_align_called = event.name == "LeaderModeChanged"
               self.set("style", style.ref(global.leader_mode and "Bar.LeaderActive" or "Bar.Leader"))
-            end,
+            end },
           },
         })
       "#,
     )
     .expect("UI node event callbacks should load");
-    let callbacks = config.lua.ui_node_event_handlers("LeaderModeChanged");
+    let leader_mode_changed = AppEvent {
+      name: "LeaderModeChanged".to_owned(),
+      ..AppEvent::default()
+    };
+    let client_loaded = AppEvent {
+      name: "ClientLoaded".to_owned(),
+      ..AppEvent::default()
+    };
+    let callbacks = config.lua.ui_node_event_handlers(&leader_mode_changed);
     assert_eq!(callbacks.len(), 2);
-    assert_eq!(config.lua.ui_node_event_handlers("ClientLoaded").len(), 2);
+    assert_eq!(config.lua.ui_node_event_handlers(&client_loaded).len(), 2);
     let event = AppEvent {
       name: "LeaderModeChanged".to_owned(),
       active: Some(true),

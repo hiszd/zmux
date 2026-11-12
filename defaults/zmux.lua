@@ -1,6 +1,6 @@
 -- Built-in configuration. LuaLS types come from lua/zmux.lua.
 --
-opt.config_version = 5
+opt.config_version = 6
 -- The cursor shape used while the PTY is focused: "block", "underline", or
 -- "bar".
 opt.cursor_shape = "block"
@@ -82,7 +82,7 @@ local function update_tabs()
 		end
 		table.insert(tab_items, node)
 		active_tabs[tab.id] = true
-		node.set("text", string.format(" %d %s ", tab.index, tab.title))
+		node.set("text", string.format(" %d %s ", tab.index, tab.process or tab.name))
 		node.set("style", style.ref(tab.selected and "Bar.TabActive" or "Bar.Tab"))
 	end
 	for id in pairs(tab_nodes) do
@@ -99,7 +99,7 @@ cmd.event.on({
 	"TabCreated",
 	"TabClosed",
 	"TabSelected",
-	"TerminalTitleChanged",
+	"TerminalInfoChanged",
 }, update_tabs)
 
 -- The leader indicator and top Bar background depend only on leader mode.
@@ -109,7 +109,7 @@ local function update_leader()
 end
 cmd.event.on({ "ClientLoaded", "LeaderModeChanged" }, update_leader)
 
--- Update the active-Tab line when its selection, title, process, or error changes.
+-- Update the active-Tab line when its selection, process, or error changes.
 local function update_status()
 	if g.last_error then
 		status_text.set("text", string.format(" Error: %s ", g.last_error))
@@ -117,7 +117,7 @@ local function update_status()
 		status_text.set("text", " No active tab ")
 	else
 		local status = g.active_tab.running and "running" or "exited"
-		status_text.set("text", string.format(" %s · %s ", g.active_tab.title, status))
+		status_text.set("text", string.format(" %s · %s ", g.active_tab.process or g.active_tab.name, status))
 	end
 	bars.bottom.set("style", style.ref(g.last_error and "Bar.Error" or "Bar.Status"))
 end
@@ -129,7 +129,7 @@ cmd.event.on({
 	"TabCreated",
 	"TabClosed",
 	"TabSelected",
-	"TerminalTitleChanged",
+	"TerminalInfoChanged",
 	"ProcessExited",
 }, update_status)
 
@@ -225,6 +225,12 @@ end, { desc = "Detach from the current session" })
 cmd.key.bind("sw", function()
 	cmd.session.switch()
 end, { desc = "Switch active session" })
+cmd.key.bind("sc", function()
+	cmd.ui.session_create()
+end, { desc = "Create a session" })
+cmd.key.bind("se", function()
+	cmd.ui.session_edit()
+end, { desc = "Edit the active session" })
 cmd.key.bind("th", function()
 	cmd.ui.pick.item(cmd.style.themes(), function(theme)
 		if theme then
