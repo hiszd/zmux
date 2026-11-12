@@ -74,8 +74,8 @@ struct ServerTab {
   id: TabId,
   name: String,
   pane: Pane,
-  title: String,
-  explicit_title: bool,
+  process: Option<String>,
+  directory: Option<PathBuf>,
   exit_code: Option<u32>,
 }
 
@@ -86,6 +86,7 @@ struct ShellConfig {
 }
 
 struct ServerSession {
+  id: u64,
   model: Session,
   tabs: HashMap<TabId, ServerTab>,
   clients: HashSet<u64>,
@@ -312,6 +313,7 @@ struct ServerState {
   sessions: Vec<ServerSession>,
   clients: HashMap<u64, ClientConnection>,
   headless: HashMap<u64, HeadlessConnection>,
+  next_session_id: u64,
   next_workspace_id: u64,
   next_tab_id: u64,
   pty_events: Sender<AppEvent>,
@@ -326,6 +328,7 @@ impl ServerState {
       sessions: Vec::new(),
       clients: HashMap::new(),
       headless: HashMap::new(),
+      next_session_id: 1,
       next_workspace_id: 1,
       next_tab_id: 1,
       pty_events,
@@ -602,6 +605,7 @@ impl ServerState {
     {
       return Err(format!("Session {name} already exists").into());
     }
+    let session_id = allocate_id(&mut self.next_session_id)?;
     let workspace_id = WorkspaceId::new(self.allocate_workspace_id()?);
     let tab_id = TabId::new(self.allocate_tab_id()?);
     let pty_size = sanitize_viewport(size);
@@ -619,19 +623,19 @@ impl ServerState {
       Workspace::new(workspace_id, working_directory.to_path_buf(), workspace_name);
     workspace.add_tab(tab_id);
     let model = Session::try_new(SessionName::new(name.clone()), workspace)?;
-    let title = pane
-      .foreground_process_name()
-      .unwrap_or_else(|| format!("Terminal {}", tab_id.get()));
+    let process = pane.foreground_process_name();
+    let directory = pane.foreground_directory();
     let mut tabs = HashMap::new();
     tabs.insert(tab_id, ServerTab {
       id: tab_id,
       name: "1".to_owned(),
       pane,
-      title,
-      explicit_title: false,
+      process,
+      directory,
       exit_code: None,
     });
     self.sessions.push(ServerSession {
+      id: session_id,
       model,
       tabs,
       clients: HashSet::new(),
@@ -667,6 +671,8 @@ impl ServerState {
       ClientRequest::EditWorkspace { .. } => "edit-workspace",
       ClientRequest::SelectWorkspace(_) => "select-workspace",
       ClientRequest::CloseWorkspace => "close-workspace",
+      ClientRequest::RenameTab { .. } => "rename-tab",
+      ClientRequest::RenameSession { .. } => "rename-session",
       ClientRequest::Detach => "detach",
       ClientRequest::KillSession => "kill-session",
       ClientRequest::StopServer => "stop-server",
@@ -722,6 +728,8 @@ impl ServerState {
         name,
       } => self.edit_workspace(&session_name, id, working_directory, name),
       ClientRequest::SelectWorkspace(id) => self.select_workspace(&session_name, id),
+      ClientRequest::RenameTab { id, name } => self.rename_tab(&session_name, id, name),
+      ClientRequest::RenameSession { name } => self.rename_session(&session_name, name),
       ClientRequest::CloseWorkspace => self.close_active_workspace(&session_name),
       ClientRequest::Detach => {
         detach = true;
@@ -818,15 +826,14 @@ impl ServerState {
     if !session.model.add_tab_to_active_workspace(id) {
       return Err("could not add Tab to active Workspace".to_owned());
     }
-    let title = pane
-      .foreground_process_name()
-      .unwrap_or_else(|| format!("Terminal {}", id.get()));
+    let process = pane.foreground_process_name();
+    let directory = pane.foreground_directory();
     session.tabs.insert(id, ServerTab {
       id,
       name: next_tab_name(session),
       pane,
-      title,
-      explicit_title: false,
+      process,
+      directory,
       exit_code: None,
     });
     self.broadcast_state(number)
@@ -932,15 +939,14 @@ impl ServerState {
       .model
       .add_workspace(workspace)
       .map_err(|error| error.to_string())?;
-    let title = pane
-      .foreground_process_name()
-      .unwrap_or_else(|| format!("Terminal {}", tab_id.get()));
+    let process = pane.foreground_process_name();
+    let directory = pane.foreground_directory();
     session.tabs.insert(tab_id, ServerTab {
       id: tab_id,
       name: "1".to_owned(),
       pane,
-      title,
-      explicit_title: false,
+      process,
+      directory,
       exit_code: None,
     });
     self.broadcast_state(number)
@@ -965,6 +971,58 @@ impl ServerState {
       workspace.set_name(Some(name));
     }
     self.broadcast_state(number)
+  }
+
+  fn rename_tab(&mut self, number: &str, id: u64, name: String) -> Result<(), String> {
+    Self::validate_name(&name)?;
+    let session = self
+      .session_mut(number)
+      .ok_or_else(|| "Session no longer exists".to_owned())?;
+    let tab_id = TabId::new(id);
+    let workspace = session
+      .model
+      .workspaces()
+      .iter()
+      .find(|workspace| workspace.tabs().contains(&tab_id))
+      .ok_or_else(|| "Tab does not exist in the Session".to_owned())?;
+    if workspace
+      .tabs()
+      .iter()
+      .any(|other| *other != tab_id && session.tabs.get(other).is_some_and(|tab| tab.name == name))
+    {
+      return Err(format!("Tab {name} already exists"));
+    }
+    let tab = session
+      .tabs
+      .get_mut(&tab_id)
+      .ok_or_else(|| "Tab does not exist in the Session".to_owned())?;
+    if tab.name == name {
+      return Ok(());
+    }
+    tab.name = name;
+    self.broadcast_state(number)
+  }
+
+  fn rename_session(&mut self, number: &str, name: String) -> Result<(), String> {
+    Self::validate_name(&name)?;
+    if number != name
+      && self
+        .sessions
+        .iter()
+        .any(|session| session.model.name().get() == name)
+    {
+      return Err(format!("Session {name} already exists"));
+    }
+    let session = self
+      .session_mut(number)
+      .ok_or_else(|| "Session no longer exists".to_owned())?;
+    session.model.set_name(SessionName::new(name.clone()));
+    for client in self.clients.values_mut() {
+      if client.session_name == number {
+        client.session_name.clone_from(&name);
+      }
+    }
+    self.broadcast_state(&name)
   }
 
   fn select_workspace(&mut self, number: &str, id: u64) -> Result<(), String> {
@@ -1187,17 +1245,6 @@ impl ServerState {
           return None;
         }
       };
-      if let Some(title) = events.title.as_ref() {
-        tab.explicit_title = !title.is_empty();
-        tab.title = if title.is_empty() {
-          tab
-            .pane
-            .foreground_process_name()
-            .unwrap_or_else(|| format!("Terminal {}", tab.id.get()))
-        } else {
-          title.clone()
-        };
-      }
       Some((session.model.name().get().to_owned(), events))
     }) else {
       return;
@@ -1226,11 +1273,11 @@ impl ServerState {
     for session in &mut self.sessions {
       let number = session.model.name().get().to_owned();
       for tab in session.tabs.values_mut() {
-        if !tab.explicit_title
-          && let Some(process_name) = tab.pane.foreground_process_name()
-          && tab.title != process_name
-        {
-          tab.title = process_name;
+        let process = tab.pane.foreground_process_name();
+        let directory = tab.pane.foreground_directory();
+        if tab.process != process || tab.directory != directory {
+          tab.process = process;
+          tab.directory = directory;
           changed_sessions.insert(number.clone());
         }
         if let Some(exit_code) = tab.pane.poll_exit()? {
@@ -1402,7 +1449,8 @@ impl ServerSession {
           .map(|tab| WireTabSnapshot {
             id: tab.id.get(),
             name: tab.name.clone(),
-            title: tab.title.clone(),
+            process: tab.process.clone(),
+            directory: tab.directory.clone(),
             exit_code: tab.exit_code,
           })
           .collect(),
@@ -1410,6 +1458,7 @@ impl ServerSession {
       })
       .collect();
     SessionSnapshot {
+      id: self.id,
       number: self.model.name().get().to_owned(),
       workspaces,
       active_workspace_id: self.model.active_workspace_id().map_or(0, WorkspaceId::get),
@@ -1427,7 +1476,6 @@ impl ServerSession {
           rows,
           columns,
           bytes: tab.pane.replay().to_vec(),
-          title: tab.title.clone(),
           exit_code: tab.exit_code,
         }
       })
@@ -1765,6 +1813,80 @@ mod tests {
 
     write_frame(&mut client, &ClientMessage::Request {
       id: 3,
+      request: ClientRequest::StopServer,
+    })
+    .expect("stop Server");
+    assert_server_stopping(&mut client);
+    drop(client);
+    server.join().expect("Server stops cleanly");
+  }
+
+  #[test]
+  fn tab_rename_updates_the_name_and_rejects_duplicates_in_its_workspace() {
+    let endpoint = Endpoint::try_new(Some(&format!("rename-tab-test-{}", std::process::id())))
+      .expect("test endpoint");
+    let server_endpoint = endpoint.clone();
+    let server = thread::spawn(move || run(server_endpoint).expect("server loop"));
+    let (mut client, _, _) = connect_test_client(&endpoint, None, Viewport {
+      rows: 24,
+      columns: 80,
+    });
+
+    write_frame(&mut client, &ClientMessage::Request {
+      id: 1,
+      request: ClientRequest::NewTab,
+    })
+    .expect("create second Tab");
+    let state = read_state_with_active_tab_count(&mut client, 2);
+    let first_tab = state.workspaces[0].tabs[0].id;
+    let second_tab = state.workspaces[0].tabs[1].id;
+    let taken = state.workspaces[0].tabs[0].name.clone();
+
+    write_frame(&mut client, &ClientMessage::Request {
+      id: 2,
+      request: ClientRequest::RenameTab {
+        id: second_tab,
+        name: taken.clone(),
+      },
+    })
+    .expect("rename to a taken name");
+    loop {
+      match read_frame::<_, ServerMessage>(&mut client).expect("read duplicate rename reply") {
+        ServerMessage::Reply { id: 2, result } => {
+          assert!(result.is_err(), "duplicate Tab names must be rejected");
+          break;
+        }
+        ServerMessage::Reply { .. }
+        | ServerMessage::TerminalOutput { .. }
+        | ServerMessage::TerminalChanged(_)
+        | ServerMessage::StateChanged { .. } => {}
+        message => panic!("unexpected reply to duplicate rename: {message:?}"),
+      }
+    }
+
+    write_frame(&mut client, &ClientMessage::Request {
+      id: 3,
+      request: ClientRequest::RenameTab {
+        id: first_tab,
+        name: "renamed".to_owned(),
+      },
+    })
+    .expect("rename first Tab");
+    loop {
+      match read_frame::<_, ServerMessage>(&mut client).expect("read Tab rename state") {
+        ServerMessage::StateChanged { session, .. } => {
+          assert_eq!(session.workspaces[0].tabs[0].name, "renamed");
+          break;
+        }
+        ServerMessage::TerminalOutput { .. }
+        | ServerMessage::TerminalChanged(_)
+        | ServerMessage::Reply { .. } => {}
+        message => panic!("unexpected Tab rename update: {message:?}"),
+      }
+    }
+
+    write_frame(&mut client, &ClientMessage::Request {
+      id: 4,
       request: ClientRequest::StopServer,
     })
     .expect("stop Server");
@@ -2349,6 +2471,7 @@ mod tests {
         ServerMessage::SessionClosed => break,
         ServerMessage::TerminalOutput { .. }
         | ServerMessage::TerminalChanged(_)
+        | ServerMessage::StateChanged { .. }
         | ServerMessage::Reply { .. } => {}
         message => panic!("unexpected server update: {message:?}"),
       }
@@ -3003,7 +3126,8 @@ impl ServerState {
         .map(|tab| HeadlessTab {
           id: format!("{}:{}:{}", session_id, workspace_name, tab.name),
           name: tab.name.clone(),
-          title: tab.title.clone(),
+          process: tab.process.clone(),
+          directory: tab.directory.clone(),
           exit_code: tab.exit_code,
           active: workspace.active_tab() == Some(tab.id),
         })
