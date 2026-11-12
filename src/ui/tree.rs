@@ -495,6 +495,46 @@ impl UiTree {
 
   pub(crate) fn contains_node(&self, id: u64) -> bool { self.nodes.contains_key(&id) }
 
+  /// Removes a node from its parent Layout or Slices and frees it.
+  ///
+  /// Returns `Ok(false)` when the node no longer exists. Child nodes whose Lua
+  /// handles are still alive stay in the tree as detached nodes, as with any
+  /// other detached node.
+  pub(crate) fn destroy_node(&mut self, id: u64) -> Result<bool, String> {
+    let Some(node) = self.nodes.get(&id) else {
+      return Ok(false);
+    };
+    if node.element_root.is_some() {
+      return Err(
+        "an Element's content cannot be destroyed; hide the Element or replace its content"
+          .to_owned(),
+      );
+    }
+    if let Some(parent_id) = node.parent {
+      let parent = self
+        .nodes
+        .get_mut(&parent_id)
+        .ok_or_else(|| "parent UI node is no longer valid".to_owned())?;
+      match &mut parent.kind {
+        UiNodeKind::Layout { children, .. } => children.retain(|child| child.node_id != id),
+        UiNodeKind::Slices { items, .. } => items.retain(|item| item.node_id != id),
+        UiNodeKind::Align { .. } => {
+          return Err(
+            "an Align's content cannot be destroyed; replace it with set('content')".to_owned(),
+          );
+        }
+        UiNodeKind::Text { .. } => {}
+      }
+      self.invalidate_node(parent_id);
+    }
+    if let Some(node) = self.nodes.get_mut(&id) {
+      node.parent = None;
+      node.lua_handle_alive = false;
+    }
+    self.prune_unowned_node(id);
+    Ok(true)
+  }
+
   pub(crate) fn release_element_handle(&mut self, id: u64) -> bool {
     let should_remove_on_expire = self
       .elements
