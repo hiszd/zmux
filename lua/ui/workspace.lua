@@ -149,4 +149,18 @@ function workspace_ui.edit()
 	open_dialog("edit", workspace)
 end
 
+-- Opens the Workspace picker over a snapshot of `g.workspaces` taken now.
+-- Choosing the active Workspace does nothing.
+function workspace_ui.pick()
+	local items = {}
+	for _, workspace in ipairs(g.workspaces or {}) do
+		items[#items + 1] = { label = workspace.name, value = workspace.id }
+	end
+	cmd.ui.pick.item(items, function(id)
+		if id and not (g.active_workspace and g.active_workspace.id == id) then
+			cmd.workspace.focus({ id = id })
+		end
+	end, { title = "Choose Workspace" })
+end
+
 return workspace_ui

@@ -70,11 +70,25 @@ local bars = {
 }
 
 local tab_nodes = {}
+
+-- Tabs are keyed by stored index, so walk them in ascending index order.
+local function ordered_tabs(tabs_by_index)
+	local indices = {}
+	for index in pairs(tabs_by_index) do
+		table.insert(indices, index)
+	end
+	table.sort(indices)
+	local ordered = {}
+	for _, index in ipairs(indices) do
+		table.insert(ordered, tabs_by_index[index])
+	end
+	return ordered
+end
 -- Update the Tab row only on events that can change its contents or order.
 local function update_tabs()
 	local tab_items = {}
 	local active_tabs = {}
-	for _, tab in ipairs(g.tabs) do
+	for _, tab in ipairs(ordered_tabs(g.tabs)) do
 		local node = tab_nodes[tab.id]
 		if not node then
 			node = ui.text({ text = "" })
@@ -82,7 +96,8 @@ local function update_tabs()
 		end
 		table.insert(tab_items, node)
 		active_tabs[tab.id] = true
-		node.set("text", string.format(" %d %s ", tab.index, tab.process or tab.name))
+		local label = tab.name or tab.process
+		node.set("text", label and string.format(" %d %s ", tab.index, label) or string.format(" %d ", tab.index))
 		node.set("style", style.ref(tab.selected and "Bar.TabActive" or "Bar.Tab"))
 	end
 	for id in pairs(tab_nodes) do
@@ -117,7 +132,7 @@ local function update_status()
 		status_text.set("text", " No active tab ")
 	else
 		local status = g.active_tab.running and "running" or "exited"
-		status_text.set("text", string.format(" %s · %s ", g.active_tab.process or g.active_tab.name, status))
+		status_text.set("text", string.format(" %s · %s ", g.active_tab.name or g.active_tab.process or "", status))
 	end
 	bars.bottom.set("style", style.ref(g.last_error and "Bar.Error" or "Bar.Status"))
 end
@@ -161,13 +176,6 @@ cmd.event.on({
 -- 	end)
 -- end, { await = true })
 --
--- Example: use the Session picker for `zmux list -a`.
--- cmd.event.on("PreAttach", function()
--- 	if args[1] == "list" then
--- 		cmd.session.switch()
--- 	end
--- end, { await = true })
---
 -- ClientLoaded runs after queued startup commands have settled and before the
 -- first normal frame. Commands here are applied before that frame is drawn.
 -- cmd.event.on("ClientLoaded", function()
@@ -180,7 +188,7 @@ cmd.event.on({
 for index = 1, 9 do
 	local tab_index = index
 	cmd.key.bind(tostring(index), function()
-		cmd.tab.focus(tab_index)
+		cmd.tab.focus({ index = tab_index })
 	end, {
 		desc = "Select tab " .. tab_index,
 	})
@@ -211,6 +219,9 @@ end, { desc = "Focus the next workspace" })
 cmd.key.bind("wp", function()
 	cmd.workspace.previous()
 end, { desc = "Focus the previous workspace" })
+cmd.key.bind("ww", function()
+	cmd.ui.workspace_pick()
+end, { desc = "Choose a workspace" })
 cmd.key.bind("wc", function()
 	cmd.ui.workspace_create()
 end, { desc = "Create a workspace" })
@@ -222,9 +233,9 @@ end, { desc = "Close the active workspace" })
 cmd.key.bind("d", function()
 	cmd.client.detach()
 end, { desc = "Detach from the current session" })
-cmd.key.bind("sw", function()
-	cmd.session.switch()
-end, { desc = "Switch active session" })
+cmd.key.bind("sp", function()
+	cmd.session.refresh()
+end, { desc = "Choose a session" })
 cmd.key.bind("sc", function()
 	cmd.ui.session_create()
 end, { desc = "Create a session" })
@@ -236,8 +247,11 @@ cmd.key.bind("th", function()
 		if theme then
 			cmd.style.apply_theme(theme)
 		end
-	end)
+	end, { title = "Choose Theme" })
 end, { desc = "Choose a style theme" })
+cmd.key.bind("te", function()
+	cmd.ui.tab_edit()
+end, { desc = "Edit the active tab" })
 cmd.key.bind("tn", function()
 	cmd.ui.show_notifications()
 end, { desc = "Show notification history" })

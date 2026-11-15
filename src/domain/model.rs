@@ -1,5 +1,6 @@
 use std::{
   borrow::Cow,
+  collections::HashMap,
   path::PathBuf,
 };
 
@@ -78,14 +79,55 @@ pub enum TabCloseOutcome {
   ActiveTabUnchanged(TabId),
 }
 
+/// A Tab whose stored index changed.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct TabIndexChange {
+  /// Tab whose index changed.
+  pub tab_id: TabId,
+  /// Index before the move.
+  pub previous_index: usize,
+  /// Index after the move.
+  pub index: usize,
+}
+
+/// Reasons a Tab cannot move to a requested index.
+#[derive(Clone, Copy, Debug, Error, PartialEq, Eq)]
+pub enum TabMoveError {
+  /// The Tab is not in any Workspace of the Session.
+  #[error("Tab does not exist in the Session")]
+  TabNotFound,
+  /// Tab indices start at 1.
+  #[error("tab index must be at least 1, not {0}")]
+  NotPositive(i64),
+  /// The index is above the largest index in use.
+  #[error("tab index {index} is outside 1..={max}")]
+  OutOfRange { index: i64, max: usize },
+}
+
+/// Outcome of moving focus back to the previously focused item.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum LastOutcome<Id> {
+  /// The previous item is now focused.
+  Switched(Id),
+  /// No other item has been focused since the current one became active.
+  NoPrevious,
+  /// The previous item no longer exists, so focus is unchanged.
+  PreviousRemoved,
+}
+
 /// A grouping of Tabs with a working directory and active Tab.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Workspace {
   id: WorkspaceId,
   working_directory: PathBuf,
   explicit_name: Option<String>,
+  /// Tab identifiers in ascending index order.
   tabs: Vec<TabId>,
+  /// Stored one-based index of each Tab; unique within the Workspace.
+  indices: HashMap<TabId, usize>,
   active_tab: Option<TabId>,
+  /// Tab focused before the current one; may refer to a removed Tab.
+  previous_tab: Option<TabId>,
 }
 
 /// A collection of Workspaces with one active Workspace.
@@ -94,6 +136,8 @@ pub struct Session {
   name: SessionName,
   workspaces: Vec<Workspace>,
   active_workspace: Option<WorkspaceId>,
+  /// Workspace focused before the current one; may refer to a removed Workspace.
+  previous_workspace: Option<WorkspaceId>,
 }
 
 impl Session {
@@ -111,6 +155,7 @@ impl Session {
       name,
       workspaces: vec![initial_workspace],
       active_workspace: Some(active_workspace),
+      previous_workspace: None,
     })
   }
 
@@ -172,7 +217,7 @@ impl Session {
     {
       return Err(SessionError::DuplicateWorkspace);
     }
-    self.active_workspace = Some(workspace.id);
+    self.set_active_workspace(workspace.id);
     self.workspaces.push(workspace);
     Ok(())
   }
@@ -189,8 +234,46 @@ impl Session {
     {
       return false;
     }
-    self.active_workspace = Some(workspace_id);
+    self.set_active_workspace(workspace_id);
     true
+  }
+
+  /// Returns the previously focused Workspace, if it is still in this Session.
+  pub fn previous_workspace_id(&self) -> Option<WorkspaceId> {
+    self.previous_workspace.filter(|workspace_id| {
+      self
+        .workspaces
+        .iter()
+        .any(|workspace| workspace.id == *workspace_id)
+    })
+  }
+
+  /// Makes the previously focused Workspace active.
+  ///
+  /// Swaps the current and previous Workspace, so repeated calls toggle between them.
+  pub fn last_workspace(&mut self) -> LastOutcome<WorkspaceId> {
+    let Some(previous) = self.previous_workspace else {
+      return LastOutcome::NoPrevious;
+    };
+    if !self
+      .workspaces
+      .iter()
+      .any(|workspace| workspace.id == previous)
+    {
+      return LastOutcome::PreviousRemoved;
+    }
+    self.set_active_workspace(previous);
+    LastOutcome::Switched(previous)
+  }
+
+  /// Changes the active Workspace and records the old one as previous.
+  fn set_active_workspace(&mut self, next: WorkspaceId) {
+    let previous = self.active_workspace.replace(next);
+    if let Some(previous) = previous
+      && previous != next
+    {
+      self.previous_workspace = Some(previous);
+    }
   }
 
   /// Selects a Tab in the active Workspace.
@@ -228,6 +311,24 @@ impl Session {
       .is_some_and(|workspace| workspace.add_tab(tab_id))
   }
 
+  /// Moves a Tab to another index within the Workspace that contains it.
+  ///
+  /// # Errors
+  ///
+  /// Returns [`TabMoveError`] if no Workspace contains the Tab or the index is invalid.
+  pub fn move_tab(
+    &mut self,
+    tab_id: TabId,
+    index: i64,
+  ) -> Result<Vec<TabIndexChange>, TabMoveError> {
+    self
+      .workspaces
+      .iter_mut()
+      .find(|workspace| workspace.tabs.contains(&tab_id))
+      .ok_or(TabMoveError::TabNotFound)?
+      .move_tab(tab_id, index)
+  }
+
   /// Closes a Tab and removes its Workspace or Session if that becomes empty.
   pub fn close_tab(&mut self, tab_id: TabId) -> SessionTabCloseOutcome {
     let Some(workspace_index) = self
@@ -253,7 +354,7 @@ impl Session {
     }
     if self.active_workspace == Some(workspace_id) {
       let next_index = workspace_index.min(self.workspaces.len() - 1);
-      self.active_workspace = Some(self.workspaces[next_index].id);
+      self.set_active_workspace(self.workspaces[next_index].id);
     }
     SessionTabCloseOutcome::WorkspaceClosed
   }
@@ -274,7 +375,7 @@ impl Session {
     }
     if self.active_workspace == Some(workspace_id) {
       let next_index = workspace_index.min(self.workspaces.len() - 1);
-      self.active_workspace = Some(self.workspaces[next_index].id);
+      self.set_active_workspace(self.workspaces[next_index].id);
     }
     SessionTabCloseOutcome::WorkspaceClosed
   }
@@ -290,7 +391,9 @@ impl Workspace {
       working_directory,
       explicit_name: explicit_name.filter(|name| !name.is_empty()),
       tabs: Vec::new(),
+      indices: HashMap::new(),
       active_tab: None,
+      previous_tab: None,
     }
   }
 
@@ -313,14 +416,98 @@ impl Workspace {
     self.explicit_name = name.filter(|name| !name.is_empty());
   }
 
-  /// Adds and selects a Tab unless its identifier is already present.
+  /// Adds and selects a Tab at the smallest unused positive index unless its identifier is already present.
   pub fn add_tab(&mut self, tab_id: TabId) -> bool {
-    if self.tabs.contains(&tab_id) {
+    if self.indices.contains_key(&tab_id) {
       return false;
     }
+    let mut index = 1;
+    while self.indices.values().any(|held| *held == index) {
+      index += 1;
+    }
+    self.indices.insert(tab_id, index);
     self.tabs.push(tab_id);
-    self.active_tab = Some(tab_id);
+    self.sort_tabs();
+    self.set_active_tab(tab_id);
     true
+  }
+
+  /// Returns the stored one-based index of a Tab in this Workspace.
+  pub fn index_of(&self, tab_id: TabId) -> Option<usize> { self.indices.get(&tab_id).copied() }
+
+  /// Returns the Tab stored at a one-based index, if one exists.
+  pub fn tab_at_index(&self, index: usize) -> Option<TabId> {
+    self
+      .indices
+      .iter()
+      .find_map(|(tab_id, held)| (*held == index).then_some(*tab_id))
+  }
+
+  /// Moves a Tab to a one-based index.
+  ///
+  /// An index held by another Tab swaps the two indices. Returns the changes made,
+  /// which is empty when the Tab already has `index`.
+  ///
+  /// # Errors
+  ///
+  /// Returns [`TabMoveError`] if the Tab is absent, the index is below one, or the
+  /// index is above the largest index in use.
+  pub fn move_tab(
+    &mut self,
+    tab_id: TabId,
+    index: i64,
+  ) -> Result<Vec<TabIndexChange>, TabMoveError> {
+    let current = self
+      .indices
+      .get(&tab_id)
+      .copied()
+      .ok_or(TabMoveError::TabNotFound)?;
+    let target = usize::try_from(index)
+      .ok()
+      .filter(|target| *target >= 1)
+      .ok_or(TabMoveError::NotPositive(index))?;
+    let max = self.indices.values().copied().max().unwrap_or(current);
+    if target > max {
+      return Err(TabMoveError::OutOfRange { index, max });
+    }
+    if target == current {
+      return Ok(Vec::new());
+    }
+
+    let occupant = self
+      .indices
+      .iter()
+      .find_map(|(candidate, held)| (*held == target).then_some(*candidate));
+    let mut changes = vec![TabIndexChange {
+      tab_id,
+      previous_index: current,
+      index: target,
+    }];
+    self.indices.insert(tab_id, target);
+    if let Some(occupant) = occupant {
+      self.indices.insert(occupant, current);
+      changes.push(TabIndexChange {
+        tab_id: occupant,
+        previous_index: target,
+        index: current,
+      });
+    }
+    self.sort_tabs();
+    Ok(changes)
+  }
+
+  /// Keeps `tabs` in ascending index order.
+  fn sort_tabs(&mut self) {
+    let indices = &self.indices;
+    self.tabs.sort_by_key(|tab_id| indices[tab_id]);
+  }
+
+  /// Returns the Tab whose index is nearest to `index`; ties choose the lower index.
+  fn nearest_tab(&self, index: usize) -> Option<TabId> {
+    self.tabs.iter().copied().min_by_key(|tab_id| {
+      let candidate = self.indices[tab_id];
+      (candidate.abs_diff(index), candidate)
+    })
   }
 
   /// Returns the active Tab identifier, if one exists.
@@ -333,17 +520,50 @@ impl Workspace {
     if !self.tabs.contains(&tab_id) || self.active_tab == Some(tab_id) {
       return false;
     }
-    self.active_tab = Some(tab_id);
+    self.set_active_tab(tab_id);
     true
   }
 
-  /// Removes a Tab and selects a remaining Tab when needed.
+  /// Returns the previously focused Tab, if it is still in this Workspace.
+  pub fn previous_tab(&self) -> Option<TabId> {
+    self
+      .previous_tab
+      .filter(|tab_id| self.tabs.contains(tab_id))
+  }
+
+  /// Makes the previously focused Tab active.
+  ///
+  /// Swaps the current and previous Tab, so repeated calls toggle between them.
+  pub fn last_tab(&mut self) -> LastOutcome<TabId> {
+    let Some(previous) = self.previous_tab else {
+      return LastOutcome::NoPrevious;
+    };
+    if !self.tabs.contains(&previous) {
+      return LastOutcome::PreviousRemoved;
+    }
+    self.set_active_tab(previous);
+    LastOutcome::Switched(previous)
+  }
+
+  /// Changes the active Tab and records the old one as previous.
+  fn set_active_tab(&mut self, next: TabId) {
+    let previous = self.active_tab.replace(next);
+    if let Some(previous) = previous
+      && previous != next
+    {
+      self.previous_tab = Some(previous);
+    }
+  }
+
+  /// Removes a Tab and, when it was selected, selects the Tab with the nearest index.
+  ///
+  /// Remaining Tabs keep their indices.
   pub fn close_tab(&mut self, tab_id: TabId) -> TabCloseOutcome {
-    let Some(index) = self.tabs.iter().position(|candidate| *candidate == tab_id) else {
+    let Some(closed_index) = self.indices.remove(&tab_id) else {
       return TabCloseOutcome::NotFound;
     };
     let was_active = self.active_tab == Some(tab_id);
-    self.tabs.remove(index);
+    self.tabs.retain(|candidate| *candidate != tab_id);
     if self.tabs.is_empty() {
       self.active_tab = None;
       return TabCloseOutcome::WorkspaceEmpty;
@@ -352,8 +572,11 @@ impl Workspace {
       return TabCloseOutcome::ActiveTabUnchanged(active_tab);
     }
 
-    let next_active = self.tabs[index.min(self.tabs.len() - 1)];
-    self.active_tab = Some(next_active);
+    let Some(next_active) = self.nearest_tab(closed_index) else {
+      self.active_tab = None;
+      return TabCloseOutcome::WorkspaceEmpty;
+    };
+    self.set_active_tab(next_active);
     TabCloseOutcome::ActiveTabChanged(next_active)
   }
 
@@ -379,11 +602,14 @@ mod tests {
   use std::path::PathBuf;
 
   use super::{
+    LastOutcome,
     Session,
     SessionName,
     SessionTabCloseOutcome,
     TabCloseOutcome,
     TabId,
+    TabIndexChange,
+    TabMoveError,
     Workspace,
     WorkspaceId,
   };
@@ -451,7 +677,7 @@ mod tests {
 
   // Developer approved: do not remove.
   #[test]
-  fn closing_active_tab_selects_the_tab_moved_into_its_position() {
+  fn closing_active_tab_selects_the_lower_index_on_a_tie() {
     let mut workspace = Workspace::new(WorkspaceId::new(4), PathBuf::from("/work"), None);
     let tabs = [TabId::new(20), TabId::new(21), TabId::new(22)];
     for tab in tabs {
@@ -459,8 +685,97 @@ mod tests {
     }
     assert!(workspace.select_tab(tabs[1]));
 
-    assert_eq!(workspace.close_tab(tabs[1]), TabCloseOutcome::ActiveTabChanged(tabs[2]));
-    assert_eq!(workspace.active_tab(), Some(tabs[2]));
+    assert_eq!(workspace.close_tab(tabs[1]), TabCloseOutcome::ActiveTabChanged(tabs[0]));
+    assert_eq!(workspace.active_tab(), Some(tabs[0]));
+  }
+
+  #[test]
+  fn closing_active_tab_selects_the_nearest_index_when_not_tied() {
+    let mut workspace = workspace(13, &[100, 101, 102, 103]);
+
+    assert_eq!(
+      workspace.close_tab(TabId::new(103)),
+      TabCloseOutcome::ActiveTabChanged(TabId::new(102))
+    );
+    assert_eq!(workspace.active_tab(), Some(TabId::new(102)));
+  }
+
+  #[test]
+  fn tab_indices_fill_the_smallest_gap_and_survive_removals() {
+    let mut workspace = Workspace::new(WorkspaceId::new(8), PathBuf::from("/work"), None);
+    let [first, second, third] = [TabId::new(50), TabId::new(51), TabId::new(52)];
+    for tab in [first, second, third] {
+      assert!(workspace.add_tab(tab));
+    }
+    assert_eq!(workspace.close_tab(second), TabCloseOutcome::ActiveTabUnchanged(third));
+
+    assert_eq!(workspace.index_of(first), Some(1));
+    assert_eq!(workspace.index_of(third), Some(3));
+    let fourth = TabId::new(53);
+    assert!(workspace.add_tab(fourth));
+    assert_eq!(workspace.index_of(fourth), Some(2));
+    assert_eq!(workspace.tabs(), &[first, fourth, third]);
+  }
+
+  #[test]
+  fn moving_to_an_occupied_index_swaps_the_two_tabs() {
+    let mut workspace = workspace(9, &[60, 61, 62]);
+
+    assert_eq!(
+      workspace.move_tab(TabId::new(62), 1),
+      Ok(vec![
+        TabIndexChange {
+          tab_id: TabId::new(62),
+          previous_index: 3,
+          index: 1,
+        },
+        TabIndexChange {
+          tab_id: TabId::new(60),
+          previous_index: 1,
+          index: 3,
+        },
+      ])
+    );
+    assert_eq!(workspace.tabs(), &[TabId::new(62), TabId::new(61), TabId::new(60)]);
+  }
+
+  #[test]
+  fn moving_to_an_unused_index_within_range_assigns_it() {
+    let mut workspace = workspace(10, &[70, 71, 72]);
+    assert_eq!(
+      workspace.close_tab(TabId::new(71)),
+      TabCloseOutcome::ActiveTabUnchanged(TabId::new(72))
+    );
+
+    assert_eq!(
+      workspace.move_tab(TabId::new(70), 2),
+      Ok(vec![TabIndexChange {
+        tab_id: TabId::new(70),
+        previous_index: 1,
+        index: 2,
+      }])
+    );
+    assert_eq!(workspace.tabs(), &[TabId::new(70), TabId::new(72)]);
+  }
+
+  #[test]
+  fn moving_rejects_indices_below_one_or_above_the_largest_index() {
+    let mut workspace = workspace(11, &[80, 81]);
+
+    assert_eq!(workspace.move_tab(TabId::new(80), 0), Err(TabMoveError::NotPositive(0)));
+    assert_eq!(workspace.move_tab(TabId::new(80), -1), Err(TabMoveError::NotPositive(-1)));
+    assert_eq!(
+      workspace.move_tab(TabId::new(80), 3),
+      Err(TabMoveError::OutOfRange { index: 3, max: 2 })
+    );
+    assert_eq!(workspace.move_tab(TabId::new(99), 1), Err(TabMoveError::TabNotFound));
+  }
+
+  #[test]
+  fn moving_to_the_current_index_changes_nothing() {
+    let mut workspace = workspace(12, &[90, 91]);
+
+    assert_eq!(workspace.move_tab(TabId::new(91), 2), Ok(Vec::new()));
   }
 
   // Developer approved: do not remove.
@@ -533,5 +848,71 @@ mod tests {
     assert_eq!(session.close_tab(TabId::new(1)), SessionTabCloseOutcome::TabClosed);
     assert_eq!(session.close_tab(TabId::new(2)), SessionTabCloseOutcome::SessionClosed);
     assert_eq!(session.active_workspace_id(), None);
+  }
+
+  #[test]
+  fn last_tab_toggles_between_the_two_most_recently_focused_tabs() {
+    let mut workspace = workspace(1, &[1, 2]);
+
+    assert_eq!(workspace.last_tab(), LastOutcome::Switched(TabId::new(1)));
+    assert_eq!(workspace.active_tab(), Some(TabId::new(1)));
+    assert_eq!(workspace.last_tab(), LastOutcome::Switched(TabId::new(2)));
+    assert_eq!(workspace.active_tab(), Some(TabId::new(2)));
+  }
+
+  #[test]
+  fn last_tab_without_history_changes_nothing() {
+    let mut workspace = workspace(1, &[1]);
+
+    assert_eq!(workspace.last_tab(), LastOutcome::NoPrevious);
+    assert_eq!(workspace.active_tab(), Some(TabId::new(1)));
+  }
+
+  #[test]
+  fn last_tab_reports_removed_previous_and_keeps_focus() {
+    let mut workspace = workspace(1, &[1, 2]);
+    workspace.close_tab(TabId::new(1));
+
+    assert_eq!(workspace.last_tab(), LastOutcome::PreviousRemoved);
+    assert_eq!(workspace.active_tab(), Some(TabId::new(2)));
+  }
+
+  #[test]
+  fn closing_the_active_tab_makes_the_removed_tab_the_previous_one() {
+    let mut workspace = workspace(1, &[1, 2, 3]);
+    assert!(workspace.select_tab(TabId::new(2)));
+    workspace.close_tab(TabId::new(2));
+
+    assert_eq!(workspace.last_tab(), LastOutcome::PreviousRemoved);
+    assert_eq!(workspace.active_tab(), Some(TabId::new(1)));
+  }
+
+  #[test]
+  fn selecting_the_already_active_tab_keeps_previous_history() {
+    let mut workspace = workspace(1, &[1, 2]);
+
+    assert!(!workspace.select_tab(TabId::new(2)));
+    assert_eq!(workspace.last_tab(), LastOutcome::Switched(TabId::new(1)));
+  }
+
+  #[test]
+  fn last_workspace_toggles_and_reports_removed_or_missing_history() {
+    let mut session = Session::try_new(SessionName::new("9"), workspace(1, &[1]))
+      .expect("a workspace with tabs can start a session");
+    assert_eq!(session.last_workspace(), LastOutcome::NoPrevious);
+
+    session
+      .add_workspace(workspace(2, &[2]))
+      .expect("new workspace contains a tab");
+    assert_eq!(session.last_workspace(), LastOutcome::Switched(WorkspaceId::new(1)));
+    assert_eq!(session.active_workspace_id(), Some(WorkspaceId::new(1)));
+    assert_eq!(session.last_workspace(), LastOutcome::Switched(WorkspaceId::new(2)));
+
+    assert_eq!(
+      session.close_workspace(WorkspaceId::new(1)),
+      SessionTabCloseOutcome::WorkspaceClosed
+    );
+    assert_eq!(session.last_workspace(), LastOutcome::PreviousRemoved);
+    assert_eq!(session.active_workspace_id(), Some(WorkspaceId::new(2)));
   }
 }

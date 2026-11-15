@@ -84,6 +84,7 @@ const EMBEDDED_LUA_MODULES: &[(&str, &str)] = &[
   ("zmux.ui.notifications", include_str!("../../lua/ui/notifications.lua")),
   ("zmux.ui.workspace", include_str!("../../lua/ui/workspace.lua")),
   ("zmux.ui.session", include_str!("../../lua/ui/session.lua")),
+  ("zmux.ui.tab", include_str!("../../lua/ui/tab.lua")),
   ("zmux.util", include_str!("../../lua/util.lua")),
 ];
 
@@ -122,6 +123,7 @@ pub struct TabSnapshot {
   pub process: Option<String>,
   pub directory: Option<PathBuf>,
   pub selected: bool,
+  pub previous: bool,
   pub exit_code: Option<u32>,
 }
 
@@ -158,7 +160,7 @@ pub struct AppEvent {
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum RuntimeCommand {
-  OpenSessionPicker,
+  RefreshSessions,
   Redraw,
   Detach,
   KillSession,
@@ -167,11 +169,13 @@ pub enum RuntimeCommand {
     name: Option<String>,
     working_directory: PathBuf,
     workspace_name: Option<String>,
+    callback: Option<u64>,
   },
   StopServer,
   CreateWorkspace {
     working_directory: PathBuf,
     name: Option<String>,
+    callback: Option<u64>,
   },
   UpdateWorkspace {
     id: u64,
@@ -179,19 +183,34 @@ pub enum RuntimeCommand {
     name: Option<String>,
   },
   SelectWorkspace(u64),
+  LastWorkspace,
   CloseWorkspace,
-  NewTab,
+  LastSession,
+  NewTab {
+    name: Option<String>,
+    callback: Option<u64>,
+  },
+  LastTab,
   CloseTab,
   SelectTab(usize),
+  SelectTabById(u64),
+  SwitchSessionById(u64),
   RenameTab {
     id: u64,
-    name: String,
+    name: Option<String>,
+  },
+  MoveTab {
+    id: u64,
+    index: i64,
   },
   RenameSession {
     name: String,
   },
   ReloadConfig,
-  PreAttachServer(HeadlessRequest),
+  PreAttachServer {
+    request: HeadlessRequest,
+    callback: Option<u64>,
+  },
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -524,6 +543,30 @@ struct UiApiContext {
   in_callback: Rc<Cell<bool>>,
 }
 
+/// Lua callbacks waiting for the stable id of a created item. Runtime commands carry
+/// only the token, which keeps the Lua function inside the config runtime.
+#[derive(Default)]
+struct CreatedCallbacks {
+  next_token: Cell<u64>,
+  pending: RefCell<HashMap<u64, Function>>,
+}
+
+impl CreatedCallbacks {
+  /// Stores a callback and returns the token that identifies it.
+  fn register(&self, callback: Function) -> u64 {
+    let token = self.next_token.get().wrapping_add(1);
+    self.next_token.set(token);
+    self.pending.borrow_mut().insert(token, callback);
+    token
+  }
+
+  fn register_optional(&self, callback: Option<Function>) -> Option<u64> {
+    callback.map(|callback| self.register(callback))
+  }
+
+  fn take(&self, token: u64) -> Option<Function> { self.pending.borrow_mut().remove(&token) }
+}
+
 pub struct LuaConfig {
   lua: Lua,
   options: Table,
@@ -537,9 +580,11 @@ pub struct LuaConfig {
   pending_ui_lifecycle: Rc<RefCell<VecDeque<UiLifecycleEvent>>>,
   styles: Rc<RefCell<StyleRegistry>>,
   ui_handles: Table,
+  created_callbacks: Rc<CreatedCallbacks>,
   _ui_leases: Table,
   ui_releases: RefCell<Receiver<UiHandleRelease>>,
   launch: Table,
+  session_names: Rc<RefCell<Vec<String>>>,
 }
 
 impl LuaConfig {
@@ -561,12 +606,13 @@ impl LuaConfig {
     let mut tab_values = Vec::with_capacity(snapshot.tabs.len());
     for tab in &snapshot.tabs {
       let value = self.lua.create_table()?;
-      value.set("id", tab.id)?;
-      value.set("name", tab.name.as_str())?;
+      value.set("id", tab.id.to_string())?;
+      value.set("name", (!tab.name.is_empty()).then_some(tab.name.as_str()))?;
       value.set("index", tab.index)?;
       value.set("process", tab.process.as_deref())?;
       value.set("directory", tab_directory(tab.directory.as_deref()))?;
       value.set("selected", tab.selected)?;
+      value.set("previous", tab.previous)?;
       value.set("exit_code", tab.exit_code)?;
       value.set("running", tab.exit_code.is_none())?;
       tabs.set(tab.index, value.clone())?;
@@ -587,27 +633,29 @@ impl LuaConfig {
       let mut workspace_values = Vec::with_capacity(session.workspaces.len());
       for (index, workspace) in session.workspaces.iter().enumerate() {
         let value = self.lua.create_table()?;
-        value.set("id", workspace.id)?;
+        value.set("id", workspace.id.to_string())?;
         value.set("index", index + 1)?;
         value.set("name", workspace.name.as_str())?;
         value.set("explicit_name", workspace.explicit_name.as_deref())?;
         value.set("working_directory", workspace.working_directory.to_string_lossy().as_ref())?;
         value.set("selected", workspace.id == session.active_workspace_id)?;
+        value.set("previous", Some(workspace.id) == session.previous_workspace_id)?;
         let workspace_tabs = self
           .lua
           .create_table_with_capacity(workspace.tabs.len(), 0)?;
         let mut tab_values = Vec::with_capacity(workspace.tabs.len());
-        for (tab_index, tab) in workspace.tabs.iter().enumerate() {
+        for tab in workspace.tabs.iter() {
           let tab_value = self.lua.create_table()?;
-          tab_value.set("id", tab.id)?;
-          tab_value.set("name", tab.name.as_str())?;
-          tab_value.set("index", tab_index + 1)?;
+          tab_value.set("id", tab.id.to_string())?;
+          tab_value.set("name", (!tab.name.is_empty()).then_some(tab.name.as_str()))?;
+          tab_value.set("index", tab.index)?;
           tab_value.set("process", tab.process.as_deref())?;
           tab_value.set("directory", tab_directory(tab.directory.as_deref()))?;
           tab_value.set("selected", tab.id == workspace.active_tab_id)?;
+          tab_value.set("previous", Some(tab.id) == workspace.previous_tab_id)?;
           tab_value.set("exit_code", tab.exit_code)?;
           tab_value.set("running", tab.exit_code.is_none())?;
-          workspace_tabs.set(tab_index + 1, tab_value.clone())?;
+          workspace_tabs.set(tab.index, tab_value.clone())?;
           tab_values.push(tab_value);
         }
         let active_workspace_tab = workspace
@@ -626,9 +674,10 @@ impl LuaConfig {
         .position(|workspace| workspace.id == session.active_workspace_id)
         .and_then(|active| workspace_values.get(active).cloned());
       let session_value = self.lua.create_table()?;
-      session_value.set("id", session.id)?;
+      session_value.set("id", session.id.to_string())?;
       session_value.set("number", session.number.clone())?;
-      session_value.set("active_workspace_id", session.active_workspace_id)?;
+      session_value.set("name", session.number.clone())?;
+      session_value.set("active_workspace_id", session.active_workspace_id.to_string())?;
       session_value.set("workspaces", workspaces.clone())?;
       session_value.set("active_workspace", active_workspace.clone())?;
       self.globals.set("workspaces", workspaces)?;
@@ -895,6 +944,14 @@ impl LuaConfig {
     })
   }
 
+  /// Runs the callback registered for a created item with its stable id.
+  pub fn invoke_created_callback(&self, token: u64, id: &str) -> LuaResult<Vec<RuntimeCommand>> {
+    let Some(callback) = self.created_callbacks.take(token) else {
+      return Ok(Vec::new());
+    };
+    self.invoke_callback(&callback, id.to_owned())
+  }
+
   pub fn invoke_event_handler(
     &self,
     callback: &LuaCallback,
@@ -922,11 +979,19 @@ impl LuaConfig {
   }
 
   pub fn notify_error(&self, message: &str) -> LuaResult<Vec<RuntimeCommand>> {
+    self.notify(message, "err")
+  }
+
+  pub fn notify_warning(&self, message: &str) -> LuaResult<Vec<RuntimeCommand>> {
+    self.notify(message, "warn")
+  }
+
+  fn notify(&self, message: &str, level: &str) -> LuaResult<Vec<RuntimeCommand>> {
     let command: Table = self.lua.globals().get("cmd")?;
     let ui: Table = command.get("ui")?;
     let notify: Function = ui.get("notify")?;
     let options = self.lua.create_table()?;
-    options.set("level", "err")?;
+    options.set("level", level)?;
     self.invoke_callback(&notify, (message, options))
   }
 
@@ -986,38 +1051,23 @@ impl LuaConfig {
     Ok(self.commands.borrow_mut().drain(..).collect())
   }
 
-  pub fn open_picker(
-    &self,
-    items: &[String],
-    callback: Function,
-  ) -> LuaResult<Vec<RuntimeCommand>> {
+  /// Replaces the Session names that `cmd.session.list()` returns.
+  pub fn set_session_names(&self, names: &[String]) {
+    *self.session_names.borrow_mut() = names.to_vec();
+  }
+
+  /// Opens the Lua Session picker. Without a callback, the Lua default focuses
+  /// the chosen Session.
+  pub fn open_session_picker(&self, callback: Option<Function>) -> LuaResult<Vec<RuntimeCommand>> {
     let command: Table = self.lua.globals().get("cmd")?;
     let ui: Table = command.get("ui")?;
-    let pick: Table = ui.get("pick")?;
-    let picker: Function = pick.get("item")?;
-    let values = self
-      .lua
-      .create_sequence_from(items.iter().map(String::as_str))?;
-    self.invoke_callback(&picker, (values, callback))
+    let session_pick: Function = ui.get("session_pick")?;
+    self.invoke_callback(&session_pick, (callback,))
   }
 
-  pub fn start_session_picker(&self, items: &[String]) -> LuaResult<Vec<RuntimeCommand>> {
-    let callback = self.lua.create_function(|lua, selected: Option<String>| {
-      if let Some(selected) = selected {
-        let command: Table = lua.globals().get("cmd")?;
-        let session: Table = command.get("session")?;
-        let focus: Function = session.get("focus")?;
-        focus.call::<()>(selected)?;
-      }
-      Ok(())
-    })?;
-    self.open_picker(items, callback)
-  }
-
-  pub fn start_string_picker(
-    &self,
-    items: &[String],
-  ) -> LuaResult<(StringPickerCompletion, Vec<RuntimeCommand>)> {
+  /// Opens the Session picker and records the chosen name, or nil on Escape,
+  /// so the caller can await it.
+  pub fn start_session_picker(&self) -> LuaResult<(StringPickerCompletion, Vec<RuntimeCommand>)> {
     let completed = Rc::new(Cell::new(false));
     let selected = Rc::new(RefCell::new(None));
     let completed_callback = Rc::clone(&completed);
@@ -1027,7 +1077,7 @@ impl LuaConfig {
       completed_callback.set(true);
       Ok(())
     })?;
-    let commands = self.open_picker(items, callback)?;
+    let commands = self.open_session_picker(Some(callback))?;
     Ok((
       StringPickerCompletion {
         completed,
@@ -1074,11 +1124,11 @@ impl LuaConfig {
     let value = self.lua.create_table()?;
     value.set("name", canonical_event_name(&event.name).unwrap_or(&event.name))?;
     value.set("session_number", event.session_number.clone())?;
-    value.set("session_id", event.session_id)?;
-    value.set("workspace_id", event.workspace_id)?;
+    value.set("session_id", event.session_id.map(|id| id.to_string()))?;
+    value.set("workspace_id", event.workspace_id.map(|id| id.to_string()))?;
     value.set("workspace_index", event.workspace_index)?;
-    value.set("previous_workspace_id", event.previous_workspace_id)?;
-    value.set("tab_id", event.tab_id)?;
+    value.set("previous_workspace_id", event.previous_workspace_id.map(|id| id.to_string()))?;
+    value.set("tab_id", event.tab_id.map(|id| id.to_string()))?;
     value.set("index", event.index)?;
     value.set("previous_index", event.previous_index)?;
     value.set("process", event.process.clone())?;
@@ -1574,6 +1624,8 @@ fn load_config_with_source_path(
   let lua = Lua::new();
   let keymap = Rc::new(RefCell::new(KeyMap::default()));
   let snapshot = Rc::new(RefCell::new(AppSnapshot::default()));
+  let session_names = Rc::new(RefCell::new(Vec::<String>::new()));
+  let created_callbacks = Rc::new(CreatedCallbacks::default());
   let subscriptions = Rc::new(RefCell::new(EventSubscriptions::default()));
   let commands = Rc::new(RefCell::new(VecDeque::<RuntimeCommand>::new()));
   let in_event_callback = Rc::new(Cell::new(false));
@@ -1689,7 +1741,14 @@ fn load_config_with_source_path(
   cmd.set("fs", fs.clone())?;
   cmd.set("pre_attach", pre_attach.clone())?;
   register_fs_api(&lua, &fs)?;
-  register_pre_attach_api(&lua, &pre_attach, &launch, &commands, &in_event_callback)?;
+  register_pre_attach_api(
+    &lua,
+    &pre_attach,
+    &launch,
+    &commands,
+    &in_event_callback,
+    &created_callbacks,
+  )?;
   let ui_api = UiApiContext {
     tree: Rc::clone(&ui_tree),
     handles: ui_handles.clone(),
@@ -1726,15 +1785,17 @@ fn load_config_with_source_path(
     let commands = Rc::clone(&commands);
     let in_event_callback = Rc::clone(&in_event_callback);
     let launch = launch.clone();
+    let created_callbacks = Rc::clone(&created_callbacks);
     session.set(
       "create",
       lua.create_function(move |lua, values: Variadic<Value>| {
         ensure_command_context(&in_event_callback)?;
-        if values.len() > 2 {
+        if values.len() > 3 {
           return Err(mlua::Error::external(
-            "cmd.session.create accepts a name and an options table",
+            "cmd.session.create accepts a name, an options table, and a callback",
           ));
         }
+        let callback = created_callbacks.register_optional(optional_callback(values.get(2))?);
         let name = optional_lua_string(values.first(), "Session name")?;
         let options = match values.get(1) {
           None | Some(Value::Nil) => None,
@@ -1767,6 +1828,7 @@ fn load_config_with_source_path(
             name,
             working_directory,
             workspace_name,
+            callback,
           });
         Ok(())
       })?,
@@ -1785,9 +1847,18 @@ fn load_config_with_source_path(
     &session,
     &commands,
     &in_event_callback,
-    "switch",
-    RuntimeCommand::OpenSessionPicker,
+    "refresh",
+    RuntimeCommand::RefreshSessions,
   )?;
+  {
+    let session_names = Rc::clone(&session_names);
+    session.set(
+      "list",
+      lua.create_function(move |lua, ()| {
+        lua.create_sequence_from(session_names.borrow().iter().map(String::as_str))
+      })?,
+    )?;
+  }
   {
     let commands = Rc::clone(&commands);
     let in_event_callback = Rc::clone(&in_event_callback);
@@ -1807,21 +1878,39 @@ fn load_config_with_source_path(
     let in_event_callback = Rc::clone(&in_event_callback);
     session.set(
       "focus",
-      lua.create_function(move |_, name: String| {
+      lua.create_function(move |_, options: Table| {
         ensure_command_context(&in_event_callback)?;
-        commands
-          .borrow_mut()
-          .push_back(RuntimeCommand::SwitchSession(name));
+        let id: Option<String> = options.get("id")?;
+        let name: Option<String> = options.get("name")?;
+        let command = match (id, name) {
+          (Some(id), None) => RuntimeCommand::SwitchSessionById(parse_runtime_id(&id)?),
+          (None, Some(name)) => RuntimeCommand::SwitchSession(name),
+          _ => {
+            return Err(mlua::Error::external(
+              "cmd.session.focus requires exactly one of id or name",
+            ));
+          }
+        };
+        commands.borrow_mut().push_back(command);
         Ok(())
       })?,
     )?;
   }
+  register_command(
+    &lua,
+    &session,
+    &commands,
+    &in_event_callback,
+    "last",
+    RuntimeCommand::LastSession,
+  )?;
   {
     let commands = Rc::clone(&commands);
     let in_event_callback = Rc::clone(&in_event_callback);
+    let created_callbacks = Rc::clone(&created_callbacks);
     workspace.set(
       "create",
-      lua.create_function(move |_, options: Table| {
+      lua.create_function(move |_, (options, callback): (Table, Option<Function>)| {
         ensure_command_context(&in_event_callback)?;
         let working_directory = options
           .get::<Option<String>>("working_directory")?
@@ -1834,6 +1923,7 @@ fn load_config_with_source_path(
           .push_back(RuntimeCommand::CreateWorkspace {
             working_directory: working_directory.into(),
             name,
+            callback: created_callbacks.register_optional(callback),
           });
         Ok(())
       })?,
@@ -1844,8 +1934,9 @@ fn load_config_with_source_path(
     let in_event_callback = Rc::clone(&in_event_callback);
     workspace.set(
       "update",
-      lua.create_function(move |_, (id, options): (u64, Table)| {
+      lua.create_function(move |_, (id, options): (String, Table)| {
         ensure_command_context(&in_event_callback)?;
+        let id = parse_runtime_id(&id)?;
         let working_directory = options
           .get::<Option<String>>("working_directory")?
           .ok_or_else(|| mlua::Error::external("Workspace update requires 'working_directory'"))?;
@@ -1869,13 +1960,23 @@ fn load_config_with_source_path(
     "remove",
     RuntimeCommand::CloseWorkspace,
   )?;
+  register_command(
+    &lua,
+    &workspace,
+    &commands,
+    &in_event_callback,
+    "last",
+    RuntimeCommand::LastWorkspace,
+  )?;
   {
     let commands = Rc::clone(&commands);
     let in_event_callback = Rc::clone(&in_event_callback);
     workspace.set(
       "focus",
-      lua.create_function(move |_, id: u64| {
+      lua.create_function(move |_, options: Table| {
         ensure_command_context(&in_event_callback)?;
+        let id: String = options.get("id")?;
+        let id = parse_runtime_id(&id)?;
         commands
           .borrow_mut()
           .push_back(RuntimeCommand::SelectWorkspace(id));
@@ -1883,15 +1984,36 @@ fn load_config_with_source_path(
       })?,
     )?;
   }
-  register_command(&lua, &tab, &commands, &in_event_callback, "create", RuntimeCommand::NewTab)?;
+  {
+    let commands = Rc::clone(&commands);
+    let in_event_callback = Rc::clone(&in_event_callback);
+    let created_callbacks = Rc::clone(&created_callbacks);
+    tab.set(
+      "create",
+      lua.create_function(move |_, (options, callback): (Option<Table>, Option<Function>)| {
+        ensure_command_context(&in_event_callback)?;
+        let name = options
+          .map(|options| options.get::<Option<String>>("name"))
+          .transpose()?
+          .flatten();
+        commands.borrow_mut().push_back(RuntimeCommand::NewTab {
+          name,
+          callback: created_callbacks.register_optional(callback),
+        });
+        Ok(())
+      })?,
+    )?;
+  }
   register_command(&lua, &tab, &commands, &in_event_callback, "remove", RuntimeCommand::CloseTab)?;
+  register_command(&lua, &tab, &commands, &in_event_callback, "last", RuntimeCommand::LastTab)?;
   {
     let commands = Rc::clone(&commands);
     let in_event_callback = Rc::clone(&in_event_callback);
     tab.set(
       "rename",
-      lua.create_function(move |_, (id, name): (u64, String)| {
+      lua.create_function(move |_, (id, name): (String, Option<String>)| {
         ensure_command_context(&in_event_callback)?;
+        let id = parse_runtime_id(&id)?;
         commands
           .borrow_mut()
           .push_back(RuntimeCommand::RenameTab { id, name });
@@ -1904,14 +2026,34 @@ fn load_config_with_source_path(
     let in_event_callback = Rc::clone(&in_event_callback);
     tab.set(
       "focus",
-      lua.create_function(move |_, index: usize| {
-        if index == 0 {
-          return Err(mlua::Error::external("tab indexes are one-based"));
-        }
+      lua.create_function(move |_, options: Table| {
         ensure_command_context(&in_event_callback)?;
+        let id: Option<String> = options.get("id")?;
+        let index: Option<usize> = options.get("index")?;
+        let command = match (id, index) {
+          (Some(id), None) => RuntimeCommand::SelectTabById(parse_runtime_id(&id)?),
+          (None, Some(0)) => return Err(mlua::Error::external("tab indexes are one-based")),
+          (None, Some(index)) => RuntimeCommand::SelectTab(index),
+          _ => {
+            return Err(mlua::Error::external("cmd.tab.focus requires exactly one of id or index"));
+          }
+        };
+        commands.borrow_mut().push_back(command);
+        Ok(())
+      })?,
+    )?;
+  }
+  {
+    let commands = Rc::clone(&commands);
+    let in_event_callback = Rc::clone(&in_event_callback);
+    tab.set(
+      "move",
+      lua.create_function(move |_, (id, index): (String, i64)| {
+        ensure_command_context(&in_event_callback)?;
+        let id = parse_runtime_id(&id)?;
         commands
           .borrow_mut()
-          .push_back(RuntimeCommand::SelectTab(index));
+          .push_back(RuntimeCommand::MoveTab { id, index });
         Ok(())
       })?,
     )?;
@@ -1996,9 +2138,11 @@ fn load_config_with_source_path(
       pending_ui_lifecycle,
       styles,
       ui_handles,
+      created_callbacks,
       _ui_leases: ui_leases,
       ui_releases: RefCell::new(ui_releases),
       launch,
+      session_names,
     },
   })
 }
@@ -2049,6 +2193,7 @@ fn register_pre_attach_api(
   launch: &Table,
   commands: &Rc<RefCell<VecDeque<RuntimeCommand>>>,
   in_callback: &Rc<Cell<bool>>,
+  created_callbacks: &Rc<CreatedCallbacks>,
 ) -> LuaResult<()> {
   let session = lua.create_table()?;
   let workspace = lua.create_table()?;
@@ -2096,18 +2241,26 @@ fn register_pre_attach_api(
     let launch = launch.clone();
     let commands = Rc::clone(commands);
     let in_callback = Rc::clone(in_callback);
+    let created_callbacks = Rc::clone(created_callbacks);
     workspace.set(
       "create",
-      lua.create_function(move |_, (directory, name): (String, Option<String>)| {
-        let session_id = launch
-          .get::<Option<String>>("session")?
-          .ok_or_else(|| mlua::Error::external("PreAttach requires a resolved Session target"))?;
-        queue_pre_attach_request(&commands, &in_callback, HeadlessRequest::WorkspaceCreate {
-          session_id: Some(session_id),
-          name,
-          working_directory: PathBuf::from(directory),
-        })
-      })?,
+      lua.create_function(
+        move |_, (directory, name, callback): (String, Option<String>, Option<Function>)| {
+          let session_id = launch
+            .get::<Option<String>>("session")?
+            .ok_or_else(|| mlua::Error::external("PreAttach requires a resolved Session target"))?;
+          queue_pre_attach_create(
+            &commands,
+            &in_callback,
+            HeadlessRequest::WorkspaceCreate {
+              session_id: Some(session_id),
+              name,
+              working_directory: PathBuf::from(directory),
+            },
+            created_callbacks.register_optional(callback),
+          )
+        },
+      )?,
     )?;
   }
   {
@@ -2151,14 +2304,22 @@ fn register_pre_attach_api(
   {
     let commands = Rc::clone(commands);
     let in_callback = Rc::clone(in_callback);
+    let created_callbacks = Rc::clone(created_callbacks);
     tab.set(
       "create",
-      lua.create_function(move |_, (workspace_id, name): (String, Option<String>)| {
-        queue_pre_attach_request(&commands, &in_callback, HeadlessRequest::TabCreate {
-          workspace_id: Some(workspace_id),
-          name,
-        })
-      })?,
+      lua.create_function(
+        move |_, (workspace_id, name, callback): (String, Option<String>, Option<Function>)| {
+          queue_pre_attach_create(
+            &commands,
+            &in_callback,
+            HeadlessRequest::TabCreate {
+              workspace_id: Some(workspace_id),
+              name,
+            },
+            created_callbacks.register_optional(callback),
+          )
+        },
+      )?,
     )?;
   }
   {
@@ -2166,7 +2327,7 @@ fn register_pre_attach_api(
     let in_callback = Rc::clone(in_callback);
     tab.set(
       "rename",
-      lua.create_function(move |_, (id, name): (String, String)| {
+      lua.create_function(move |_, (id, name): (String, Option<String>)| {
         queue_pre_attach_request(&commands, &in_callback, HeadlessRequest::TabRename {
           id: Some(id),
           name,
@@ -2194,11 +2355,28 @@ fn queue_pre_attach_request(
   in_callback: &Cell<bool>,
   request: HeadlessRequest,
 ) -> LuaResult<()> {
+  queue_pre_attach_create(commands, in_callback, request, None)
+}
+
+fn queue_pre_attach_create(
+  commands: &RefCell<VecDeque<RuntimeCommand>>,
+  in_callback: &Cell<bool>,
+  request: HeadlessRequest,
+  callback: Option<u64>,
+) -> LuaResult<()> {
   ensure_command_context(in_callback)?;
   commands
     .borrow_mut()
-    .push_back(RuntimeCommand::PreAttachServer(request));
+    .push_back(RuntimeCommand::PreAttachServer { request, callback });
   Ok(())
+}
+
+fn optional_callback(value: Option<&Value>) -> LuaResult<Option<Function>> {
+  match value {
+    None | Some(Value::Nil) => Ok(None),
+    Some(Value::Function(function)) => Ok(Some(function.clone())),
+    Some(_) => Err(mlua::Error::external("callback must be a function")),
+  }
 }
 
 fn register_style_api(
@@ -3227,6 +3405,7 @@ fn canonical_event_name(name: &str) -> Option<&'static str> {
     "LeaderModeChanged" => "LeaderModeChanged",
     "TerminalInfoChanged" => "TerminalInfoChanged",
     "TabRenamed" => "TabRenamed",
+    "TabIndexChanged" => "TabIndexChanged",
     "SessionRenamed" => "SessionRenamed",
     "ProcessExited" => "ProcessExited",
     "TerminalResized" => "TerminalResized",
@@ -3246,9 +3425,12 @@ fn event_scope_mask(name: &str) -> u8 {
   match name {
     "SessionChanged" | "SessionClosed" | "WorkspaceCreated" => SESSION_SCOPE,
     "WorkspaceChanged" | "WorkspaceClosed" | "TabCreated" => SESSION_SCOPE | WORKSPACE_SCOPE,
-    "TabSelected" | "TabClosed" | "TabRenamed" | "TerminalInfoChanged" | "ProcessExited" => {
-      SESSION_SCOPE | WORKSPACE_SCOPE | TAB_SCOPE
-    }
+    "TabSelected"
+    | "TabClosed"
+    | "TabRenamed"
+    | "TabIndexChanged"
+    | "TerminalInfoChanged"
+    | "ProcessExited" => SESSION_SCOPE | WORKSPACE_SCOPE | TAB_SCOPE,
     "SessionRenamed" => SESSION_SCOPE,
     _ => 0,
   }
@@ -3286,6 +3468,20 @@ fn parse_event_names(value: Value) -> LuaResult<Vec<&'static str>> {
   Ok(canonical)
 }
 
+/// Parses a runtime identifier that Lua passed back as a decimal string.
+fn parse_runtime_id(id: &str) -> LuaResult<u64> {
+  id.parse()
+    .map_err(|_| mlua::Error::external(format!("'{id}' is not a valid identifier")))
+}
+
+/// Reads an optional event scope identifier, which Lua passes as a decimal string.
+fn optional_scope_id(options: &Table, key: &str, invalid: &str) -> LuaResult<Option<u64>> {
+  options
+    .get::<Option<String>>(key)?
+    .map(|id| id.parse().map_err(|_| mlua::Error::external(invalid)))
+    .transpose()
+}
+
 /// Parses a subscription's options table into its `await` flag and scope.
 ///
 /// `await` is only accepted when `allow_await` is set; UI node callbacks never
@@ -3311,15 +3507,18 @@ fn parse_event_options(options: Option<Table>, allow_await: bool) -> LuaResult<(
     }
   }
   let await_completion = options.get::<Option<bool>>("await")?.unwrap_or(false);
-  if matches!(options.get::<Value>("session")?, Value::String(_)) {
-    return Err(mlua::Error::external(
-      "event option 'session' must be a Session id from g.session.id, not a name",
-    ));
-  }
   let scope = EventScope {
-    session: options.get::<Option<u64>>("session")?,
-    workspace: options.get::<Option<u64>>("workspace")?,
-    tab: options.get::<Option<u64>>("tab")?,
+    session: optional_scope_id(
+      &options,
+      "session",
+      "event option 'session' must be a Session id from g.session.id, not a name",
+    )?,
+    workspace: optional_scope_id(
+      &options,
+      "workspace",
+      "event option 'workspace' must be a Workspace id",
+    )?,
+    tab: optional_scope_id(&options, "tab", "event option 'tab' must be a Tab id")?,
   };
   Ok((await_completion, scope))
 }
@@ -4121,15 +4320,17 @@ mod tests {
           process: Some("shell-one".to_owned()),
           directory: None,
           selected: false,
+          previous: false,
           exit_code: None,
         },
         TabSnapshot {
           id: 20,
-          name: "2".to_owned(),
+          name: String::new(),
           index: 2,
           process: Some("shell-two".to_owned()),
           directory: None,
           selected: true,
+          previous: false,
           exit_code: None,
         },
       ],
@@ -4182,7 +4383,10 @@ mod tests {
           ..AppEvent::default()
         })
         .expect("run PreAttach handler"),
-      vec![RuntimeCommand::NewTab]
+      vec![RuntimeCommand::NewTab {
+        name: None,
+        callback: None,
+      }]
     );
     let launch = config.lua.launch_state().expect("launch state");
     assert_eq!(launch.session_name.as_deref(), Some("alpha"));
@@ -4208,7 +4412,7 @@ mod tests {
         cmd.event.on("PreAttach", function()
           cmd.pre_attach.session.rename("renamed")
           cmd.pre_attach.workspace.create("/work/second", "second")
-          cmd.pre_attach.tab.create("renamed:second", "shell")
+          cmd.pre_attach.tab.create("7", "shell")
         end)
       "#,
       &[],
@@ -4231,19 +4435,28 @@ mod tests {
       })
       .expect("queue server mutations");
     assert_eq!(commands, vec![
-      RuntimeCommand::PreAttachServer(HeadlessRequest::SessionRename {
-        id: Some("project".to_owned()),
-        name: "renamed".to_owned(),
-      }),
-      RuntimeCommand::PreAttachServer(HeadlessRequest::WorkspaceCreate {
-        session_id: Some("renamed".to_owned()),
-        name: Some("second".to_owned()),
-        working_directory: "/work/second".into(),
-      }),
-      RuntimeCommand::PreAttachServer(HeadlessRequest::TabCreate {
-        workspace_id: Some("renamed:second".to_owned()),
-        name: Some("shell".to_owned()),
-      }),
+      RuntimeCommand::PreAttachServer {
+        request: HeadlessRequest::SessionRename {
+          id: Some("project".to_owned()),
+          name: "renamed".to_owned(),
+        },
+        callback: None,
+      },
+      RuntimeCommand::PreAttachServer {
+        request: HeadlessRequest::WorkspaceCreate {
+          session_id: Some("renamed".to_owned()),
+          name: Some("second".to_owned()),
+          working_directory: "/work/second".into(),
+        },
+        callback: None,
+      },
+      RuntimeCommand::PreAttachServer {
+        request: HeadlessRequest::TabCreate {
+          workspace_id: Some("7".to_owned()),
+          name: Some("shell".to_owned()),
+        },
+        callback: None,
+      },
     ]);
   }
 
@@ -4311,17 +4524,21 @@ mod tests {
           working_directory: PathBuf::from("/work"),
           tabs: tab_ids
             .iter()
-            .map(|&id| zmux::protocol::TabSnapshot {
+            .enumerate()
+            .map(|(position, &id)| zmux::protocol::TabSnapshot {
               id,
               name: id.to_string(),
+              index: position + 1,
               process: None,
               directory: None,
               exit_code: None,
             })
             .collect(),
           active_tab_id: tab_ids[0],
+          previous_tab_id: None,
         }],
         active_workspace_id: 1,
+        previous_workspace_id: None,
       }),
       ..AppSnapshot::default()
     }
@@ -4375,6 +4592,47 @@ mod tests {
       config
         .lua
         .matching_event_handlers(&tab_event("TerminalInfoChanged", 2))
+        .len(),
+      1
+    );
+  }
+
+  #[test]
+  fn runtime_ids_beyond_lua_number_precision_cross_the_boundary_as_strings() {
+    // Above 2^53, LuaJIT numbers cannot represent every integer exactly.
+    const LARGE_TAB_ID: u64 = 5_436_976_637_327_441_920;
+    let config = load_config(
+      r#"
+        cmd.event.on("ClientLoaded", function()
+          assert(type(g.session.id) == "string")
+          assert(g.active_workspace.tabs[1].id == "5436976637327441920")
+          assert(g.session.name == "main")
+          cmd.event.on("TabSelected", function() end, { tab = g.active_workspace.tabs[1].id })
+          cmd.tab.rename(g.active_workspace.tabs[1].id, "build")
+        end)
+      "#,
+    )
+    .expect("config that uses string runtime identifiers");
+    config
+      .lua
+      .sync_state(&snapshot_with_tabs(&[LARGE_TAB_ID]))
+      .expect("sync snapshot");
+    let callback = config.lua.event_handlers("ClientLoaded").remove(0);
+    let commands = config
+      .lua
+      .invoke_event_handler(&callback, &AppEvent {
+        name: "ClientLoaded".to_owned(),
+        ..AppEvent::default()
+      })
+      .expect("run string identifier callback");
+    assert_eq!(commands, vec![RuntimeCommand::RenameTab {
+      id: LARGE_TAB_ID,
+      name: Some("build".to_owned()),
+    }]);
+    assert_eq!(
+      config
+        .lua
+        .matching_event_handlers(&tab_event("TabSelected", LARGE_TAB_ID))
         .len(),
       1
     );
@@ -4476,6 +4734,82 @@ mod tests {
   }
 
   #[test]
+  fn cmd_tab_focus_warns_when_the_index_is_not_in_use() {
+    use ratatui::{
+      buffer::Buffer,
+      layout::Rect,
+    };
+
+    let config = load_config(
+      r#"
+        cmd.event.on("ClientLoaded", function()
+          cmd.tab.focus({ index = 3 })
+          cmd.tab.focus({ index = 1 })
+        end)
+      "#,
+    )
+    .expect("config that focuses tabs");
+    let mut snapshot = snapshot_with_tabs(&[1]);
+    snapshot.tabs = vec![TabSnapshot {
+      id: 1,
+      name: "1".to_owned(),
+      index: 1,
+      process: None,
+      directory: None,
+      selected: true,
+      previous: false,
+      exit_code: None,
+    }];
+    config.lua.sync_state(&snapshot).expect("sync snapshot");
+    let callback = config.lua.event_handlers("ClientLoaded").remove(0);
+    let commands = config
+      .lua
+      .invoke_event_handler(&callback, &AppEvent {
+        name: "ClientLoaded".to_owned(),
+        ..AppEvent::default()
+      })
+      .expect("run focus callback");
+    let selections: Vec<_> = commands
+      .into_iter()
+      .filter(|command| matches!(command, RuntimeCommand::SelectTab(_)))
+      .collect();
+    assert_eq!(selections, vec![RuntimeCommand::SelectTab(1)]);
+
+    let area = Rect::new(0, 0, 120, 20);
+    let mut buffer = Buffer::empty(area);
+    config.lua.render_ui_elements(area, &mut buffer);
+    let rendered: String = buffer.content.iter().map(|cell| cell.symbol()).collect();
+    assert!(rendered.contains("Tab 3 does not exist"));
+  }
+
+  #[test]
+  fn cmd_tab_move_queues_a_move_and_tab_index_changed_is_scopable_by_tab() {
+    let config = load_config(
+      r#"
+        cmd.event.on("ClientLoaded", function()
+          cmd.event.on("TabIndexChanged", function() end, { tab = 1 })
+          cmd.tab.move(1, 2)
+        end)
+      "#,
+    )
+    .expect("config that moves a tab");
+    config
+      .lua
+      .sync_state(&snapshot_with_tabs(&[1]))
+      .expect("sync snapshot");
+    let callback = config.lua.event_handlers("ClientLoaded").remove(0);
+    let commands = config
+      .lua
+      .invoke_event_handler(&callback, &AppEvent {
+        name: "ClientLoaded".to_owned(),
+        ..AppEvent::default()
+      })
+      .expect("run move callback");
+    assert_eq!(commands, vec![RuntimeCommand::MoveTab { id: 1, index: 2 }]);
+    assert_eq!(config.lua.event_handlers("TabIndexChanged").len(), 1);
+  }
+
+  #[test]
   fn cmd_tab_rename_queues_a_rename_and_tab_renamed_is_scopable_by_tab() {
     let config = load_config(
       r#"
@@ -4500,7 +4834,7 @@ mod tests {
       .expect("run rename callback");
     assert_eq!(commands, vec![RuntimeCommand::RenameTab {
       id: 1,
-      name: "build".to_owned(),
+      name: Some("build".to_owned()),
     }]);
     assert_eq!(config.lua.event_handlers("TabRenamed").len(), 1);
     assert!(load_config("cmd.event.on('TabRenamed', function() end, { session = 1 })").is_err());
@@ -4628,6 +4962,7 @@ mod tests {
       process: Some("nvim".to_owned()),
       directory: Some(PathBuf::from("/work/zmux")),
       selected: true,
+      previous: false,
       exit_code: None,
     }];
     snapshot.active_tab = Some(0);
@@ -5177,7 +5512,7 @@ mod tests {
   }
 
   #[test]
-  fn built_in_session_switch_uses_the_overloadable_item_picker() {
+  fn built_in_session_picker_uses_the_overloadable_item_picker() {
     let config = load_config(
       r#"
         picker_called = false
@@ -5188,10 +5523,13 @@ mod tests {
       "#,
     )
     .expect("custom picker config");
+    config
+      .lua
+      .set_session_names(&["one".to_owned(), "two".to_owned()]);
     assert_eq!(
       config
         .lua
-        .start_session_picker(&["one".to_owned(), "two".to_owned()])
+        .open_session_picker(None)
         .expect("invoke custom Session picker"),
       vec![RuntimeCommand::SwitchSession("two".to_owned())]
     );
@@ -5206,6 +5544,70 @@ mod tests {
   }
 
   #[test]
+  fn session_list_returns_the_names_supplied_by_the_client() {
+    let config = load_config("").expect("empty config");
+    config
+      .lua
+      .set_session_names(&["work".to_owned(), "personal".to_owned()]);
+    assert_eq!(
+      config
+        .lua
+        .lua
+        .load("return table.concat(cmd.session.list(), ',')")
+        .eval::<String>()
+        .expect("list Sessions"),
+      "work,personal"
+    );
+  }
+
+  #[test]
+  fn lua_marks_the_previous_tab_and_workspace() {
+    let config = load_config("").expect("empty config");
+    let mut snapshot = snapshot_with_tabs(&[1, 2]);
+    let session = snapshot.session.as_mut().expect("session snapshot");
+    session.workspaces[0].active_tab_id = 1;
+    session.workspaces[0].previous_tab_id = Some(2);
+    snapshot.tabs = [1, 2]
+      .into_iter()
+      .enumerate()
+      .map(|(position, id)| TabSnapshot {
+        id,
+        name: id.to_string(),
+        index: position + 1,
+        process: None,
+        directory: None,
+        selected: id == 1,
+        previous: id == 2,
+        exit_code: None,
+      })
+      .collect();
+    config.lua.sync_state(&snapshot).expect("sync snapshot");
+
+    let tabs: Table = config.lua.globals.get("tabs").expect("tabs");
+    let previous: bool = tabs
+      .get::<Table>(2)
+      .expect("tab 2")
+      .get("previous")
+      .expect("flag");
+    assert!(previous);
+    let current: bool = tabs
+      .get::<Table>(1)
+      .expect("tab 1")
+      .get("previous")
+      .expect("flag");
+    assert!(!current);
+    let workspace: Table = config
+      .lua
+      .globals
+      .get("active_workspace")
+      .expect("workspace");
+    let workspace_tabs: Table = workspace.get("tabs").expect("workspace tabs");
+    let tab_two: Table = workspace_tabs.get(2).expect("workspace tab 2");
+    assert!(tab_two.get::<bool>("previous").expect("flag"));
+    assert!(!workspace.get::<bool>("previous").expect("workspace flag"));
+  }
+
+  #[test]
   fn lua_receives_server_authoritative_session_and_workspace_state() {
     let config = load_config(
             "cmd.event.on('TabSelected', function()\n  assert(g.session.number == '9')\n  assert(g.active_workspace.name == 'project')\n  assert(g.active_workspace.tabs[1].selected)\n  assert(g.active_workspace.tabs[1].name == '2')\n  cmd.tab.next()\n  cmd.workspace.next()\nend)",
@@ -5216,6 +5618,7 @@ mod tests {
       id: 1,
       number: "9".to_owned(),
       active_workspace_id: 4,
+      previous_workspace_id: None,
       workspaces: vec![
         zmux::protocol::WorkspaceSnapshot {
           id: 4,
@@ -5225,11 +5628,13 @@ mod tests {
           tabs: vec![zmux::protocol::TabSnapshot {
             id: 20,
             name: "2".to_owned(),
+            index: 1,
             process: Some("shell-two".to_owned()),
             directory: None,
             exit_code: None,
           }],
           active_tab_id: 20,
+          previous_tab_id: None,
         },
         zmux::protocol::WorkspaceSnapshot {
           id: 8,
@@ -5239,11 +5644,13 @@ mod tests {
           tabs: vec![zmux::protocol::TabSnapshot {
             id: 30,
             name: "1".to_owned(),
+            index: 1,
             process: Some("shell-one".to_owned()),
             directory: None,
             exit_code: None,
           }],
           active_tab_id: 30,
+          previous_tab_id: None,
         },
       ],
     });
@@ -5275,16 +5682,19 @@ mod tests {
       tabs: vec![zmux::protocol::TabSnapshot {
         id: tab_id,
         name: "1".to_owned(),
+        index: 1,
         process: Some("shell".to_owned()),
         directory: None,
         exit_code: None,
       }],
       active_tab_id: tab_id,
+      previous_tab_id: None,
     };
     state.session = Some(zmux::protocol::SessionSnapshot {
       id: 1,
       number: "9".to_owned(),
       active_workspace_id: 4,
+      previous_workspace_id: None,
       workspaces: vec![workspace(4, "first", 40), workspace(8, "last", 80)],
     });
     config.lua.sync_state(&state).expect("sync Session state");
@@ -5345,6 +5755,7 @@ mod tests {
       id: 1,
       number: "project".to_owned(),
       active_workspace_id: 42,
+      previous_workspace_id: None,
       workspaces: vec![zmux::protocol::WorkspaceSnapshot {
         id: 42,
         name: "frontend".to_owned(),
@@ -5352,6 +5763,7 @@ mod tests {
         working_directory: "/work/frontend".into(),
         tabs: Vec::new(),
         active_tab_id: 0,
+        previous_tab_id: None,
       }],
     });
     config
@@ -5404,6 +5816,7 @@ mod tests {
       id: 1,
       number: "project".to_owned(),
       active_workspace_id: 42,
+      previous_workspace_id: None,
       workspaces: vec![zmux::protocol::WorkspaceSnapshot {
         id: 42,
         name: "project".to_owned(),
@@ -5411,6 +5824,7 @@ mod tests {
         working_directory: directory.clone(),
         tabs: Vec::new(),
         active_tab_id: 0,
+        previous_tab_id: None,
       }],
     });
     config
@@ -5483,6 +5897,7 @@ mod tests {
       id: 1,
       number: "project".to_owned(),
       active_workspace_id: 42,
+      previous_workspace_id: None,
       workspaces: vec![zmux::protocol::WorkspaceSnapshot {
         id: 42,
         name: "frontend".to_owned(),
@@ -5490,6 +5905,7 @@ mod tests {
         working_directory: "/work/frontend".into(),
         tabs: Vec::new(),
         active_tab_id: 0,
+        previous_tab_id: None,
       }],
     });
     config
@@ -5536,6 +5952,7 @@ mod tests {
       id: 1,
       number: "project".to_owned(),
       active_workspace_id: 42,
+      previous_workspace_id: None,
       workspaces: vec![zmux::protocol::WorkspaceSnapshot {
         id: 42,
         name: "frontend".to_owned(),
@@ -5543,6 +5960,7 @@ mod tests {
         working_directory: "/work/frontend".into(),
         tabs: Vec::new(),
         active_tab_id: 0,
+        previous_tab_id: None,
       }],
     });
     config
@@ -5599,6 +6017,7 @@ mod tests {
       id: 1,
       number: "project".to_owned(),
       active_workspace_id: 42,
+      previous_workspace_id: None,
       workspaces: vec![zmux::protocol::WorkspaceSnapshot {
         id: 42,
         name: "project".to_owned(),
@@ -5606,6 +6025,7 @@ mod tests {
         working_directory: directory.clone(),
         tabs: Vec::new(),
         active_tab_id: 0,
+        previous_tab_id: None,
       }],
     });
     config
@@ -5651,6 +6071,7 @@ mod tests {
       id: 1,
       number: "project".to_owned(),
       active_workspace_id: 42,
+      previous_workspace_id: None,
       workspaces: vec![zmux::protocol::WorkspaceSnapshot {
         id: 42,
         name: "frontend".to_owned(),
@@ -5658,6 +6079,7 @@ mod tests {
         working_directory: "/work/frontend".into(),
         tabs: Vec::new(),
         active_tab_id: 0,
+        previous_tab_id: None,
       }],
     });
     config
@@ -5700,6 +6122,7 @@ mod tests {
       id: 1,
       number: "project".to_owned(),
       active_workspace_id: 42,
+      previous_workspace_id: None,
       workspaces: vec![zmux::protocol::WorkspaceSnapshot {
         id: 42,
         name: "frontend".to_owned(),
@@ -5707,6 +6130,7 @@ mod tests {
         working_directory: "/work/frontend".into(),
         tabs: Vec::new(),
         active_tab_id: 0,
+        previous_tab_id: None,
       }],
     });
     config
@@ -5728,6 +6152,7 @@ mod tests {
       RuntimeCommand::CreateWorkspace {
         working_directory: "/work/frontend".into(),
         name: None,
+        callback: None,
       },
       RuntimeCommand::Redraw,
     ]);
@@ -5763,6 +6188,7 @@ mod tests {
       vec![RuntimeCommand::CreateWorkspace {
         working_directory: "/work/new".into(),
         name: None,
+        callback: None,
       }]
     );
 
@@ -5802,6 +6228,7 @@ mod tests {
       id: 1,
       number: "project".to_owned(),
       active_workspace_id: 4,
+      previous_workspace_id: None,
       workspaces: vec![zmux::protocol::WorkspaceSnapshot {
         id: 4,
         name: "project".to_owned(),
@@ -5810,11 +6237,13 @@ mod tests {
         tabs: vec![zmux::protocol::TabSnapshot {
           id: 10,
           name: "1".to_owned(),
+          index: 1,
           process: Some("shell".to_owned()),
           directory: None,
           exit_code: None,
         }],
         active_tab_id: 10,
+        previous_tab_id: None,
       }],
     });
     config
@@ -5835,6 +6264,7 @@ mod tests {
         name: Some("review".to_owned()),
         working_directory: "/work/review".into(),
         workspace_name: Some("main".to_owned()),
+        callback: None,
       }]
     );
 
@@ -5851,6 +6281,7 @@ mod tests {
         name: None,
         working_directory: "/work/project".into(),
         workspace_name: None,
+        callback: None,
       }]
     );
   }

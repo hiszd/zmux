@@ -301,21 +301,25 @@ fn run_pre_attach_ui(
   let mut deferred = Vec::new();
   let mut dispatcher =
     KeyDispatcher::new(config.prefix_key, config.sequence_timeout, config.keymap.clone());
-  let mut needs_session_picker = false;
   draw_pre_attach_ui(terminal, config)?;
 
-  for handler in config.lua.event_handlers("PreAttach") {
+  let handlers = config.lua.event_handlers("PreAttach");
+  if !handlers.is_empty() {
+    let names: Vec<_> = list_sessions(endpoint, config)?
+      .into_iter()
+      .map(|session| session.number)
+      .collect();
+    config.lua.set_session_names(&names);
+  }
+  for handler in handlers {
     let commands = config.lua.invoke_event_handler(&handler, &UiEvent {
       name: "PreAttach".to_owned(),
       ..UiEvent::default()
     })?;
     for command in commands {
       match command {
-        RuntimeCommand::OpenSessionPicker if handler.await_completion => {
-          needs_session_picker = true;
-        }
-        RuntimeCommand::PreAttachServer(request) => {
-          run_pre_attach_server_request(endpoint, config, request)?;
+        RuntimeCommand::PreAttachServer { request, callback } => {
+          run_pre_attach_server_request(endpoint, config, request, callback, &mut deferred)?;
         }
         RuntimeCommand::Redraw => {}
         command => deferred.push(command),
@@ -330,10 +334,6 @@ fn run_pre_attach_ui(
         &mut deferred,
         || !config.lua.focused_ui_captures_input(),
       )?;
-    }
-    if needs_session_picker {
-      pick_session_before_attach(endpoint, terminal, config, &mut dispatcher, &mut deferred)?;
-      needs_session_picker = false;
     }
   }
 
@@ -360,7 +360,8 @@ fn pick_session_before_attach(
   if names.is_empty() {
     return Ok(());
   }
-  let (completion, commands) = config.lua.start_string_picker(&names)?;
+  config.lua.set_session_names(&names);
+  let (completion, commands) = config.lua.start_session_picker()?;
   process_pre_attach_commands(endpoint, config, commands, deferred)?;
   run_pre_attach_input_until(endpoint, terminal, config, dispatcher, deferred, || {
     completion.is_complete()
@@ -471,8 +472,8 @@ fn process_pre_attach_commands(
 ) -> Result<(), Box<dyn std::error::Error>> {
   for command in commands {
     match command {
-      RuntimeCommand::PreAttachServer(request) => {
-        run_pre_attach_server_request(endpoint, config, request)?;
+      RuntimeCommand::PreAttachServer { request, callback } => {
+        run_pre_attach_server_request(endpoint, config, request, callback, deferred)?;
       }
       RuntimeCommand::Redraw => {}
       command => deferred.push(command),
@@ -481,10 +482,23 @@ fn process_pre_attach_commands(
   Ok(())
 }
 
+fn resolve_session_id(
+  endpoint: &Endpoint,
+  name: &str,
+) -> Result<String, Box<dyn std::error::Error>> {
+  crate::headless::list_sessions(endpoint)?
+    .into_iter()
+    .find(|session| session.name == name)
+    .map(|session| session.id)
+    .ok_or_else(|| format!("Session {name} does not exist").into())
+}
+
 fn run_pre_attach_server_request(
   endpoint: &Endpoint,
   config: &lua::AppConfig,
   request: zmux::protocol::HeadlessRequest,
+  callback: Option<u64>,
+  deferred: &mut Vec<RuntimeCommand>,
 ) -> Result<(), Box<dyn std::error::Error>> {
   let launch = config.lua.launch_state()?;
   let updated_session = match &request {
@@ -499,6 +513,32 @@ fn run_pre_attach_server_request(
       Some(None)
     }
     _ => None,
+  };
+  // Pre-attach Session targets are names from the launch state, but headless requests
+  // address Sessions by stable id.
+  let request = match request {
+    zmux::protocol::HeadlessRequest::SessionRename {
+      id: Some(name),
+      name: new_name,
+    } => zmux::protocol::HeadlessRequest::SessionRename {
+      id: Some(resolve_session_id(endpoint, &name)?),
+      name: new_name,
+    },
+    zmux::protocol::HeadlessRequest::SessionRemove { id: Some(name) } => {
+      zmux::protocol::HeadlessRequest::SessionRemove {
+        id: Some(resolve_session_id(endpoint, &name)?),
+      }
+    }
+    zmux::protocol::HeadlessRequest::WorkspaceCreate {
+      session_id: Some(name),
+      name: workspace_name,
+      working_directory,
+    } => zmux::protocol::HeadlessRequest::WorkspaceCreate {
+      session_id: Some(resolve_session_id(endpoint, &name)?),
+      name: workspace_name,
+      working_directory,
+    },
+    other => other,
   };
   let mut stream = transport::connect(endpoint)?;
   write_frame(
@@ -518,6 +558,16 @@ fn run_pre_attach_server_request(
     } => {
       if let Some(session) = updated_session {
         config.lua.set_launch_session(session.as_deref())?;
+      }
+      Ok(())
+    }
+    ServerMessage::HeadlessReply {
+      id: 1,
+      result: Ok(zmux::protocol::HeadlessResult::Created(created)),
+    } => {
+      if let Some(token) = callback {
+        let commands = config.lua.invoke_created_callback(token, &created)?;
+        process_pre_attach_commands(endpoint, config, commands, deferred)?;
       }
       Ok(())
     }
@@ -689,6 +739,10 @@ struct ClientSession {
   which_key_scroll: usize,
   which_key_options: crate::lua::WhichKeyOptions,
   pending_shutdown: Option<(KeyCode, Vec<RuntimeCommand>)>,
+  /// Session focused before the current one, by stable identifier; may be stale.
+  previous_session_id: Option<u64>,
+  /// Lua callback tokens keyed by the request whose created-item id they await.
+  created_callbacks: HashMap<u64, u64>,
 }
 
 impl ClientSession {
@@ -709,6 +763,8 @@ impl ClientSession {
       which_key_scroll: 0,
       which_key_options: crate::lua::WhichKeyOptions::default(),
       pending_shutdown: None,
+      previous_session_id: None,
+      created_callbacks: HashMap::new(),
     }
   }
 
@@ -799,16 +855,19 @@ impl ClientSession {
     let tabs: Vec<TabSnapshot> = self
       .active_workspace()
       .into_iter()
-      .flat_map(|workspace| workspace.tabs.iter().enumerate())
-      .map(|(index, tab)| {
+      .flat_map(|workspace| workspace.tabs.iter())
+      .map(|tab| {
         let exit_code = self.terminals.get(&tab.id).and_then(|view| view.exit_code);
         TabSnapshot {
           id: tab.id,
           name: tab.name.clone(),
-          index: index + 1,
+          index: tab.index,
           process: tab.process.clone(),
           directory: tab.directory.clone(),
           selected: self.active_tab().is_some_and(|active| active.id == tab.id),
+          previous: self
+            .active_workspace()
+            .is_some_and(|workspace| workspace.previous_tab_id == Some(tab.id)),
           exit_code,
         }
       })
@@ -854,6 +913,10 @@ struct Effects {
   inputs: Vec<(u64, Vec<u8>)>,
   /// Recoverable errors that must be shown to the Client user.
   recoverable_errors: Vec<String>,
+  /// Non-error outcomes that must be shown to the Client user as warnings.
+  warnings: Vec<String>,
+  /// Created-item ids awaiting their Lua callback tokens.
+  created: Vec<(u64, String)>,
 }
 
 impl Effects {
@@ -868,6 +931,8 @@ impl Effects {
     self
       .recoverable_errors
       .append(&mut other.recoverable_errors);
+    self.warnings.append(&mut other.warnings);
+    self.created.append(&mut other.created);
   }
 }
 
@@ -973,7 +1038,7 @@ fn initial_session_events(session: &SessionSnapshot, created: bool) -> Vec<UiEve
       workspace_index,
       ..UiEvent::default()
     });
-    for (index, tab) in active_workspace.tabs.iter().enumerate() {
+    for tab in active_workspace.tabs.iter() {
       events.push(UiEvent {
         name: "TabCreated".to_owned(),
         session_number: Some(session.number.clone()),
@@ -981,7 +1046,7 @@ fn initial_session_events(session: &SessionSnapshot, created: bool) -> Vec<UiEve
         workspace_id: Some(active_workspace.id),
         workspace_index,
         tab_id: Some(tab.id),
-        index: Some(index + 1),
+        index: Some(tab.index),
         ..UiEvent::default()
       });
     }
@@ -994,11 +1059,10 @@ fn initial_session_events(session: &SessionSnapshot, created: bool) -> Vec<UiEve
     workspace_index,
     ..UiEvent::default()
   });
-  if let Some((index, tab)) = active_workspace
+  if let Some(tab) = active_workspace
     .tabs
     .iter()
-    .enumerate()
-    .find(|(_, tab)| tab.id == active_workspace.active_tab_id)
+    .find(|tab| tab.id == active_workspace.active_tab_id)
   {
     events.push(UiEvent {
       name: "TabSelected".to_owned(),
@@ -1007,7 +1071,7 @@ fn initial_session_events(session: &SessionSnapshot, created: bool) -> Vec<UiEve
       workspace_id: Some(active_workspace.id),
       workspace_index,
       tab_id: Some(tab.id),
-      index: Some(index + 1),
+      index: Some(tab.index),
       ..UiEvent::default()
     });
   }
@@ -1350,7 +1414,8 @@ fn run_event_loop(
         }
         let mut effects = handle_server_message(message, &mut session);
         if let Some(session_names) = session_names {
-          let commands = config.lua.start_session_picker(&session_names)?;
+          config.lua.set_session_names(&session_names);
+          let commands = config.lua.open_session_picker(None)?;
           let picker_effects = execute_runtime_commands(commands, &mut ClientContext {
             session: &mut session,
             outer_size: &mut outer_size,
@@ -1370,6 +1435,7 @@ fn run_event_loop(
         if !effects.events.is_empty()
           || !effects.commands.is_empty()
           || !effects.recoverable_errors.is_empty()
+          || !effects.warnings.is_empty()
         {
           effects = dispatch_ui_events(effects, &mut ClientContext {
             session: &mut session,
@@ -1680,6 +1746,9 @@ fn handle_server_message(message: ServerMessage, session: &mut ClientSession) ->
       terminals,
     } => {
       let mut events = diff_session_state(&session.snapshot, &snapshot);
+      if snapshot.id != session.snapshot.id {
+        session.previous_session_id = Some(session.snapshot.id);
+      }
       session.set_snapshot(snapshot, terminals);
       if session.set_last_error(None) {
         events.push(last_error_changed_event());
@@ -1722,9 +1791,18 @@ fn handle_server_message(message: ServerMessage, session: &mut ClientSession) ->
         ..Effects::default()
       }
     }
+    ServerMessage::Created { id, created } => {
+      let mut effects = Effects::default();
+      if let Some(token) = session.created_callbacks.remove(&id) {
+        effects.created.push((token, created));
+      }
+      effects
+    }
     ServerMessage::Reply {
-      result: Err(error), ..
+      id,
+      result: Err(error),
     } => {
+      session.created_callbacks.remove(&id);
       let mut effects = Effects {
         redraw: true,
         ..Effects::default()
@@ -1737,7 +1815,8 @@ fn handle_server_message(message: ServerMessage, session: &mut ClientSession) ->
         .push(format!("Application error: {error}"));
       effects
     }
-    ServerMessage::Reply { result: Ok(()), .. } => {
+    ServerMessage::Reply { id, result: Ok(()) } => {
+      session.created_callbacks.remove(&id);
       let mut effects = Effects {
         redraw: true,
         ..Effects::default()
@@ -1747,6 +1826,11 @@ fn handle_server_message(message: ServerMessage, session: &mut ClientSession) ->
       }
       effects
     }
+    ServerMessage::Warning { message } => Effects {
+      redraw: true,
+      warnings: vec![message],
+      ..Effects::default()
+    },
     ServerMessage::SessionList { .. } => Effects::default(),
     ServerMessage::SessionClosed => Effects {
       quit: true,
@@ -1825,7 +1909,7 @@ fn diff_session_state(old: &SessionSnapshot, new: &SessionSnapshot) -> Vec<UiEve
   }
 
   for (workspace_index, workspace) in new.workspaces.iter().enumerate() {
-    for (tab_index, tab) in workspace.tabs.iter().enumerate() {
+    for tab in workspace.tabs.iter() {
       let previous = old
         .workspaces
         .iter()
@@ -1839,7 +1923,7 @@ fn diff_session_state(old: &SessionSnapshot, new: &SessionSnapshot) -> Vec<UiEve
           workspace_id: Some(workspace.id),
           workspace_index: Some(workspace_index + 1),
           tab_id: Some(tab.id),
-          index: Some(tab_index + 1),
+          index: Some(tab.index),
           ..UiEvent::default()
         });
       }
@@ -1864,7 +1948,7 @@ fn diff_session_state(old: &SessionSnapshot, new: &SessionSnapshot) -> Vec<UiEve
             workspace_id: Some(workspace.id),
             workspace_index: Some(workspace_index + 1),
             tab_id: Some(tab.id),
-            index: Some(tab_index + 1),
+            index: Some(tab.index),
             tab_name: Some(tab.name.clone()),
             ..UiEvent::default()
           });
@@ -1877,7 +1961,7 @@ fn diff_session_state(old: &SessionSnapshot, new: &SessionSnapshot) -> Vec<UiEve
             workspace_id: Some(workspace.id),
             workspace_index: Some(workspace_index + 1),
             tab_id: Some(tab.id),
-            index: Some(tab_index + 1),
+            index: Some(tab.index),
             exit_code: tab.exit_code,
             ..UiEvent::default()
           });
@@ -1886,7 +1970,7 @@ fn diff_session_state(old: &SessionSnapshot, new: &SessionSnapshot) -> Vec<UiEve
     }
   }
   for (workspace_index, workspace) in old.workspaces.iter().enumerate() {
-    for (tab_index, tab) in workspace.tabs.iter().enumerate() {
+    for tab in workspace.tabs.iter() {
       if !new
         .workspaces
         .iter()
@@ -1900,7 +1984,33 @@ fn diff_session_state(old: &SessionSnapshot, new: &SessionSnapshot) -> Vec<UiEve
           workspace_id: Some(workspace.id),
           workspace_index: Some(workspace_index + 1),
           tab_id: Some(tab.id),
-          index: Some(tab_index + 1),
+          index: Some(tab.index),
+          ..UiEvent::default()
+        });
+      }
+    }
+  }
+
+  for (workspace_index, workspace) in new.workspaces.iter().enumerate() {
+    for tab in workspace.tabs.iter() {
+      let previous_index = old
+        .workspaces
+        .iter()
+        .flat_map(|workspace| workspace.tabs.iter())
+        .find(|previous| previous.id == tab.id)
+        .map(|previous| previous.index);
+      if let Some(previous_index) = previous_index
+        && previous_index != tab.index
+      {
+        events.push(UiEvent {
+          name: "TabIndexChanged".to_owned(),
+          session_number: Some(new.number.clone()),
+          session_id: Some(new.id),
+          workspace_id: Some(workspace.id),
+          workspace_index: Some(workspace_index + 1),
+          tab_id: Some(tab.id),
+          index: Some(tab.index),
+          previous_index: Some(previous_index),
           ..UiEvent::default()
         });
       }
@@ -1947,8 +2057,8 @@ fn diff_session_state(old: &SessionSnapshot, new: &SessionSnapshot) -> Vec<UiEve
       workspace
         .tabs
         .iter()
-        .position(|tab| Some(tab.id) == current_tab)
-        .map(|index| index + 1)
+        .find(|tab| Some(tab.id) == current_tab)
+        .map(|tab| tab.index)
     });
     let previous_index = old
       .workspaces
@@ -1958,8 +2068,8 @@ fn diff_session_state(old: &SessionSnapshot, new: &SessionSnapshot) -> Vec<UiEve
         workspace
           .tabs
           .iter()
-          .position(|tab| Some(tab.id) == previous_tab)
-          .map(|index| index + 1)
+          .find(|tab| Some(tab.id) == previous_tab)
+          .map(|tab| tab.index)
       });
     events.push(UiEvent {
       name: "TabSelected".to_owned(),
@@ -1984,9 +2094,34 @@ fn report_recoverable_error(
 }
 
 fn report_recoverable_message(context: &mut ClientContext<'_>, message: &str) -> Effects {
-  let error = std::io::Error::other(message.to_owned());
-  context.trace.error("client.recoverable_error", &error);
-  let commands = match context.lua.notify_error(message) {
+  report_notification(context, message, NotificationLevel::Error)
+}
+
+fn report_warning_message(context: &mut ClientContext<'_>, message: &str) -> Effects {
+  report_notification(context, message, NotificationLevel::Warning)
+}
+
+/// Severity passed to the Lua `cmd.ui.notify` callback.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum NotificationLevel {
+  Error,
+  Warning,
+}
+
+fn report_notification(
+  context: &mut ClientContext<'_>,
+  message: &str,
+  level: NotificationLevel,
+) -> Effects {
+  if level == NotificationLevel::Error {
+    let error = std::io::Error::other(message.to_owned());
+    context.trace.error("client.recoverable_error", &error);
+  }
+  let notified = match level {
+    NotificationLevel::Error => context.lua.notify_error(message),
+    NotificationLevel::Warning => context.lua.notify_warning(message),
+  };
+  let commands = match notified {
     Ok(commands) => commands,
     Err(error) => {
       context.trace.error("lua.error_notification", &error);
@@ -2336,6 +2471,17 @@ fn send_tracked_request(
   effects: &mut Effects,
   request: ClientRequest,
 ) -> Result<(), Box<dyn std::error::Error>> {
+  send_tracked_request_with_callback(context, effects, request, None)
+}
+
+/// Sends a tracked request and, when a callback token is given, remembers it so the
+/// created-item id from the Server can be delivered to that callback.
+fn send_tracked_request_with_callback(
+  context: &mut ClientContext<'_>,
+  effects: &mut Effects,
+  request: ClientRequest,
+  callback: Option<u64>,
+) -> Result<(), Box<dyn std::error::Error>> {
   let request_label = match &request {
     ClientRequest::SelectTab(_) => "select-tab",
     _ => "other",
@@ -2345,6 +2491,9 @@ fn send_tracked_request(
     .trace
     .mark(&format!("client-request-queued id={id} type={request_label}"));
   effects.awaited_requests.push(id);
+  if let Some(token) = callback {
+    context.session.created_callbacks.insert(id, token);
+  }
   Ok(())
 }
 
@@ -2361,9 +2510,19 @@ fn dispatch_ui_events(
   let mut effects = effects;
   let commands = std::mem::take(&mut effects.commands);
   effects.merge(execute_runtime_commands(commands, context)?);
+  for (token, created) in std::mem::take(&mut effects.created) {
+    match context.lua.invoke_created_callback(token, &created) {
+      Ok(commands) => effects.merge(execute_runtime_commands(commands, context)?),
+      Err(error) => effects.merge(report_recoverable_message(context, &error.to_string())),
+    }
+  }
   let errors = std::mem::take(&mut effects.recoverable_errors);
   for error in errors {
     effects.merge(report_recoverable_message(context, &error));
+  }
+  let warnings = std::mem::take(&mut effects.warnings);
+  for warning in warnings {
+    effects.merge(report_warning_message(context, &warning));
   }
   let mut pending: VecDeque<_> = effects.events.drain(..).collect();
   let mut dispatched = 0;
@@ -2493,16 +2652,22 @@ fn execute_runtime_commands(
         context.trace.mark("ui-redraw-requested");
         effects.redraw = true;
       }
-      RuntimeCommand::OpenSessionPicker => {
+      RuntimeCommand::RefreshSessions => {
         send_tracked_request(context, &mut effects, ClientRequest::ListSessions)?;
       }
       RuntimeCommand::CreateWorkspace {
         working_directory,
         name,
-      } => send_tracked_request(context, &mut effects, ClientRequest::CreateWorkspace {
-        working_directory,
-        name,
-      })?,
+        callback,
+      } => send_tracked_request_with_callback(
+        context,
+        &mut effects,
+        ClientRequest::CreateWorkspace {
+          working_directory,
+          name,
+        },
+        callback,
+      )?,
       RuntimeCommand::UpdateWorkspace {
         id,
         working_directory,
@@ -2515,6 +2680,17 @@ fn execute_runtime_commands(
       RuntimeCommand::SelectWorkspace(id) => {
         send_tracked_request(context, &mut effects, ClientRequest::SelectWorkspace(id))?;
       }
+      RuntimeCommand::LastWorkspace => {
+        send_tracked_request(context, &mut effects, ClientRequest::LastWorkspace)?;
+      }
+      RuntimeCommand::LastSession => match context.session.previous_session_id {
+        Some(session_id) => {
+          send_tracked_request(context, &mut effects, ClientRequest::SwitchLastSession {
+            session_id,
+          })?
+        }
+        None => effects.warnings.push("No previous Session".to_owned()),
+      },
       RuntimeCommand::CloseWorkspace => {
         send_tracked_request(context, &mut effects, ClientRequest::CloseWorkspace)?;
       }
@@ -2532,30 +2708,53 @@ fn execute_runtime_commands(
         name,
         working_directory,
         workspace_name,
-      } => send_tracked_request(context, &mut effects, ClientRequest::CreateSession {
-        name,
-        working_directory,
-        workspace_name,
-      })?,
+        callback,
+      } => send_tracked_request_with_callback(
+        context,
+        &mut effects,
+        ClientRequest::CreateSession {
+          name,
+          working_directory,
+          workspace_name,
+        },
+        callback,
+      )?,
+      RuntimeCommand::SwitchSessionById(id) => {
+        send_tracked_request(context, &mut effects, ClientRequest::SwitchSessionById(id))?
+      }
       RuntimeCommand::StopServer => {
         send_tracked_request(context, &mut effects, ClientRequest::StopServer)?;
         effects.quit = true;
       }
-      RuntimeCommand::NewTab => send_tracked_request(context, &mut effects, ClientRequest::NewTab)?,
+      RuntimeCommand::NewTab { name, callback } => send_tracked_request_with_callback(
+        context,
+        &mut effects,
+        ClientRequest::NewTab { name },
+        callback,
+      )?,
+      RuntimeCommand::LastTab => {
+        send_tracked_request(context, &mut effects, ClientRequest::LastTab)?
+      }
       RuntimeCommand::CloseTab => {
         send_tracked_request(context, &mut effects, ClientRequest::CloseTab)?
       }
       RuntimeCommand::SelectTab(index) => {
         send_tracked_request(context, &mut effects, ClientRequest::SelectTab(index))?
       }
+      RuntimeCommand::SelectTabById(id) => {
+        send_tracked_request(context, &mut effects, ClientRequest::SelectTabById(id))?
+      }
       RuntimeCommand::RenameTab { id, name } => {
         send_tracked_request(context, &mut effects, ClientRequest::RenameTab { id, name })?
+      }
+      RuntimeCommand::MoveTab { id, index } => {
+        send_tracked_request(context, &mut effects, ClientRequest::MoveTab { id, index })?
       }
       RuntimeCommand::RenameSession { name } => {
         send_tracked_request(context, &mut effects, ClientRequest::RenameSession { name })?
       }
       RuntimeCommand::ReloadConfig => context.lua.request_config_reload(),
-      RuntimeCommand::PreAttachServer(_) => {
+      RuntimeCommand::PreAttachServer { .. } => {
         return Err("PreAttach server commands cannot run after Client attachment".into());
       }
     }
@@ -2698,8 +2897,10 @@ mod tests {
         working_directory: std::path::PathBuf::from("/work"),
         tabs: Vec::new(),
         active_tab_id: 0,
+        previous_tab_id: None,
       }],
       active_workspace_id: 7,
+      previous_workspace_id: None,
     };
 
     let created_names: Vec<String> = initial_session_events(&snapshot, true)
@@ -2730,8 +2931,10 @@ mod tests {
         working_directory: std::path::PathBuf::from("/work"),
         tabs: Vec::new(),
         active_tab_id: 0,
+        previous_tab_id: None,
       }],
       active_workspace_id: workspace_id,
+      previous_workspace_id: None,
     };
 
     let session_changed = diff_session_state(&snapshot("1", 7), &snapshot("2", 8));
@@ -2764,13 +2967,16 @@ mod tests {
         tabs: vec![zmux::protocol::TabSnapshot {
           id: 3,
           name: name.to_owned(),
+          index: 1,
           process: None,
           directory: None,
           exit_code: None,
         }],
         active_tab_id: 3,
+        previous_tab_id: None,
       }],
       active_workspace_id: 1,
+      previous_workspace_id: None,
     };
 
     let events = diff_session_state(&snapshot("1"), &snapshot("build"));
@@ -2799,13 +3005,16 @@ mod tests {
         tabs: vec![zmux::protocol::TabSnapshot {
           id: 3,
           name: "1".to_owned(),
+          index: 1,
           process: process.map(str::to_owned),
           directory: directory.map(std::path::PathBuf::from),
           exit_code: None,
         }],
         active_tab_id: 3,
+        previous_tab_id: None,
       }],
       active_workspace_id: 1,
+      previous_workspace_id: None,
     };
 
     let events = diff_session_state(
@@ -2837,6 +3046,7 @@ mod tests {
       number: "1".to_owned(),
       workspaces: Vec::new(),
       active_workspace_id: 0,
+      previous_workspace_id: None,
     };
     let mut session = ClientSession::new(snapshot, Vec::new(), Viewport {
       rows: 24,
@@ -2882,6 +3092,7 @@ mod tests {
         number: "1".to_owned(),
         workspaces: Vec::new(),
         active_workspace_id: 0,
+        previous_workspace_id: None,
       },
       Vec::new(),
       Viewport {
@@ -2918,6 +3129,7 @@ mod tests {
         RuntimeCommand::CreateWorkspace {
           working_directory: "/work/new".into(),
           name: None,
+          callback: None,
         },
         RuntimeCommand::UpdateWorkspace {
           id: 7,
@@ -2964,6 +3176,7 @@ mod tests {
       number: "1".to_owned(),
       workspaces: Vec::new(),
       active_workspace_id: 0,
+      previous_workspace_id: None,
     };
     let mut session = ClientSession::new(snapshot, Vec::new(), Viewport {
       rows: 24,
@@ -3089,7 +3302,10 @@ mod tests {
     let launch = config.lua.launch_state().expect("resolved launch state");
 
     assert_eq!(launch.session_name.as_deref(), Some("replacement"));
-    assert_eq!(commands, vec![RuntimeCommand::NewTab]);
+    assert_eq!(commands, vec![RuntimeCommand::NewTab {
+      name: None,
+      callback: None,
+    }]);
   }
 
   // Developer approved: do not remove.
@@ -3135,7 +3351,10 @@ mod tests {
 
     assert!(first.is_empty());
     assert_eq!(launch.session_name.as_deref(), Some("alpha"));
-    assert_eq!(second, vec![RuntimeCommand::NewTab]);
+    assert_eq!(second, vec![RuntimeCommand::NewTab {
+      name: None,
+      callback: None,
+    }]);
   }
 
   // Developer approved: do not remove.
@@ -3170,6 +3389,7 @@ mod tests {
           TabSnapshot {
             id: 20,
             name: "1".to_owned(),
+            index: 1,
             process: Some("shell-one".to_owned()),
             directory: None,
             exit_code: None,
@@ -3177,14 +3397,17 @@ mod tests {
           TabSnapshot {
             id: 21,
             name: "2".to_owned(),
+            index: 2,
             process: Some("shell-two".to_owned()),
             directory: None,
             exit_code: None,
           },
         ],
         active_tab_id: 20,
+        previous_tab_id: None,
       }],
       active_workspace_id: 4,
+      previous_workspace_id: None,
     };
     let viewport = Viewport {
       rows: 24,
@@ -3293,6 +3516,7 @@ mod tests {
       number: "1".to_owned(),
       workspaces: Vec::new(),
       active_workspace_id: 0,
+      previous_workspace_id: None,
     };
     let mut session = ClientSession::new(snapshot, Vec::new(), viewport);
     let mut outer_size = (80, 24);
@@ -3344,6 +3568,7 @@ mod tests {
       number: "1".to_owned(),
       workspaces: Vec::new(),
       active_workspace_id: 0,
+      previous_workspace_id: None,
     };
     let mut session = ClientSession::new(snapshot, Vec::new(), viewport);
     let mut outer_size = (80, 24);
@@ -3459,6 +3684,7 @@ mod tests {
           TabSnapshot {
             id: 1,
             name: "1".to_owned(),
+            index: 1,
             process: Some("first".to_owned()),
             directory: None,
             exit_code: None,
@@ -3466,14 +3692,17 @@ mod tests {
           TabSnapshot {
             id: 2,
             name: "2".to_owned(),
+            index: 2,
             process: Some("second".to_owned()),
             directory: None,
             exit_code: None,
           },
         ],
         active_tab_id: 1,
+        previous_tab_id: None,
       }],
       active_workspace_id: 1,
+      previous_workspace_id: None,
     };
     let mut session = ClientSession::new(snapshot, Vec::new(), viewport);
     let mut outer_size = (80, 24);
@@ -3574,6 +3803,7 @@ mod tests {
           TabSnapshot {
             id: 1,
             name: "1".to_owned(),
+            index: 1,
             process: Some("first".to_owned()),
             directory: None,
             exit_code: None,
@@ -3581,14 +3811,17 @@ mod tests {
           TabSnapshot {
             id: 2,
             name: "2".to_owned(),
+            index: 2,
             process: Some("second".to_owned()),
             directory: None,
             exit_code: None,
           },
         ],
         active_tab_id: 1,
+        previous_tab_id: None,
       }],
       active_workspace_id: 1,
+      previous_workspace_id: None,
     };
     let mut session = ClientSession::new(snapshot, Vec::new(), viewport);
     let mut outer_size = (80, 24);
@@ -3679,8 +3912,9 @@ mod tests {
     let config = lua::load_config_with_context(
       r#"
         cmd.event.on("PreAttach", function()
-          cmd.pre_attach.workspace.create("/tmp", "review")
-          cmd.pre_attach.tab.create("project:review", "shell")
+          cmd.pre_attach.workspace.create("/tmp", "review", function(id)
+            cmd.pre_attach.tab.create(id, "shell")
+          end)
         end)
       "#,
       &[],
@@ -3707,18 +3941,20 @@ mod tests {
       .expect("apply PreAttach server requests");
     assert!(deferred.is_empty());
 
-    let workspaces = crate::headless::list_workspaces(&endpoint, "project".to_owned())
+    let session_id = super::resolve_session_id(&endpoint, "project").expect("resolve Session id");
+    let workspaces = crate::headless::list_workspaces(&endpoint, session_id)
       .expect("read pre-attached Workspaces");
-    assert!(
-      workspaces
-        .iter()
-        .any(|workspace| workspace.name == "review")
-    );
+    let review = workspaces
+      .iter()
+      .find(|workspace| workspace.name == "review")
+      .expect("pre-attached Workspace")
+      .id
+      .clone();
     crate::headless::run(
       endpoint.clone(),
-      crate::headless::ScriptInput::Source(
-        "cmd.tab.list('project:review', function(tabs) assert(#tabs == 2) end)".to_owned(),
-      ),
+      crate::headless::ScriptInput::Source(format!(
+        "cmd.tab.list({review:?}, function(tabs) assert(#tabs == 2) end)"
+      )),
       &[],
       std::env::current_dir().expect("current directory"),
     )
@@ -3774,6 +4010,7 @@ mod tests {
           TabSnapshot {
             id: 1,
             name: "1".to_owned(),
+            index: 1,
             process: Some("shell".to_owned()),
             directory: None,
             exit_code: None,
@@ -3781,14 +4018,17 @@ mod tests {
           TabSnapshot {
             id: 2,
             name: "2".to_owned(),
+            index: 2,
             process: Some("shell-two".to_owned()),
             directory: None,
             exit_code: None,
           },
         ],
         active_tab_id: 1,
+        previous_tab_id: None,
       }],
       active_workspace_id: 1,
+      previous_workspace_id: None,
     };
     let terminal = TerminalSnapshot {
       tab_id: 1,
@@ -3852,6 +4092,43 @@ mod tests {
   }
 
   #[test]
+  fn swapped_tab_indices_emit_tab_index_changed_for_both_tabs() {
+    let tab = |id: u64, index: usize| zmux::protocol::TabSnapshot {
+      id,
+      name: id.to_string(),
+      index,
+      process: None,
+      directory: None,
+      exit_code: None,
+    };
+    let session = |tabs: Vec<zmux::protocol::TabSnapshot>| SessionSnapshot {
+      id: 1,
+      number: "main".to_owned(),
+      workspaces: vec![WorkspaceSnapshot {
+        id: 1,
+        name: "main".to_owned(),
+        explicit_name: None,
+        working_directory: std::path::PathBuf::from("."),
+        tabs,
+        active_tab_id: 10,
+        previous_tab_id: None,
+      }],
+      active_workspace_id: 1,
+      previous_workspace_id: None,
+    };
+    let old = session(vec![tab(10, 1), tab(11, 2)]);
+    let new = session(vec![tab(11, 1), tab(10, 2)]);
+
+    let changed: Vec<_> = diff_session_state(&old, &new)
+      .into_iter()
+      .filter(|event| event.name == "TabIndexChanged")
+      .map(|event| (event.tab_id, event.previous_index, event.index))
+      .collect();
+
+    assert_eq!(changed, vec![(Some(11), Some(2), Some(1)), (Some(10), Some(1), Some(2)),]);
+  }
+
+  #[test]
   fn selection_snapshot_retains_existing_terminal_parsers_and_removes_closed_tabs() {
     let snapshot = |active_tab_id| SessionSnapshot {
       id: 1,
@@ -3865,6 +4142,7 @@ mod tests {
           TabSnapshot {
             id: 1,
             name: "1".to_owned(),
+            index: 1,
             process: Some("first".to_owned()),
             directory: None,
             exit_code: None,
@@ -3872,14 +4150,17 @@ mod tests {
           TabSnapshot {
             id: 2,
             name: "2".to_owned(),
+            index: 2,
             process: Some("second".to_owned()),
             directory: None,
             exit_code: None,
           },
         ],
         active_tab_id,
+        previous_tab_id: None,
       }],
       active_workspace_id: 1,
+      previous_workspace_id: None,
     };
     let terminal = |tab_id| TerminalSnapshot {
       tab_id,

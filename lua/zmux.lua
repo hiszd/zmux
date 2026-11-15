@@ -20,28 +20,32 @@
 ---@field columns integer Current terminal column count.
 
 ---@class ZmuxTab
----@field id integer Stable tab identifier for this application run.
----@field index integer One-based tab number.
+---@field id string Stable tab identifier for this application run, as a decimal string.
+---@field name? string Custom Tab name, or nil when unnamed; the Bar then shows the process name, or only the index.
+---@field index integer One-based tab index, unique within its Workspace; it stays with the Tab when other Tabs close.
 ---@field process? string Name of the tab's foreground process, or nil when unknown.
 ---@field directory? string Working directory of the tab's foreground process, or nil when unknown.
 ---@field selected boolean Whether this tab is currently selected.
+---@field previous boolean Whether this tab is the one focused before the selected tab in its Workspace; false when that tab was removed.
 ---@field running boolean Whether the tab's shell process is still running.
 ---@field exit_code? integer Exit code when the process has exited.
 
 ---@class ZmuxWorkspace
----@field id integer Stable workspace identifier.
+---@field id string Stable workspace identifier, as a decimal string.
 ---@field index integer One-based workspace position in the Session.
 ---@field name string Explicit name or working-directory basename.
 ---@field explicit_name? string Explicit Workspace name, nil when derived from the directory.
 ---@field working_directory string Starting directory for new tabs in this Workspace.
 ---@field selected boolean Whether this Workspace is active in the Session.
----@field tabs ZmuxTab[] Tabs in this Workspace.
+---@field previous boolean Whether this Workspace is the one focused before the active Workspace in its Session; false when that Workspace was removed.
+---@field tabs table<integer, ZmuxTab> Tabs in this Workspace, keyed by stored index.
 ---@field active_tab ZmuxTab|nil Last active Tab in this Workspace.
 
 ---@class ZmuxSession
----@field id integer Stable Session identifier; unlike the name, it does not change on rename.
+---@field id string Stable Session identifier as a decimal string; unlike the name, it does not change on rename.
+---@field name string Session name; the same value as `number`.
 ---@field number string Session name; automatically created sessions use numeric names represented as strings.
----@field active_workspace_id integer Identifier of the active Workspace.
+---@field active_workspace_id string Identifier of the active Workspace, as a decimal string.
 ---@field workspaces ZmuxWorkspace[] Workspaces in creation order.
 ---@field active_workspace ZmuxWorkspace|nil Currently active Workspace.
 
@@ -49,7 +53,7 @@
 ---@field session ZmuxSession|nil Current server-owned Session.
 ---@field workspaces ZmuxWorkspace[] Workspaces in the current Session.
 ---@field active_workspace ZmuxWorkspace|nil Currently active Workspace.
----@field tabs ZmuxTab[] Tabs in the active Workspace, in display order.
+---@field tabs table<integer, ZmuxTab> Tabs in the active Workspace, keyed by stored index.
 ---@field active_tab ZmuxTab|nil Currently selected tab.
 ---@field last_error? string Most recent server command error, if any.
 ---@field leader_mode boolean Whether the prefix/leader key mode is active.
@@ -73,6 +77,7 @@
 ---| "LeaderModeChanged"
 ---| "TerminalInfoChanged"
 ---| "TabRenamed"
+---| "TabIndexChanged"
 ---| "SessionRenamed"
 ---| "ProcessExited"
 ---| "TerminalResized"
@@ -80,11 +85,11 @@
 ---@class ZmuxEvent
 ---@field name ZmuxEventName Event name.
 ---@field session_number? string Affected Session name, when applicable.
----@field session_id? integer Affected Session identifier, when applicable.
----@field workspace_id? integer Affected Workspace identifier, when applicable.
+---@field session_id? string Affected Session identifier, when applicable.
+---@field workspace_id? string Affected Workspace identifier, when applicable.
 ---@field workspace_index? integer Current one-based Workspace position, when applicable.
----@field previous_workspace_id? integer Previously active Workspace identifier.
----@field tab_id? integer Affected tab identifier, when applicable.
+---@field previous_workspace_id? string Previously active Workspace identifier.
+---@field tab_id? string Affected tab identifier, when applicable.
 ---@field index? integer Current one-based tab number, when applicable.
 ---@field previous_index? integer Previously selected one-based tab number.
 ---@field process? string Foreground process name, when applicable.
@@ -99,9 +104,9 @@
 ---@field desc? string Short description shown in the key-sequence popup.
 
 ---@class ZmuxEventScopeOptions
----@field session? integer Only receive events for this Session identifier (g.session.id).
----@field workspace? integer Only receive events for this Workspace identifier.
----@field tab? integer Only receive events for this Tab identifier.
+---@field session? string Only receive events for this Session identifier (g.session.id).
+---@field workspace? string Only receive events for this Workspace identifier.
+---@field tab? string Only receive events for this Tab identifier.
 
 ---@class ZmuxEventOptions: ZmuxEventScopeOptions
 ---@field await? boolean For PreAttach, wait for interactive work requested by this handler before attaching the Client.
@@ -340,6 +345,7 @@
 ---@field workspace_edit fun() Open the default active Workspace editor; replace this function to customize it.
 ---@field session_create fun() Open the default Session creation dialog; replace this function to customize it.
 ---@field session_edit fun() Open the default active Session editor; replace this function to customize it.
+---@field tab_edit fun() Open the default active Tab editor; replace this function to customize it.
 ---@field text fun(options: ZmuxTextOptions): ZmuxTextHandle Create a Text node.
 ---@field row fun(children: ZmuxLayoutChild[], options?: ZmuxUiNodeEventOptions): ZmuxLayoutHandle Create a horizontal Layout.
 ---@field column fun(children: ZmuxLayoutChild[], options?: ZmuxUiNodeEventOptions): ZmuxLayoutHandle Create a vertical Layout.
@@ -373,11 +379,26 @@
 ---@field read_dir fun(path: string, options?: ZmuxReadDirOptions): ZmuxFileSystemEntry[] List immediate entries in an absolute directory, sorted by name.
 ---@field parent fun(path: string): string|nil Return the parent of an absolute path, or nil when it has no parent.
 
+---@class ZmuxSessionFocusOptions
+---@field id? string Stable Session id; give exactly one of `id` or `name`.
+---@field name? string Session name; give exactly one of `id` or `name`.
+
+---@class ZmuxIdFocusOptions
+---@field id string Stable identifier of the target.
+
+---@class ZmuxTabCreateOptions
+---@field name? string Optional custom Tab name; omitted names leave the Tab unnamed.
+
+---@class ZmuxTabFocusOptions
+---@field id? string Stable Tab id; give exactly one of `id` or `index`.
+---@field index? integer One-based stored index in the active Workspace; give exactly one of `id` or `index`.
+
 ---@class ZmuxSessionApi
----@field create fun(name?: string, options?: ZmuxSessionCreateOptions) Create a new Session and switch this Client to it; omitted names use the first available numeric name, and existing names are errors.
+---@field create fun(name?: string, options?: ZmuxSessionCreateOptions, callback?: fun(id: string)) Create a new Session and switch this Client to it; omitted names use the first available numeric name, and existing names are errors. The callback receives the new Session id after success only.
 ---@field remove fun() Remove the current Session and all of its Workspaces and Tabs.
 ---@field switch fun() Open the Session picker.
----@field focus fun(name: string) Switch this Client to an existing Session by name.
+---@field focus fun(target: ZmuxSessionFocusOptions) Switch this Client to an existing Session by exactly one of `id` or `name`.
+---@field last fun() Switch this Client back to the Session it was focused on before the current one; warns and changes nothing if there is none or it was removed.
 
 ---@class ZmuxWorkspaceCreateOptions
 ---@field working_directory string Directory for the new Workspace.
@@ -388,34 +409,37 @@
 ---@field name? string New explicit name; omission preserves the current explicit name.
 
 ---@class ZmuxWorkspaceApi
----@field create fun(options: ZmuxWorkspaceCreateOptions) Create a Workspace and its initial Tab.
----@field update fun(id: integer, options: ZmuxWorkspaceUpdateOptions) Update a Workspace's directory and optionally its explicit name.
+---@field create fun(options: ZmuxWorkspaceCreateOptions, callback?: fun(id: string)) Create a Workspace and its initial Tab. The callback receives the new Workspace id after success only.
+---@field update fun(id: string, options: ZmuxWorkspaceUpdateOptions) Update a Workspace's directory and optionally its explicit name.
 ---@field remove fun() Remove the active Workspace and all of its Tabs.
 ---@field next fun() Focus the next Workspace.
 ---@field previous fun() Focus the previous Workspace.
----@field focus fun(id: integer) Focus a Workspace by stable identifier.
+---@field focus fun(target: ZmuxIdFocusOptions) Focus a Workspace by its stable `id`.
+---@field last fun() Focus the Workspace focused before the current one in this Session; warns and changes nothing if there is none or it was removed.
 
 ---@class ZmuxTabApi
----@field create fun() Request creation of a terminal Tab.
+---@field create fun(options?: ZmuxTabCreateOptions, callback?: fun(id: string)) Request creation of a terminal Tab. The callback receives the new Tab id after success only.
 ---@field remove fun() Request removal of the active Tab.
 ---@field next fun() Request focus of the next Tab.
 ---@field previous fun() Request focus of the previous Tab.
----@field focus fun(index: integer) Request focus of a one-based Tab index.
----@field rename fun(id: integer, name: string) Rename a Tab by its stable identifier; names must be unique within its Workspace.
+---@field last fun() Request focus of the Tab focused before the current one in this Workspace; warns and changes nothing if there is none or it was removed.
+---@field focus fun(target: ZmuxTabFocusOptions) Request focus of a Tab by exactly one of `id` or one-based stored `index`; an index is resolved in the active Workspace.
+---@field rename fun(id: string, name?: string) Rename a Tab by its stable identifier; omitting the name or passing an empty name clears it. Names are not unique.
+---@field move fun(id: string, index: integer) Move a Tab by its stable identifier to a one-based index; an index held by another Tab swaps the two.
 
 ---@class ZmuxPreAttachSessionApi
 ---@field rename fun(name: string) Rename the Session selected for this Client.
 ---@field remove fun() Remove the Session selected for this Client.
 
 ---@class ZmuxPreAttachWorkspaceApi
----@field create fun(working_directory: string, name?: string) Create a Workspace in the selected Session before Client attachment.
+---@field create fun(working_directory: string, name?: string, callback?: fun(id: string)) Create a Workspace in the selected Session before Client attachment. The callback receives the new Workspace id after success only.
 ---@field rename fun(id: string, name: string) Rename a Workspace using a qualified `session:workspace` ID.
 ---@field setcwd fun(id: string, working_directory: string) Change a Workspace directory using a qualified ID.
 ---@field remove fun(id: string) Remove a Workspace using a qualified ID.
 
 ---@class ZmuxPreAttachTabApi
----@field create fun(workspace_id: string, name?: string) Create a Tab using a qualified `session:workspace` ID.
----@field rename fun(id: string, name: string) Rename a Tab using a qualified `session:workspace:tab` ID.
+---@field create fun(workspace_id: string, name?: string, callback?: fun(id: string)) Create a Tab in the Workspace with this id. The callback receives the new Tab id after success only.
+---@field rename fun(id: string, name?: string) Rename a Tab by its id; omitting the name clears it.
 ---@field remove fun(id: string) Remove a Tab using a qualified ID.
 
 ---@class ZmuxPreAttachApi

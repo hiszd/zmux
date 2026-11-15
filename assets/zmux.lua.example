@@ -39,6 +39,20 @@ style.define_theme("ocean", {
 local tabs = ui.row({})
 -- Reuse a Text handle per Tab ID so state refreshes mutate rather than rebuild it.
 local tab_nodes = {}
+
+-- Tabs are keyed by stored index, so walk them in ascending index order.
+local function ordered_tabs(tabs_by_index)
+    local indices = {}
+    for index in pairs(tabs_by_index) do
+        table.insert(indices, index)
+    end
+    table.sort(indices)
+    local ordered = {}
+    for _, index in ipairs(indices) do
+        table.insert(ordered, tabs_by_index[index])
+    end
+    return ordered
+end
 -- This indicator is empty outside leader mode; its appearance follows the active theme.
 local leader = ui.text({ text = "", style = style.ref("Bar.LeaderIndicator") })
 -- Three equal slices: tabs span the first two; the leader indicator uses the
@@ -84,7 +98,7 @@ local bottom_bar = cmd.ui.create({
 local function update_tabs()
     local children = {}
     local active_tabs = {}
-    for _, tab in ipairs(g.tabs) do
+    for _, tab in ipairs(ordered_tabs(g.tabs)) do
         local node = tab_nodes[tab.id]
         if not node then
             node = ui.text({ text = "" })
@@ -92,7 +106,8 @@ local function update_tabs()
         end
         table.insert(children, node)
         active_tabs[tab.id] = true
-        node.set("text", string.format(" %d %s ", tab.index, tab.process or tab.name))
+        local label = tab.name or tab.process
+        node.set("text", label and string.format(" %d %s ", tab.index, label) or string.format(" %d ", tab.index))
         -- The selected Tab uses our derived group; other labels use the shared Bar group.
         node.set("style", style.ref(tab.selected and "Example.TabActive" or "Bar.Tab"))
     end
@@ -123,7 +138,7 @@ local function update_status()
         status.set("text", " No active tab ")
     else
         local state = g.active_tab.running and "running" or "exited"
-        status.set("text", string.format(" %s · %s ", g.active_tab.process or g.active_tab.name, state))
+        status.set("text", string.format(" %s · %s ", g.active_tab.name or g.active_tab.process or "", state))
     end
     bottom_bar.set("style", style.ref(g.last_error and "Bar.Error" or "Bar.Status"))
 end

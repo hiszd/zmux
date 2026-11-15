@@ -36,6 +36,8 @@ use zmux::{
     AdminRequest,
     AdminResponse,
     ClientMessage,
+    HeadlessRequest,
+    HeadlessResult,
     ServerMessage,
     Viewport,
     read_frame,
@@ -58,6 +60,8 @@ enum Command {
     attach: bool,
   },
   WorkspaceList(String),
+  WorkspaceLast(String),
+  TabLast(String),
   Kill(String),
   ServerStop,
   ServerStatus,
@@ -307,6 +311,16 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
       }
       Ok(())
     }
+    Command::WorkspaceLast(session_id) => {
+      report_last_outcome(headless::send_request(&endpoint, HeadlessRequest::WorkspaceLast {
+        session_id: Some(session_id),
+      })?)
+    }
+    Command::TabLast(workspace_id) => {
+      report_last_outcome(headless::send_request(&endpoint, HeadlessRequest::TabLast {
+        workspace_id: Some(workspace_id),
+      })?)
+    }
     Command::Run {
       source,
       path,
@@ -552,9 +566,32 @@ fn parse_args(mut arguments: impl Iterator<Item = String>) -> Result<CliOptions,
           }
           Command::WorkspaceList(session)
         }
+        "last" => {
+          let value = arguments.next().ok_or_else(|| {
+            io::Error::new(io::ErrorKind::InvalidInput, "workspace last requires a session name")
+          })?;
+          let session = parse_session_name(&value)?;
+          reject_command_arguments(&mut arguments, "workspace last", &mut socket_instance)?;
+          Command::WorkspaceLast(session)
+        }
         "--help" | "-h" => {
           print_help();
           std::process::exit(0);
+        }
+        other => return Err(invalid_argument(other)),
+      }
+    }
+    "tab" => {
+      let subcommand = arguments
+        .next()
+        .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, "tab requires last"))?;
+      match subcommand.as_str() {
+        "last" => {
+          let value = arguments.next().ok_or_else(|| {
+            io::Error::new(io::ErrorKind::InvalidInput, "tab last requires a workspace ID")
+          })?;
+          reject_command_arguments(&mut arguments, "tab last", &mut socket_instance)?;
+          Command::TabLast(value)
         }
         other => return Err(invalid_argument(other)),
       }
@@ -638,12 +675,24 @@ fn print_help() {
   println!();
   println!("new attaches to SESSION or creates it if missing; --strict fails if SESSION exists.");
   println!("attach requires SESSION to already exist.");
+  println!(
+    "tab last WORKSPACE focuses the previously focused Tab in a Workspace (session:workspace)."
+  );
+  println!("workspace last SESSION focuses the previously focused Workspace in a Session.");
   println!("run accepts a positional Lua file or inline source with --string.");
   println!("keybinds lists the configured key sequences; --json emits pretty JSON.");
   println!(
     "config init installs LuaLS definitions and libraries in the data directory, plus editor config and a sample config."
   );
   println!("config check validates the effective Lua config without starting the Server.");
+}
+
+/// Prints the warning for a last-focus request that changed nothing; the command still succeeds.
+fn report_last_outcome(result: HeadlessResult) -> Result<(), Box<dyn std::error::Error>> {
+  if let HeadlessResult::Warning(message) = result {
+    println!("{message}");
+  }
+  Ok(())
 }
 
 fn run_admin_command(
@@ -659,6 +708,8 @@ fn run_admin_command(
     Command::New { .. }
     | Command::Attach(_)
     | Command::WorkspaceList(_)
+    | Command::WorkspaceLast(_)
+    | Command::TabLast(_)
     | Command::Run { .. }
     | Command::Keybinds { .. }
     | Command::Config(_) => unreachable!(),
@@ -1659,6 +1710,28 @@ mod tests {
     assert!(matches!(options.command, Command::WorkspaceList(ref session) if session == "project"));
     assert_eq!(options.socket_instance, "named");
     assert!(parse_args(["workspace", "list"].map(str::to_owned).into_iter()).is_err());
+  }
+
+  #[test]
+  fn last_subcommands_accept_targets_and_socket_options() {
+    let tab = parse_args(
+      ["tab", "last", "project:main", "--socket", "named"]
+        .map(str::to_owned)
+        .into_iter(),
+    )
+    .expect("valid tab last command");
+    assert!(matches!(tab.command, Command::TabLast(ref id) if id == "project:main"));
+    assert_eq!(tab.socket_instance, "named");
+
+    let workspace = parse_args(
+      ["workspace", "last", "project"]
+        .map(str::to_owned)
+        .into_iter(),
+    )
+    .expect("valid workspace last command");
+    assert!(
+      matches!(workspace.command, Command::WorkspaceLast(ref session) if session == "project")
+    );
   }
 
   // Developer approved: do not remove.

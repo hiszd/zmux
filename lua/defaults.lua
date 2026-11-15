@@ -45,6 +45,20 @@ style.define_theme("default", {
 })
 style.apply_theme("default")
 
+-- Tabs are keyed by stored index, so walk them in ascending index order.
+local function ordered_tabs(tabs_by_index)
+	local indices = {}
+	for index in pairs(tabs_by_index) do
+		table.insert(indices, index)
+	end
+	table.sort(indices)
+	local ordered = {}
+	for _, index in ipairs(indices) do
+		table.insert(ordered, tabs_by_index[index])
+	end
+	return ordered
+end
+
 local function adjacent_index(items, direction)
 	if #items < 2 then
 		return nil
@@ -59,32 +73,43 @@ local function adjacent_index(items, direction)
 	return (current + direction - 1) % #items + 1
 end
 
+-- Warn instead of silently ignoring a focus request for an index that is not in use.
+local focus_tab = cmd.tab.focus
+cmd.tab.focus = function(options)
+	local index = options.index
+	if index ~= nil and g.tabs ~= nil and index ~= 0 and g.tabs[index] == nil then
+		cmd.ui.notify(string.format("Tab %d does not exist in this Workspace", index), { level = "warn" })
+		return
+	end
+	focus_tab(options)
+end
+
 cmd.tab.next = function()
-	local items = g.tabs or {}
+	local items = ordered_tabs(g.tabs or {})
 	local index = adjacent_index(items, 1)
 	if index then
-		cmd.tab.focus(items[index].index)
+		cmd.tab.focus({ index = items[index].index })
 	end
 end
 cmd.tab.previous = function()
-	local items = g.tabs or {}
+	local items = ordered_tabs(g.tabs or {})
 	local index = adjacent_index(items, -1)
 	if index then
-		cmd.tab.focus(items[index].index)
+		cmd.tab.focus({ index = items[index].index })
 	end
 end
 cmd.workspace.next = function()
 	local items = g.workspaces or {}
 	local index = adjacent_index(items, 1)
 	if index then
-		cmd.workspace.focus(items[index].id)
+		cmd.workspace.focus({ id = items[index].id })
 	end
 end
 cmd.workspace.previous = function()
 	local items = g.workspaces or {}
 	local index = adjacent_index(items, -1)
 	if index then
-		cmd.workspace.focus(items[index].id)
+		cmd.workspace.focus({ id = items[index].id })
 	end
 end
 
@@ -92,9 +117,13 @@ cmd.ui.pick = require("zmux.ui.pick")
 local workspace_ui = require("zmux.ui.workspace")
 cmd.ui.workspace_create = workspace_ui.create
 cmd.ui.workspace_edit = workspace_ui.edit
+cmd.ui.workspace_pick = workspace_ui.pick
+local tab_ui = require("zmux.ui.tab")
+cmd.ui.tab_edit = tab_ui.edit
 local session_ui = require("zmux.ui.session")
 cmd.ui.session_create = session_ui.create
 cmd.ui.session_edit = session_ui.edit
+cmd.ui.session_pick = session_ui.pick
 local notifications = require("zmux.ui.notifications")
 cmd.ui.show_notifications = notifications.show
 local util = require("zmux.util")

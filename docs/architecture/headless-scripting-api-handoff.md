@@ -82,6 +82,7 @@ Use the existing `cmd` namespace, with canonical verbs:
 - `rename`
 - `focus`
 - `remove`
+- `last` (focus the previously focused item; see Focus history)
 
 This API is not yet stable, so existing names such as `close`, `select`, `switch`, and `edit` do not need compatibility aliases. Use the canonical names in new code and documentation.
 
@@ -97,18 +98,20 @@ For every operation with an optional target:
 ### Session commands
 
 ```lua
-cmd.session.create(session_id?, options?)
+cmd.session.create(name?, options?, callback?)
 cmd.session.list(callback)
 cmd.session.rename(session_id?, new_name)
 cmd.session.remove(session_id?)
-cmd.session.focus(session_id?) -- TUI Client operation; error in headless mode
+cmd.session.focus({ id = session_id } | { name = session_name }) -- TUI Client operation; error in headless mode
 ```
 
 Session creation:
 
-- The optional first positional argument is the Session name/ID.
+- The optional first positional argument is the Session name.
 - `options` is optional.
 - The Session name receives a stable numeric default if omitted.
+- `callback`, if given, receives the new Session's stable id as a string after success only.
+- Session rename and remove take the stable id; only focus also accepts a name.
 - A new Session is created atomically with an initial Workspace and initial Tab.
 - The initial Workspace directory defaults to the launch directory (TUI start directory, or `--path` for CLI invocations).
 - The initial Workspace name defaults to the final directory component.
@@ -126,18 +129,20 @@ cmd.session.create("bob", {
 ### Workspace commands
 
 ```lua
-cmd.workspace.create(session_id?, options)
+cmd.workspace.create(session_id?, options, callback?)
 cmd.workspace.list(session_id?, callback)
 cmd.workspace.rename(workspace_id?, new_name)
 cmd.workspace.setcwd(workspace_id?, working_directory)
-cmd.workspace.focus(workspace_id?)
+cmd.workspace.focus({ id = workspace_id })
+cmd.workspace.last(session_id?)
 cmd.workspace.remove(workspace_id?)
 ```
 
 Workspace creation:
 
-- The optional first positional argument selects the parent Session by qualified ID (`"bob"`).
+- The optional first positional argument selects the parent Session by its stable id.
 - `options` is required in both TUI and headless modes.
+- `callback`, if given, receives the new Workspace's stable id after success only.
 - `options.working_directory` is required in both modes.
 - `options.name` is optional; omission assigns the first unused numeric sibling name.
 - Creating a Workspace also creates its initial Tab and makes the new Workspace active in the Session.
@@ -156,18 +161,21 @@ cmd.workspace.create("bob", {
 ### Tab commands
 
 ```lua
-cmd.tab.create(workspace_id?, options?)
+cmd.tab.create(workspace_id?, options?, callback?)
 cmd.tab.list(workspace_id?, callback)
-cmd.tab.rename(tab_id?, new_name)
-cmd.tab.focus(tab_id?)
+cmd.tab.rename(tab_id?, new_name?) -- omitting or empty clears the name
+cmd.tab.move(tab_id?, index)
+cmd.tab.focus({ id = tab_id } | { index = index, workspace_id = workspace_id })
+cmd.tab.last(workspace_id?)
 cmd.tab.remove(tab_id?)
 ```
 
 Tab creation:
 
-- The optional first positional argument selects the parent Workspace by qualified ID (`"bob:larry"`).
+- The optional first positional argument selects the parent Workspace by its stable id.
 - `options` is optional.
-- `options.name` is optional; omission assigns the first unused numeric sibling name.
+- `options.name` is optional; omission leaves the Tab unnamed. Names are not unique.
+- `callback`, if given, receives the new Tab's stable id after success only.
 - In TUI mode, omitting the Workspace target creates the Tab in `g.active_workspace`.
 - In headless mode, omitting the Workspace target is an error.
 - A new Tab starts in the parent Workspace's current working directory.
@@ -175,7 +183,7 @@ Tab creation:
 Example:
 
 ```lua
-cmd.tab.create("bob:larry", { name = "oscar" })
+cmd.tab.create("7", { name = "oscar" }, function(tab_id) print(tab_id) end)
 ```
 
 ### Server commands
@@ -243,7 +251,7 @@ Execution order:
 6. Permit callbacks to enqueue additional commands.
 7. Continue until there are no queued commands, callbacks, or outstanding requests.
 8. Exit zero if all requested work succeeded.
-9. If any command fails, report the first/appropriate failures to stderr, finish draining already-issued work, and exit nonzero.
+9. If any command fails, report the first/appropriate failures to stderr, finish draining already-issued work, and exit nonzero. Warnings go to stdout and do not affect the exit status.
 
 Commands after a destructive operation remain FIFO-ordered. For example, commands after `cmd.server.stop()` are rejected when the Server disappears; commands after removing a target are rejected if that target no longer exists. Those failures are reported according to the normal headless error contract.
 
@@ -261,7 +269,7 @@ Examples of errors include:
 - attempting a TUI-only operation headlessly;
 - a command targeting an object removed by an earlier command.
 
-TUI behavior should continue to expose Server failures through the existing error state (`g.last_error`) and normal event/state pathways. Headless behavior writes failures to stderr and exits nonzero after draining already-issued work.
+TUI behavior should continue to expose Server failures through the existing error state (`g.last_error`) and normal event/state pathways. Headless behavior writes failures to stderr and exits nonzero after draining already-issued work. Warnings, such as a `last` call with no previous item, are written to stdout and exit zero.
 
 ## Removal and lifecycle rules
 
@@ -313,7 +321,7 @@ The implementation is ready when these scenarios work:
 13. Names containing `:` and duplicate sibling names are rejected.
 14. Renaming a parent updates its qualified ID and descendant IDs.
 15. Removing the last Tab/Workspace applies the existing cascade.
-16. Failed commands produce stderr output and a nonzero headless exit status.
+16. Failed commands produce stderr output and a nonzero headless exit status; `last` warnings produce stdout output and a zero exit status.
 17. Accepted `cmd.server.stop()` exits successfully despite the connection closing.
 18. Client/UI commands are unavailable or rejected in headless mode.
 
@@ -324,3 +332,12 @@ The implementation is ready when these scenarios work:
 - A stable compatibility layer for the pre-existing command names.
 - Client automation, TUI input injection, rendering, or presentation state.
 - Synchronous Lua APIs.
+
+## Focus history (`last`)
+
+- `cmd.tab.last(workspace_id)`, `cmd.workspace.last(session_id)`, and `zmux tab last` / `zmux workspace last` are Server operations. Each Workspace stores its previous Tab and each Session stores its previous Workspace.
+- `cmd.session.last()` is TUI-only. The previous Session is kept by each attached Client and is not available headlessly or from the CLI.
+- Only a change to which item is focused updates history. Creating, closing, renaming, or moving an item updates it only when that operation changes focus, for example by closing the active item.
+- `last` swaps the current and previous item, so repeated calls toggle between two items.
+- If there is no previous item, or it was removed, the call changes nothing and emits a warning.
+- Targets are required headlessly and from the CLI. The server validates them.

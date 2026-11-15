@@ -3,6 +3,11 @@ use std::{
     HashMap,
     HashSet,
   },
+  hash::{
+    BuildHasher,
+    Hasher,
+    RandomState,
+  },
   io,
   path::PathBuf,
   sync::{
@@ -27,6 +32,7 @@ use std::{
 use interprocess::local_socket::prelude::*;
 use zmux::{
   domain::{
+    LastOutcome,
     Session,
     SessionName,
     SessionTabCloseOutcome,
@@ -72,7 +78,7 @@ const PROCESS_POLL_INTERVAL: Duration = Duration::from_millis(100);
 
 struct ServerTab {
   id: TabId,
-  name: String,
+  name: Option<String>,
   pane: Pane,
   process: Option<String>,
   directory: Option<PathBuf>,
@@ -313,9 +319,8 @@ struct ServerState {
   sessions: Vec<ServerSession>,
   clients: HashMap<u64, ClientConnection>,
   headless: HashMap<u64, HeadlessConnection>,
-  next_session_id: u64,
-  next_workspace_id: u64,
-  next_tab_id: u64,
+  /// Shared counter for Session, Workspace, and Tab identifiers.
+  next_runtime_id: u64,
   pty_events: Sender<AppEvent>,
   trace: Trace,
   should_stop: bool,
@@ -328,9 +333,7 @@ impl ServerState {
       sessions: Vec::new(),
       clients: HashMap::new(),
       headless: HashMap::new(),
-      next_session_id: 1,
-      next_workspace_id: 1,
-      next_tab_id: 1,
+      next_runtime_id: runtime_id_base(),
       pty_events,
       trace,
       should_stop: false,
@@ -605,7 +608,7 @@ impl ServerState {
     {
       return Err(format!("Session {name} already exists").into());
     }
-    let session_id = allocate_id(&mut self.next_session_id)?;
+    let session_id = self.allocate_runtime_id()?;
     let workspace_id = WorkspaceId::new(self.allocate_workspace_id()?);
     let tab_id = TabId::new(self.allocate_tab_id()?);
     let pty_size = sanitize_viewport(size);
@@ -628,7 +631,7 @@ impl ServerState {
     let mut tabs = HashMap::new();
     tabs.insert(tab_id, ServerTab {
       id: tab_id,
-      name: "1".to_owned(),
+      name: None,
       pane,
       process,
       directory,
@@ -664,7 +667,9 @@ impl ServerState {
       ClientRequest::SwitchSession(_) => "switch-session",
       ClientRequest::CreateSession { .. } => "create-session",
       ClientRequest::Resize(_) => "resize",
-      ClientRequest::NewTab => "new-tab",
+      ClientRequest::NewTab { .. } => "new-tab",
+      ClientRequest::SelectTabById(_) => "select-tab-by-id",
+      ClientRequest::SwitchSessionById(_) => "switch-session-by-id",
       ClientRequest::CloseTab => "close-tab",
       ClientRequest::SelectTab(_) => "select-tab",
       ClientRequest::CreateWorkspace { .. } => "create-workspace",
@@ -672,7 +677,11 @@ impl ServerState {
       ClientRequest::SelectWorkspace(_) => "select-workspace",
       ClientRequest::CloseWorkspace => "close-workspace",
       ClientRequest::RenameTab { .. } => "rename-tab",
+      ClientRequest::MoveTab { .. } => "move-tab",
       ClientRequest::RenameSession { .. } => "rename-session",
+      ClientRequest::LastTab => "last-tab",
+      ClientRequest::LastWorkspace => "last-workspace",
+      ClientRequest::SwitchLastSession { .. } => "switch-last-session",
       ClientRequest::Detach => "detach",
       ClientRequest::KillSession => "kill-session",
       ClientRequest::StopServer => "stop-server",
@@ -686,6 +695,7 @@ impl ServerState {
       "server-request-start client_id={client_id} request_id={request_id} type={request_label}"
     ));
     let mut detach = false;
+    let mut created: Option<String> = None;
     let result = match request {
       ClientRequest::Input(bytes) => self.send_input(&session_name, &bytes),
       ClientRequest::ListSessions => {
@@ -703,9 +713,9 @@ impl ServerState {
         name,
         working_directory,
         workspace_name,
-      } => {
-        self.create_and_switch_client_session(client_id, name, working_directory, workspace_name)
-      }
+      } => self
+        .create_and_switch_client_session(client_id, name, working_directory, workspace_name)
+        .map(|session_id| created = Some(session_id.to_string())),
       ClientRequest::Resize(viewport) => {
         if let Some(connection) = self.clients.get_mut(&client_id) {
           connection.viewport = sanitize_viewport(viewport);
@@ -715,13 +725,27 @@ impl ServerState {
           .map_err(|error| error.to_string())
           .and_then(|()| self.broadcast_state(&session_name))
       }
-      ClientRequest::NewTab => self.create_tab(&session_name),
+      ClientRequest::NewTab { name } => self
+        .create_tab(&session_name, name)
+        .map(|tab_id| created = Some(tab_id.get().to_string())),
       ClientRequest::CloseTab => self.close_active_tab(&session_name),
       ClientRequest::SelectTab(index) => self.select_tab(&session_name, index),
+      ClientRequest::SelectTabById(id) => self.select_tab_by_id(&session_name, id),
+      ClientRequest::SwitchSessionById(id) => {
+        let target = self
+          .sessions
+          .iter()
+          .find(|session| session.id == id)
+          .map(|session| session.model.name().get().to_owned())
+          .ok_or_else(|| format!("Session {id} does not exist"))?;
+        self.switch_client_session(client_id, &target)
+      }
       ClientRequest::CreateWorkspace {
         working_directory,
         name,
-      } => self.create_workspace(&session_name, working_directory, name),
+      } => self
+        .create_workspace(&session_name, working_directory, name)
+        .map(|workspace_id| created = Some(workspace_id.get().to_string())),
       ClientRequest::EditWorkspace {
         id,
         working_directory,
@@ -729,8 +753,14 @@ impl ServerState {
       } => self.edit_workspace(&session_name, id, working_directory, name),
       ClientRequest::SelectWorkspace(id) => self.select_workspace(&session_name, id),
       ClientRequest::RenameTab { id, name } => self.rename_tab(&session_name, id, name),
+      ClientRequest::MoveTab { id, index } => self.move_tab(&session_name, id, index),
       ClientRequest::RenameSession { name } => self.rename_session(&session_name, name),
       ClientRequest::CloseWorkspace => self.close_active_workspace(&session_name),
+      ClientRequest::LastTab => self.last_tab_request(client_id, &session_name),
+      ClientRequest::LastWorkspace => self.last_workspace_request(client_id, &session_name),
+      ClientRequest::SwitchLastSession { session_id } => {
+        self.switch_last_session_request(client_id, session_id)
+      }
       ClientRequest::Detach => {
         detach = true;
         Ok(())
@@ -746,6 +776,12 @@ impl ServerState {
     };
 
     if let Some(connection) = self.clients.get(&client_id) {
+      if let (Some(created), Ok(())) = (&created, &result) {
+        let _ = connection.sender.send(ServerMessage::Created {
+          id: request_id,
+          created: created.clone(),
+        });
+      }
       let _ = connection.sender.send(ServerMessage::Reply {
         id: request_id,
         result: result.clone(),
@@ -797,7 +833,7 @@ impl ServerState {
       .map_err(|error| error.to_string())
   }
 
-  fn create_tab(&mut self, number: &str) -> Result<(), String> {
+  fn create_tab(&mut self, number: &str, name: Option<String>) -> Result<TabId, String> {
     let (working_directory, pty_size, shell) = {
       let session = self
         .session(number)
@@ -830,13 +866,14 @@ impl ServerState {
     let directory = pane.foreground_directory();
     session.tabs.insert(id, ServerTab {
       id,
-      name: next_tab_name(session),
+      name,
       pane,
       process,
       directory,
       exit_code: None,
     });
-    self.broadcast_state(number)
+    self.broadcast_state(number)?;
+    Ok(id)
   }
 
   fn close_active_tab(&mut self, number: &str) -> Result<(), String> {
@@ -867,17 +904,12 @@ impl ServerState {
     self.broadcast_state(number)
   }
 
-  fn select_tab(&mut self, number: &str, one_based_index: usize) -> Result<(), String> {
+  fn select_tab(&mut self, number: &str, index: usize) -> Result<(), String> {
     let tab_id = self
       .session(number)
       .and_then(|session| session.model.active_workspace())
-      .and_then(|workspace| {
-        workspace
-          .tabs()
-          .get(one_based_index.checked_sub(1)?)
-          .copied()
-      })
-      .ok_or_else(|| "Tab number does not exist in the active Workspace".to_owned())?;
+      .and_then(|workspace| workspace.tab_at_index(index))
+      .ok_or_else(|| format!("Tab index {index} does not exist in the active Workspace"))?;
     self
       .session_mut(number)
       .ok_or_else(|| "Session no longer exists".to_owned())?
@@ -886,12 +918,46 @@ impl ServerState {
     self.broadcast_selection_state(number)
   }
 
+  fn select_tab_by_id(&mut self, number: &str, id: u64) -> Result<(), String> {
+    let (workspace_id, tab_id) = self
+      .session(number)
+      .and_then(|session| {
+        session.model.workspaces().iter().find_map(|workspace| {
+          workspace
+            .tabs()
+            .iter()
+            .find(|tab| tab.get() == id)
+            .map(|tab| (workspace.id(), *tab))
+        })
+      })
+      .ok_or_else(|| format!("Tab {id} does not exist in the Session"))?;
+    let session = self
+      .session_mut(number)
+      .ok_or_else(|| "Session no longer exists".to_owned())?;
+    session.model.select_workspace(workspace_id);
+    session.model.select_tab(tab_id);
+    self.broadcast_state(number)
+  }
+
+  fn move_tab(&mut self, number: &str, id: u64, index: i64) -> Result<(), String> {
+    let changes = self
+      .session_mut(number)
+      .ok_or_else(|| "Session no longer exists".to_owned())?
+      .model
+      .move_tab(TabId::new(id), index)
+      .map_err(|error| error.to_string())?;
+    if changes.is_empty() {
+      return Ok(());
+    }
+    self.broadcast_state(number)
+  }
+
   fn create_workspace(
     &mut self,
     number: &str,
     working_directory: PathBuf,
     name: Option<String>,
-  ) -> Result<(), String> {
+  ) -> Result<WorkspaceId, String> {
     if let Some(name) = &name {
       Self::validate_name(name)?;
     }
@@ -943,13 +1009,14 @@ impl ServerState {
     let directory = pane.foreground_directory();
     session.tabs.insert(tab_id, ServerTab {
       id: tab_id,
-      name: "1".to_owned(),
+      name: None,
       pane,
       process,
       directory,
       exit_code: None,
     });
-    self.broadcast_state(number)
+    self.broadcast_state(number)?;
+    Ok(workspace_id)
   }
 
   fn edit_workspace(
@@ -973,28 +1040,14 @@ impl ServerState {
     self.broadcast_state(number)
   }
 
-  fn rename_tab(&mut self, number: &str, id: u64, name: String) -> Result<(), String> {
-    Self::validate_name(&name)?;
+  fn rename_tab(&mut self, number: &str, id: u64, name: Option<String>) -> Result<(), String> {
+    let name = name.filter(|name| !name.is_empty());
     let session = self
       .session_mut(number)
       .ok_or_else(|| "Session no longer exists".to_owned())?;
-    let tab_id = TabId::new(id);
-    let workspace = session
-      .model
-      .workspaces()
-      .iter()
-      .find(|workspace| workspace.tabs().contains(&tab_id))
-      .ok_or_else(|| "Tab does not exist in the Session".to_owned())?;
-    if workspace
-      .tabs()
-      .iter()
-      .any(|other| *other != tab_id && session.tabs.get(other).is_some_and(|tab| tab.name == name))
-    {
-      return Err(format!("Tab {name} already exists"));
-    }
     let tab = session
       .tabs
-      .get_mut(&tab_id)
+      .get_mut(&TabId::new(id))
       .ok_or_else(|| "Tab does not exist in the Session".to_owned())?;
     if tab.name == name {
       return Ok(());
@@ -1033,6 +1086,96 @@ impl ServerState {
       return Err("Workspace does not exist or is already active".to_owned());
     }
     self.broadcast_selection_state(number)
+  }
+
+  fn last_tab_request(&mut self, client_id: u64, number: &str) -> Result<(), String> {
+    let workspace_id = self
+      .session(number)
+      .and_then(|session| session.model.active_workspace_id())
+      .ok_or_else(|| "Workspace no longer exists".to_owned())?;
+    let warning = self.focus_last_tab(number, workspace_id)?;
+    self.send_warning(client_id, warning)
+  }
+
+  fn last_workspace_request(&mut self, client_id: u64, number: &str) -> Result<(), String> {
+    let warning = self.focus_last_workspace(number)?;
+    self.send_warning(client_id, warning)
+  }
+
+  fn switch_last_session_request(&mut self, client_id: u64, session_id: u64) -> Result<(), String> {
+    let target = self
+      .sessions
+      .iter()
+      .find(|session| session.id == session_id)
+      .map(|session| session.model.name().get().to_owned());
+    let warning = match target {
+      Some(target) => {
+        self.switch_client_session(client_id, &target)?;
+        None
+      }
+      None => Some("The previous Session no longer exists".to_owned()),
+    };
+    self.send_warning(client_id, warning)
+  }
+
+  /// Focuses the previous Tab in a Workspace.
+  ///
+  /// Returns a warning message when focus is unchanged.
+  fn focus_last_tab(
+    &mut self,
+    number: &str,
+    workspace_id: WorkspaceId,
+  ) -> Result<Option<String>, String> {
+    let outcome = self
+      .session_mut(number)
+      .ok_or_else(|| "Session no longer exists".to_owned())?
+      .model
+      .workspace_mut(workspace_id)
+      .ok_or_else(|| "Workspace does not exist".to_owned())?
+      .last_tab();
+    let warning = match outcome {
+      LastOutcome::Switched(_) => None,
+      LastOutcome::NoPrevious => Some("No previous Tab in this Workspace".to_owned()),
+      LastOutcome::PreviousRemoved => Some("The previous Tab was removed".to_owned()),
+    };
+    if warning.is_none() {
+      self.broadcast_selection_state(number)?;
+    }
+    Ok(warning)
+  }
+
+  /// Focuses the previous Workspace in a Session.
+  ///
+  /// Returns a warning message when focus is unchanged.
+  fn focus_last_workspace(&mut self, number: &str) -> Result<Option<String>, String> {
+    let outcome = self
+      .session_mut(number)
+      .ok_or_else(|| "Session no longer exists".to_owned())?
+      .model
+      .last_workspace();
+    let warning = match outcome {
+      LastOutcome::Switched(_) => None,
+      LastOutcome::NoPrevious => Some("No previous Workspace in this Session".to_owned()),
+      LastOutcome::PreviousRemoved => Some("The previous Workspace was removed".to_owned()),
+    };
+    if warning.is_none() {
+      self.broadcast_selection_state(number)?;
+    }
+    Ok(warning)
+  }
+
+  /// Sends a no-change warning to the Client that issued the request.
+  fn send_warning(&self, client_id: u64, warning: Option<String>) -> Result<(), String> {
+    let Some(message) = warning else {
+      return Ok(());
+    };
+    if let Some(connection) = self.clients.get(&client_id) {
+      connection
+        .sender
+        .send(ServerMessage::Warning { message })
+        .map_err(|error| error.to_string())?;
+    }
+    Ok(())
   }
 
   fn close_active_workspace(&mut self, number: &str) -> Result<(), String> {
@@ -1085,7 +1228,7 @@ impl ServerState {
     name: Option<String>,
     working_directory: PathBuf,
     workspace_name: Option<String>,
-  ) -> Result<(), String> {
+  ) -> Result<u64, String> {
     if let Some(name) = &name {
       Self::validate_name(name)?;
     }
@@ -1112,7 +1255,11 @@ impl ServerState {
         workspace_name,
       )
       .map_err(|error| error.to_string())?;
-    self.switch_client_session(client_id, &name)
+    self.switch_client_session(client_id, &name)?;
+    self
+      .session(&name)
+      .map(|session| session.id)
+      .ok_or_else(|| "Session was not created".to_owned())
   }
 
   fn switch_client_session(&mut self, client_id: u64, target: &str) -> Result<(), String> {
@@ -1424,11 +1571,13 @@ impl ServerState {
     }
   }
 
-  fn allocate_workspace_id(&mut self) -> Result<u64, io::Error> {
-    allocate_id(&mut self.next_workspace_id)
+  fn allocate_runtime_id(&mut self) -> Result<u64, io::Error> {
+    allocate_id(&mut self.next_runtime_id)
   }
 
-  fn allocate_tab_id(&mut self) -> Result<u64, io::Error> { allocate_id(&mut self.next_tab_id) }
+  fn allocate_workspace_id(&mut self) -> Result<u64, io::Error> { self.allocate_runtime_id() }
+
+  fn allocate_tab_id(&mut self) -> Result<u64, io::Error> { self.allocate_runtime_id() }
 }
 
 impl ServerSession {
@@ -1445,16 +1594,18 @@ impl ServerSession {
         tabs: workspace
           .tabs()
           .iter()
-          .filter_map(|id| self.tabs.get(id))
-          .map(|tab| WireTabSnapshot {
+          .filter_map(|id| Some((self.tabs.get(id)?, workspace.index_of(*id)?)))
+          .map(|(tab, index)| WireTabSnapshot {
             id: tab.id.get(),
-            name: tab.name.clone(),
+            name: tab.name.clone().unwrap_or_default(),
+            index,
             process: tab.process.clone(),
             directory: tab.directory.clone(),
             exit_code: tab.exit_code,
           })
           .collect(),
         active_tab_id: workspace.active_tab().map_or(0, TabId::get),
+        previous_tab_id: workspace.previous_tab().map(TabId::get),
       })
       .collect();
     SessionSnapshot {
@@ -1462,6 +1613,7 @@ impl ServerSession {
       number: self.model.name().get().to_owned(),
       workspaces,
       active_workspace_id: self.model.active_workspace_id().map_or(0, WorkspaceId::get),
+      previous_workspace_id: self.model.previous_workspace_id().map(WorkspaceId::get),
     }
   }
 
@@ -1515,33 +1667,22 @@ fn next_workspace_name(session: &Session, working_directory: &std::path::Path) -
   }
 }
 
-fn next_tab_name(session: &ServerSession) -> String {
-  let used: HashSet<&str> = session
-    .model
-    .active_workspace()
-    .into_iter()
-    .flat_map(|workspace| {
-      workspace
-        .tabs()
-        .iter()
-        .filter_map(|id| session.tabs.get(id).map(|tab| tab.name.as_str()))
-    })
-    .collect();
-  let mut number = 1_u64;
-  loop {
-    let candidate = number.to_string();
-    if !used.contains(candidate.as_str()) {
-      return candidate;
-    }
-    number = number.saturating_add(1);
-  }
+/// Low bits of a runtime identifier hold the per-process counter.
+const RUNTIME_COUNTER_MASK: u64 = u32::MAX as u64;
+
+/// Starts identifiers at a random per-process prefix, so they never repeat across Server
+/// processes and are not guessable from a previous run.
+fn runtime_id_base() -> u64 {
+  let random = RandomState::new().build_hasher().finish();
+  ((random >> 33) << 32) | 1
 }
 
 fn allocate_id(next: &mut u64) -> io::Result<u64> {
   let value = *next;
-  *next = next
-    .checked_add(1)
-    .ok_or_else(|| io::Error::other("runtime identifier space exhausted"))?;
+  if value & RUNTIME_COUNTER_MASK == RUNTIME_COUNTER_MASK {
+    return Err(io::Error::other("runtime identifier space exhausted"));
+  }
+  *next = value + 1;
   Ok(value)
 }
 
@@ -1631,7 +1772,8 @@ mod tests {
         ServerMessage::StateChanged { session, .. } => return session,
         ServerMessage::TerminalOutput { .. }
         | ServerMessage::TerminalChanged(_)
-        | ServerMessage::Reply { .. } => {}
+        | ServerMessage::Reply { .. }
+        | ServerMessage::Created { .. } => {}
         message => panic!("unexpected server update: {message:?}"),
       }
     }
@@ -1727,6 +1869,7 @@ mod tests {
         ServerMessage::StateChanged { .. }
         | ServerMessage::TerminalChanged(_)
         | ServerMessage::Reply { .. }
+        | ServerMessage::Created { .. }
         | ServerMessage::TerminalOutput { .. } => {}
         message => panic!("unexpected terminal message: {message:?}"),
       }
@@ -1786,7 +1929,7 @@ mod tests {
 
     write_frame(&mut client, &ClientMessage::Request {
       id: 1,
-      request: ClientRequest::NewTab,
+      request: ClientRequest::NewTab { name: None },
     })
     .expect("create second Tab");
     let state = read_state_with_active_tab_count(&mut client, 2);
@@ -1805,7 +1948,8 @@ mod tests {
         }
         ServerMessage::TerminalOutput { .. }
         | ServerMessage::TerminalChanged(_)
-        | ServerMessage::Reply { .. } => {}
+        | ServerMessage::Reply { .. }
+        | ServerMessage::Created { .. } => {}
         message => panic!("unexpected Tab selection update: {message:?}"),
       }
     };
@@ -1822,7 +1966,89 @@ mod tests {
   }
 
   #[test]
-  fn tab_rename_updates_the_name_and_rejects_duplicates_in_its_workspace() {
+  fn tab_move_swaps_indices_and_rejects_invalid_targets() {
+    let endpoint = Endpoint::try_new(Some(&format!("move-tab-test-{}", std::process::id())))
+      .expect("test endpoint");
+    let server_endpoint = endpoint.clone();
+    let server = thread::spawn(move || run(server_endpoint).expect("server loop"));
+    let (mut client, _, _) = connect_test_client(&endpoint, None, Viewport {
+      rows: 24,
+      columns: 80,
+    });
+
+    write_frame(&mut client, &ClientMessage::Request {
+      id: 1,
+      request: ClientRequest::NewTab { name: None },
+    })
+    .expect("create second Tab");
+    let state = read_state_with_active_tab_count(&mut client, 2);
+    let first_tab = state.workspaces[0].tabs[0].id;
+    let second_tab = state.workspaces[0].tabs[1].id;
+
+    for (id, index) in [(2_u64, 0_i64), (3, 3)] {
+      write_frame(&mut client, &ClientMessage::Request {
+        id,
+        request: ClientRequest::MoveTab {
+          id: second_tab,
+          index,
+        },
+      })
+      .expect("send invalid Tab move");
+      loop {
+        match read_frame::<_, ServerMessage>(&mut client).expect("read invalid Tab move reply") {
+          ServerMessage::Reply {
+            id: reply_id,
+            result,
+          } if reply_id == id => {
+            assert!(result.is_err(), "index {index} must be rejected");
+            break;
+          }
+          ServerMessage::Reply { .. }
+          | ServerMessage::Created { .. }
+          | ServerMessage::TerminalOutput { .. }
+          | ServerMessage::TerminalChanged(_)
+          | ServerMessage::StateChanged { .. } => {}
+          message => panic!("unexpected reply to invalid Tab move: {message:?}"),
+        }
+      }
+    }
+
+    write_frame(&mut client, &ClientMessage::Request {
+      id: 4,
+      request: ClientRequest::MoveTab {
+        id: second_tab,
+        index: 1,
+      },
+    })
+    .expect("move second Tab to first index");
+    loop {
+      match read_frame::<_, ServerMessage>(&mut client).expect("read Tab move state") {
+        ServerMessage::StateChanged { session, .. } => {
+          let tabs = &session.workspaces[0].tabs;
+          assert_eq!((tabs[0].id, tabs[0].index), (second_tab, 1));
+          assert_eq!((tabs[1].id, tabs[1].index), (first_tab, 2));
+          break;
+        }
+        ServerMessage::TerminalOutput { .. }
+        | ServerMessage::TerminalChanged(_)
+        | ServerMessage::Reply { .. }
+        | ServerMessage::Created { .. } => {}
+        message => panic!("unexpected Tab move update: {message:?}"),
+      }
+    }
+
+    write_frame(&mut client, &ClientMessage::Request {
+      id: 5,
+      request: ClientRequest::StopServer,
+    })
+    .expect("stop Server");
+    assert_server_stopping(&mut client);
+    drop(client);
+    server.join().expect("Server stops cleanly");
+  }
+
+  #[test]
+  fn tab_rename_updates_the_name_and_allows_duplicate_names() {
     let endpoint = Endpoint::try_new(Some(&format!("rename-tab-test-{}", std::process::id())))
       .expect("test endpoint");
     let server_endpoint = endpoint.clone();
@@ -1834,29 +2060,30 @@ mod tests {
 
     write_frame(&mut client, &ClientMessage::Request {
       id: 1,
-      request: ClientRequest::NewTab,
+      request: ClientRequest::NewTab { name: None },
     })
     .expect("create second Tab");
     let state = read_state_with_active_tab_count(&mut client, 2);
     let first_tab = state.workspaces[0].tabs[0].id;
     let second_tab = state.workspaces[0].tabs[1].id;
-    let taken = state.workspaces[0].tabs[0].name.clone();
+    let taken = "taken".to_owned();
 
     write_frame(&mut client, &ClientMessage::Request {
       id: 2,
       request: ClientRequest::RenameTab {
         id: second_tab,
-        name: taken.clone(),
+        name: Some(taken.clone()),
       },
     })
-    .expect("rename to a taken name");
+    .expect("rename to a duplicate name");
     loop {
       match read_frame::<_, ServerMessage>(&mut client).expect("read duplicate rename reply") {
         ServerMessage::Reply { id: 2, result } => {
-          assert!(result.is_err(), "duplicate Tab names must be rejected");
+          assert!(result.is_ok(), "duplicate Tab names are allowed");
           break;
         }
         ServerMessage::Reply { .. }
+        | ServerMessage::Created { .. }
         | ServerMessage::TerminalOutput { .. }
         | ServerMessage::TerminalChanged(_)
         | ServerMessage::StateChanged { .. } => {}
@@ -1868,7 +2095,7 @@ mod tests {
       id: 3,
       request: ClientRequest::RenameTab {
         id: first_tab,
-        name: "renamed".to_owned(),
+        name: Some("renamed".to_owned()),
       },
     })
     .expect("rename first Tab");
@@ -1880,7 +2107,8 @@ mod tests {
         }
         ServerMessage::TerminalOutput { .. }
         | ServerMessage::TerminalChanged(_)
-        | ServerMessage::Reply { .. } => {}
+        | ServerMessage::Reply { .. }
+        | ServerMessage::Created { .. } => {}
         message => panic!("unexpected Tab rename update: {message:?}"),
       }
     }
@@ -1944,6 +2172,7 @@ mod tests {
           break;
         }
         ServerMessage::Reply { .. }
+        | ServerMessage::Created { .. }
         | ServerMessage::StateChanged { .. }
         | ServerMessage::TerminalOutput { .. }
         | ServerMessage::TerminalChanged(_) => {}
@@ -2148,7 +2377,7 @@ mod tests {
     );
     write_frame(&mut client, &ClientMessage::Request {
       id: 4,
-      request: ClientRequest::NewTab,
+      request: ClientRequest::NewTab { name: None },
     })
     .expect("create Tab after directory edit");
     let state = read_state_with_active_tab_count(&mut client, 2);
@@ -2436,7 +2665,7 @@ mod tests {
 
     write_frame(&mut client, &ClientMessage::Request {
       id: 1,
-      request: ClientRequest::NewTab,
+      request: ClientRequest::NewTab { name: None },
     })
     .expect("create second Tab");
     let state = read_state_with_active_tab_count(&mut client, 2);
@@ -2472,7 +2701,8 @@ mod tests {
         ServerMessage::TerminalOutput { .. }
         | ServerMessage::TerminalChanged(_)
         | ServerMessage::StateChanged { .. }
-        | ServerMessage::Reply { .. } => {}
+        | ServerMessage::Reply { .. }
+        | ServerMessage::Created { .. } => {}
         message => panic!("unexpected server update: {message:?}"),
       }
     }
@@ -2574,13 +2804,6 @@ mod tests {
     let server = thread::spawn(move || run(server_endpoint).expect("server loop"));
     let mut client = connect_for_hello(&endpoint);
     let directory = std::env::current_dir().expect("current directory");
-    let default_workspace_id = format!(
-      "headless:{}",
-      directory
-        .file_name()
-        .expect("current directory has a final component")
-        .to_string_lossy()
-    );
     write_frame(
       &mut client,
       &ClientMessage::HeadlessHello(HeadlessHello {
@@ -2605,21 +2828,22 @@ mod tests {
         }
       };
 
-    assert_eq!(
+    let Ok(HeadlessResult::Created(session_id)) =
       request(&mut client, 1, HeadlessRequest::SessionCreate {
         name: Some("headless".to_owned()),
         workspace_name: Some("project".to_owned()),
-      },),
-      Ok(HeadlessResult::Accepted)
-    );
-    assert_eq!(
+      })
+    else {
+      panic!("session create should return the new Session id");
+    };
+    assert!(matches!(
       request(&mut client, 2, HeadlessRequest::WorkspaceCreate {
-        session_id: Some("headless".to_owned()),
+        session_id: Some(session_id.clone()),
         name: None,
         working_directory: directory,
-      },),
-      Ok(HeadlessResult::Accepted)
-    );
+      }),
+      Ok(HeadlessResult::Created(_))
+    ));
     assert!(
       request(&mut client, 3, HeadlessRequest::SessionCreate {
         name: Some("bad:name".to_owned()),
@@ -2628,51 +2852,62 @@ mod tests {
       .is_err()
     );
     let workspaces = request(&mut client, 4, HeadlessRequest::WorkspaceList {
-      session_id: Some("headless".to_owned()),
+      session_id: Some(session_id.clone()),
     })
     .expect("list Workspaces");
     let HeadlessResult::Workspaces(workspaces) = workspaces else {
       panic!("workspace list should return workspace data");
     };
-    assert_eq!(
-      workspaces
-        .iter()
-        .map(|workspace| workspace.id.clone())
-        .collect::<Vec<_>>(),
-      vec!["headless:project".to_owned(), default_workspace_id]
-    );
+    assert_eq!(workspaces.len(), 2);
+    assert_eq!(workspaces[0].name, "project");
+    let project_workspace = workspaces[0].id.clone();
 
-    assert_eq!(
+    let Ok(HeadlessResult::Created(extra_tab)) =
       request(&mut client, 5, HeadlessRequest::TabCreate {
-        workspace_id: Some("headless:project".to_owned()),
+        workspace_id: Some(project_workspace.clone()),
         name: Some("extra".to_owned()),
-      }),
-      Ok(HeadlessResult::Accepted)
-    );
+      })
+    else {
+      panic!("tab create should return the new Tab id");
+    };
     let tabs = request(&mut client, 6, HeadlessRequest::TabList {
-      workspace_id: Some("headless:project".to_owned()),
+      workspace_id: Some(project_workspace.clone()),
     })
     .expect("list Tabs");
     let HeadlessResult::Tabs(tabs) = tabs else {
       panic!("tab list should return tab data");
     };
-    assert!(tabs.iter().any(|tab| tab.id == "headless:project:extra"));
+    assert!(
+      tabs
+        .iter()
+        .any(|tab| tab.id == extra_tab && tab.name == "extra")
+    );
     assert_eq!(
       request(&mut client, 7, HeadlessRequest::TabRename {
-        id: Some("headless:project:extra".to_owned()),
-        name: "renamed-tab".to_owned(),
+        id: Some(extra_tab.clone()),
+        name: Some("renamed-tab".to_owned()),
       }),
       Ok(HeadlessResult::Accepted)
     );
     assert_eq!(
       request(&mut client, 8, HeadlessRequest::TabFocus {
-        id: Some("headless:project:renamed-tab".to_owned()),
+        id: Some(extra_tab.clone()),
+        index: None,
+        workspace_id: None,
+      }),
+      Ok(HeadlessResult::Accepted)
+    );
+    assert_eq!(
+      request(&mut client, 13, HeadlessRequest::TabFocus {
+        id: None,
+        index: Some(1),
+        workspace_id: Some(project_workspace.clone()),
       }),
       Ok(HeadlessResult::Accepted)
     );
     assert_eq!(
       request(&mut client, 9, HeadlessRequest::TabRemove {
-        id: Some("headless:project:renamed-tab".to_owned()),
+        id: Some(extra_tab.clone()),
       }),
       Ok(HeadlessResult::Accepted)
     );
@@ -2684,23 +2919,141 @@ mod tests {
       });
     assert_eq!(
       request(&mut client, 10, HeadlessRequest::SessionRename {
-        id: Some("headless".to_owned()),
+        id: Some(session_id.clone()),
         name: "renamed".to_owned(),
       },),
       Ok(HeadlessResult::Accepted)
     );
     let workspaces = request(&mut client, 11, HeadlessRequest::WorkspaceList {
-      session_id: Some("renamed".to_owned()),
+      session_id: Some(session_id.clone()),
     })
     .expect("list Workspaces after Session rename");
     let HeadlessResult::Workspaces(workspaces) = workspaces else {
       panic!("workspace list should return workspace data");
     };
-    assert_eq!(workspaces[0].id, "renamed:project");
+    assert_eq!(workspaces[0].name, "project");
     assert_eq!(read_state_with_session_name(&mut attached, "renamed").number, "renamed");
 
     assert_eq!(request(&mut client, 12, HeadlessRequest::StopServer), Ok(HeadlessResult::Accepted));
     drop(attached);
+    drop(client);
+    server
+      .join()
+      .expect("Server terminates after headless stop");
+  }
+
+  #[test]
+  fn headless_last_requests_toggle_focus_and_warn_when_unchanged() {
+    let endpoint = Endpoint::try_new(Some(&format!("headless-last-test-{}", std::process::id())))
+      .expect("test endpoint");
+    let server_endpoint = endpoint.clone();
+    let server = thread::spawn(move || run(server_endpoint).expect("server loop"));
+    let mut client = connect_for_hello(&endpoint);
+    let directory = std::env::current_dir().expect("current directory");
+    write_frame(
+      &mut client,
+      &ClientMessage::HeadlessHello(HeadlessHello {
+        protocol_version: zmux::protocol::PROTOCOL_VERSION,
+        working_directory: directory.clone(),
+        shell: "/bin/sh".into(),
+        environment: vec![("SHELL".to_owned(), "/bin/sh".to_owned())],
+      }),
+    )
+    .expect("send headless hello");
+
+    let request =
+      |client: &mut interprocess::local_socket::prelude::LocalSocketStream, id, request| {
+        write_frame(client, &ClientMessage::HeadlessRequest { id, request })
+          .expect("send headless request");
+        match read_frame::<_, ServerMessage>(client).expect("read headless reply") {
+          ServerMessage::HeadlessReply {
+            id: reply_id,
+            result,
+          } if reply_id == id => result,
+          message => panic!("unexpected headless response: {message:?}"),
+        }
+      };
+
+    let Ok(HeadlessResult::Created(session_id)) =
+      request(&mut client, 1, HeadlessRequest::SessionCreate {
+        name: Some("last".to_owned()),
+        workspace_name: Some("project".to_owned()),
+      })
+    else {
+      panic!("session create should return the new Session id");
+    };
+    assert!(matches!(
+      request(&mut client, 2, HeadlessRequest::WorkspaceCreate {
+        session_id: Some(session_id.clone()),
+        name: Some("other".to_owned()),
+        working_directory: directory,
+      }),
+      Ok(HeadlessResult::Created(_))
+    ));
+    let Ok(HeadlessResult::Workspaces(workspaces)) =
+      request(&mut client, 14, HeadlessRequest::WorkspaceList {
+        session_id: Some(session_id.clone()),
+      })
+    else {
+      panic!("workspace list should return workspace data");
+    };
+    let project = workspaces[0].id.clone();
+    assert_eq!(
+      request(&mut client, 3, HeadlessRequest::WorkspaceLast {
+        session_id: Some(session_id.clone()),
+      }),
+      Ok(HeadlessResult::Accepted)
+    );
+    assert_eq!(
+      request(&mut client, 4, HeadlessRequest::WorkspaceLast {
+        session_id: Some(session_id.clone()),
+      }),
+      Ok(HeadlessResult::Accepted)
+    );
+
+    assert_eq!(
+      request(&mut client, 5, HeadlessRequest::TabLast {
+        workspace_id: Some(project.clone()),
+      }),
+      Ok(HeadlessResult::Warning("No previous Tab in this Workspace".to_owned()))
+    );
+    let Ok(HeadlessResult::Created(second)) = request(&mut client, 6, HeadlessRequest::TabCreate {
+      workspace_id: Some(project.clone()),
+      name: Some("second".to_owned()),
+    }) else {
+      panic!("tab create should return the new Tab id");
+    };
+    assert_eq!(
+      request(&mut client, 7, HeadlessRequest::TabLast {
+        workspace_id: Some(project.clone()),
+      }),
+      Ok(HeadlessResult::Accepted)
+    );
+    assert_eq!(
+      request(&mut client, 8, HeadlessRequest::TabRemove { id: Some(second) }),
+      Ok(HeadlessResult::Accepted)
+    );
+    assert_eq!(
+      request(&mut client, 9, HeadlessRequest::TabLast {
+        workspace_id: Some(project.clone()),
+      }),
+      Ok(HeadlessResult::Warning("The previous Tab was removed".to_owned()))
+    );
+
+    assert!(
+      request(&mut client, 10, HeadlessRequest::WorkspaceLast {
+        session_id: Some("missing".to_owned()),
+      })
+      .is_err()
+    );
+    assert!(
+      request(&mut client, 11, HeadlessRequest::TabLast {
+        workspace_id: Some("last".to_owned()),
+      })
+      .is_err()
+    );
+
+    assert_eq!(request(&mut client, 12, HeadlessRequest::StopServer), Ok(HeadlessResult::Accepted));
     drop(client);
     server
       .join()
@@ -2758,8 +3111,13 @@ impl ServerState {
             },
             workspace_name,
           )
-          .map(|_| HeadlessResult::Accepted)
           .map_err(|error| error.to_string())
+          .and_then(|name| {
+            self
+              .session(&name)
+              .map(|session| HeadlessResult::Created(session.id.to_string()))
+              .ok_or_else(|| "Session was not created".to_owned())
+          })
       }
       HeadlessRequest::SessionRename { id, name } => self.headless_rename_session(id, name),
       HeadlessRequest::SessionRemove { id } => self.headless_remove_session(id),
@@ -2778,14 +3136,21 @@ impl ServerState {
         working_directory,
       } => self.headless_workspace_setcwd(id, working_directory),
       HeadlessRequest::WorkspaceFocus { id } => self.headless_workspace_focus(id),
+      HeadlessRequest::WorkspaceLast { session_id } => self.headless_workspace_last(session_id),
       HeadlessRequest::WorkspaceRemove { id } => self.headless_workspace_remove(id),
       HeadlessRequest::TabCreate { workspace_id, name } => {
         self.headless_create_tab(workspace_id, name)
       }
       HeadlessRequest::TabList { workspace_id } => self.headless_tab_list(workspace_id),
       HeadlessRequest::TabRename { id, name } => self.headless_tab_rename(id, name),
-      HeadlessRequest::TabFocus { id } => self.headless_tab_focus(id),
+      HeadlessRequest::TabFocus {
+        id,
+        index,
+        workspace_id,
+      } => self.headless_tab_focus(id, index, workspace_id),
+      HeadlessRequest::TabLast { workspace_id } => self.headless_tab_last(workspace_id),
       HeadlessRequest::TabRemove { id } => self.headless_tab_remove(id),
+      HeadlessRequest::TabMove { id, index } => self.headless_tab_move(id, index),
     })();
     sender.send(ServerMessage::HeadlessReply {
       id: request_id,
@@ -2799,7 +3164,7 @@ impl ServerState {
       .sessions
       .iter()
       .map(|session| HeadlessSession {
-        id: session.model.name().get().to_owned(),
+        id: session.id.to_string(),
         name: session.model.name().get().to_owned(),
         workspaces: session.model.workspaces().len(),
         tabs: session.tabs.len(),
@@ -2819,7 +3184,10 @@ impl ServerState {
     id: Option<String>,
     name: String,
   ) -> Result<HeadlessResult, String> {
-    let old = id.ok_or("Session target is required in headless mode")?;
+    let id = Self::parse_runtime_target(id, "Session")?;
+    let old = self
+      .session_name_for_id(id)
+      .ok_or_else(|| format!("Session {id} does not exist"))?;
     Self::validate_name(&name)?;
     if old != name
       && self
@@ -2846,11 +3214,13 @@ impl ServerState {
     &mut self,
     id: Option<String>,
   ) -> Result<HeadlessResult, String> {
-    let id = id.ok_or("Session target is required in headless mode")?;
-    if self.session(&id).is_none() {
-      return Err(format!("Session {id} does not exist"));
-    }
-    self.close_session(&id).map_err(|error| error.to_string())?;
+    let id = Self::parse_runtime_target(id, "Session")?;
+    let name = self
+      .session_name_for_id(id)
+      .ok_or_else(|| format!("Session {id} does not exist"))?;
+    self
+      .close_session(&name)
+      .map_err(|error| error.to_string())?;
     Ok(HeadlessResult::Accepted)
   }
 
@@ -2860,43 +3230,67 @@ impl ServerState {
     name: Option<String>,
     directory: PathBuf,
   ) -> Result<HeadlessResult, String> {
-    let session = session_id.ok_or("Session target is required in headless mode")?;
+    let session_id = Self::parse_runtime_target(session_id, "Session")?;
+    let session = self
+      .session_name_for_id(session_id)
+      .ok_or_else(|| format!("Session {session_id} does not exist"))?;
     if let Some(name) = &name {
       Self::validate_name(name)?;
     }
-    self.create_workspace(&session, directory, name)?;
-    Ok(HeadlessResult::Accepted)
+    let workspace_id = self.create_workspace(&session, directory, name)?;
+    Ok(HeadlessResult::Created(workspace_id.get().to_string()))
   }
 
-  pub(super) fn split_workspace_id(id: Option<String>) -> Result<(String, String), String> {
-    let value = id.ok_or("Workspace target is required in headless mode")?;
-    let mut parts = value.splitn(2, ':');
-    Ok((
-      parts.next().unwrap_or_default().to_owned(),
-      parts
-        .next()
-        .ok_or("Workspace ID must be qualified")?
-        .to_owned(),
-    ))
+  pub(super) fn parse_runtime_target(id: Option<String>, label: &str) -> Result<u64, String> {
+    let value = id.ok_or_else(|| format!("{label} target is required in headless mode"))?;
+    value
+      .parse()
+      .map_err(|_| format!("{label} ID must be a numeric identifier"))
   }
 
-  pub(super) fn split_tab_id(id: Option<String>) -> Result<(String, String, String), String> {
-    let value = id.ok_or("Tab target is required in headless mode")?;
-    let mut parts = value.splitn(3, ':');
-    Ok((
-      parts.next().unwrap_or_default().to_owned(),
-      parts.next().ok_or("Tab ID must be qualified")?.to_owned(),
-      parts.next().ok_or("Tab ID must be qualified")?.to_owned(),
-    ))
+  fn session_name_for_id(&self, id: u64) -> Option<String> {
+    self
+      .sessions
+      .iter()
+      .find(|session| session.id == id)
+      .map(|session| session.model.name().get().to_owned())
+  }
+
+  /// Returns the Session name and Workspace identifier for a Workspace id.
+  fn workspace_location(&self, id: u64) -> Option<(String, WorkspaceId)> {
+    self.sessions.iter().find_map(|session| {
+      session
+        .model
+        .workspaces()
+        .iter()
+        .find(|workspace| workspace.id().get() == id)
+        .map(|workspace| (session.model.name().get().to_owned(), workspace.id()))
+    })
+  }
+
+  /// Returns the Session name, Workspace identifier, and Tab identifier for a Tab id.
+  fn tab_location(&self, id: u64) -> Option<(String, WorkspaceId, TabId)> {
+    self.sessions.iter().find_map(|session| {
+      session.model.workspaces().iter().find_map(|workspace| {
+        workspace
+          .tabs()
+          .iter()
+          .find(|tab| tab.get() == id)
+          .map(|tab| (session.model.name().get().to_owned(), workspace.id(), *tab))
+      })
+    })
   }
 
   pub(super) fn headless_workspace_list(
     &self,
     session_id: Option<String>,
   ) -> Result<HeadlessResult, String> {
-    let session_id = session_id.ok_or("Session target is required in headless mode")?;
+    let session_id = Self::parse_runtime_target(session_id, "Session")?;
+    let session_name = self
+      .session_name_for_id(session_id)
+      .ok_or_else(|| format!("Session {session_id} does not exist"))?;
     let session = self
-      .session(&session_id)
+      .session(&session_name)
       .ok_or_else(|| format!("Session {session_id} does not exist"))?;
     Ok(HeadlessResult::Workspaces(
       session
@@ -2904,7 +3298,7 @@ impl ServerState {
         .workspaces()
         .iter()
         .map(|workspace| HeadlessWorkspace {
-          id: format!("{}:{}", session_id, workspace.name()),
+          id: workspace.id().get().to_string(),
           name: workspace.name().into_owned(),
           working_directory: workspace.working_directory().to_path_buf(),
           active: session.model.active_workspace_id() == Some(workspace.id()),
@@ -2919,38 +3313,22 @@ impl ServerState {
     name: String,
   ) -> Result<HeadlessResult, String> {
     Self::validate_name(&name)?;
-    let (session_id, old_name) = Self::split_workspace_id(id)?;
+    let id = Self::parse_runtime_target(id, "Workspace")?;
+    let (session_id, workspace_id) = self
+      .workspace_location(id)
+      .ok_or_else(|| format!("Workspace {id} does not exist"))?;
     if self.session(&session_id).is_some_and(|session| {
       session
         .model
         .workspaces()
         .iter()
-        .any(|workspace| workspace.name() == old_name)
+        .any(|workspace| workspace.id() != workspace_id && workspace.name() == name)
     }) {
-      if old_name != name
-        && self.session(&session_id).is_some_and(|session| {
-          session
-            .model
-            .workspaces()
-            .iter()
-            .any(|workspace| workspace.name() == name)
-        })
-      {
-        return Err(format!("Workspace {name} already exists"));
-      }
-    } else {
-      return Err(format!("Workspace {session_id}:{old_name} does not exist"));
+      return Err(format!("Workspace {name} already exists"));
     }
     let session = self
       .session_mut(&session_id)
       .ok_or("Session no longer exists")?;
-    let workspace_id = session
-      .model
-      .workspaces()
-      .iter()
-      .find(|workspace| workspace.name() == old_name)
-      .map(|workspace| workspace.id())
-      .ok_or("Workspace does not exist")?;
     session
       .model
       .workspace_mut(workspace_id)
@@ -2968,17 +3346,13 @@ impl ServerState {
     if !directory.is_dir() {
       return Err(format!("working directory does not exist: {}", directory.display()));
     }
-    let (session_id, name) = Self::split_workspace_id(id)?;
+    let id = Self::parse_runtime_target(id, "Workspace")?;
+    let (session_id, workspace_id) = self
+      .workspace_location(id)
+      .ok_or("Workspace does not exist")?;
     let session = self
       .session_mut(&session_id)
       .ok_or("Session does not exist")?;
-    let workspace_id = session
-      .model
-      .workspaces()
-      .iter()
-      .find(|workspace| workspace.name() == name)
-      .map(|workspace| workspace.id())
-      .ok_or("Workspace does not exist")?;
     session
       .model
       .workspace_mut(workspace_id)
@@ -2992,17 +3366,9 @@ impl ServerState {
     &mut self,
     id: Option<String>,
   ) -> Result<HeadlessResult, String> {
-    let (session_id, name) = Self::split_workspace_id(id)?;
-    let workspace_id = self
-      .session(&session_id)
-      .and_then(|session| {
-        session
-          .model
-          .workspaces()
-          .iter()
-          .find(|workspace| workspace.name() == name)
-          .map(|workspace| workspace.id())
-      })
+    let id = Self::parse_runtime_target(id, "Workspace")?;
+    let (session_id, workspace_id) = self
+      .workspace_location(id)
       .ok_or("Workspace does not exist")?;
     self
       .session_mut(&session_id)
@@ -3017,16 +3383,19 @@ impl ServerState {
     &mut self,
     id: Option<String>,
   ) -> Result<HeadlessResult, String> {
-    let (session_id, name) = Self::split_workspace_id(id)?;
-    let (workspace_id, tabs) = self
+    let id = Self::parse_runtime_target(id, "Workspace")?;
+    let (session_id, workspace_id) = self
+      .workspace_location(id)
+      .ok_or("Workspace does not exist")?;
+    let tabs = self
       .session(&session_id)
       .and_then(|session| {
         session
           .model
           .workspaces()
           .iter()
-          .find(|workspace| workspace.name() == name)
-          .map(|workspace| (workspace.id(), workspace.tabs().to_vec()))
+          .find(|workspace| workspace.id() == workspace_id)
+          .map(|workspace| workspace.tabs().to_vec())
       })
       .ok_or("Workspace does not exist")?;
     let outcome = self
@@ -3054,69 +3423,33 @@ impl ServerState {
     workspace_id: Option<String>,
     name: Option<String>,
   ) -> Result<HeadlessResult, String> {
-    let (session_id, workspace_name) = Self::split_workspace_id(workspace_id)?;
-    let id = self
-      .session(&session_id)
-      .and_then(|session| {
-        session
-          .model
-          .workspaces()
-          .iter()
-          .find(|workspace| workspace.name() == workspace_name)
-          .map(|workspace| workspace.id())
-      })
+    let workspace_id = Self::parse_runtime_target(workspace_id, "Workspace")?;
+    let (session_id, id) = self
+      .workspace_location(workspace_id)
       .ok_or("Workspace does not exist")?;
-    if let Some(name) = &name {
-      Self::validate_name(name)?;
-      if self.session(&session_id).is_some_and(|session| {
-        session
-          .model
-          .workspaces()
-          .iter()
-          .find(|workspace| workspace.id() == id)
-          .is_some_and(|workspace| {
-            workspace.tabs().iter().any(|tab_id| {
-              session
-                .tabs
-                .get(tab_id)
-                .is_some_and(|tab| tab.name == *name)
-            })
-          })
-      }) {
-        return Err(format!("Tab {name} already exists in Workspace {workspace_name}"));
-      }
-    }
     self
       .session_mut(&session_id)
       .ok_or("Session does not exist")?
       .model
       .select_workspace(id);
-    self.create_tab(&session_id)?;
-    if let Some(name) = name {
-      let tab_id = self
-        .session(&session_id)
-        .and_then(|session| session.model.active_tab());
-      if let Some(tab_id) = tab_id
-        && let Some(session) = self.session_mut(&session_id)
-        && let Some(tab) = session.tabs.get_mut(&tab_id)
-      {
-        tab.name = name;
-      }
-    }
-    Ok(HeadlessResult::Accepted)
+    let tab_id = self.create_tab(&session_id, name.filter(|name| !name.is_empty()))?;
+    Ok(HeadlessResult::Created(tab_id.get().to_string()))
   }
 
   pub(super) fn headless_tab_list(
     &self,
     workspace_id: Option<String>,
   ) -> Result<HeadlessResult, String> {
-    let (session_id, workspace_name) = Self::split_workspace_id(workspace_id)?;
+    let workspace_id = Self::parse_runtime_target(workspace_id, "Workspace")?;
+    let (session_id, workspace_id) = self
+      .workspace_location(workspace_id)
+      .ok_or("Workspace does not exist")?;
     let session = self.session(&session_id).ok_or("Session does not exist")?;
     let workspace = session
       .model
       .workspaces()
       .iter()
-      .find(|workspace| workspace.name() == workspace_name)
+      .find(|workspace| workspace.id() == workspace_id)
       .ok_or("Workspace does not exist")?;
     Ok(HeadlessResult::Tabs(
       workspace
@@ -3124,8 +3457,8 @@ impl ServerState {
         .iter()
         .filter_map(|id| session.tabs.get(id))
         .map(|tab| HeadlessTab {
-          id: format!("{}:{}:{}", session_id, workspace_name, tab.name),
-          name: tab.name.clone(),
+          id: tab.id.get().to_string(),
+          name: tab.name.clone().unwrap_or_default(),
           process: tab.process.clone(),
           directory: tab.directory.clone(),
           exit_code: tab.exit_code,
@@ -3138,65 +3471,108 @@ impl ServerState {
   pub(super) fn headless_tab_rename(
     &mut self,
     id: Option<String>,
-    name: String,
+    name: Option<String>,
   ) -> Result<HeadlessResult, String> {
-    let (session_id, workspace_name, old_name) = Self::split_tab_id(id)?;
-    Self::validate_name(&name)?;
+    let id = Self::parse_runtime_target(id, "Tab")?;
+    let (session_id, _, tab_id) = self.tab_location(id).ok_or("Tab does not exist")?;
     let session = self
       .session_mut(&session_id)
       .ok_or("Session does not exist")?;
-    let workspace = session
-      .model
-      .workspaces()
-      .iter()
-      .find(|workspace| workspace.name() == workspace_name)
-      .ok_or("Workspace does not exist")?;
-    let tab_id = workspace
-      .tabs()
-      .iter()
-      .find(|id| session.tabs.get(id).is_some_and(|tab| tab.name == old_name))
-      .copied()
-      .ok_or("Tab does not exist")?;
-    if old_name != name
-      && workspace
-        .tabs()
-        .iter()
-        .any(|id| session.tabs.get(id).is_some_and(|tab| tab.name == name))
-    {
-      return Err(format!("Tab {name} already exists"));
-    }
     session
       .tabs
       .get_mut(&tab_id)
       .ok_or("Tab does not exist")?
-      .name = name;
+      .name = name.filter(|name| !name.is_empty());
     self.broadcast_state(&session_id)?;
     Ok(HeadlessResult::Accepted)
+  }
+
+  pub(super) fn headless_workspace_last(
+    &mut self,
+    session_id: Option<String>,
+  ) -> Result<HeadlessResult, String> {
+    let session_id = Self::parse_runtime_target(session_id, "Session")?;
+    let session_name = self
+      .session_name_for_id(session_id)
+      .ok_or_else(|| format!("Session {session_id} does not exist"))?;
+    Ok(
+      self
+        .focus_last_workspace(&session_name)?
+        .map_or(HeadlessResult::Accepted, HeadlessResult::Warning),
+    )
+  }
+
+  pub(super) fn headless_tab_last(
+    &mut self,
+    workspace_id: Option<String>,
+  ) -> Result<HeadlessResult, String> {
+    let workspace_id = Self::parse_runtime_target(workspace_id, "Workspace")?;
+    let (session_id, workspace_id) = self
+      .workspace_location(workspace_id)
+      .ok_or("Workspace does not exist")?;
+    Ok(
+      self
+        .focus_last_tab(&session_id, workspace_id)?
+        .map_or(HeadlessResult::Accepted, HeadlessResult::Warning),
+    )
   }
 
   pub(super) fn headless_tab_focus(
     &mut self,
     id: Option<String>,
+    index: Option<usize>,
+    workspace_id: Option<String>,
   ) -> Result<HeadlessResult, String> {
-    let (session_id, workspace_name, tab_name) = Self::split_tab_id(id)?;
+    let (session_id, workspace_id, tab_id) = match (id, index) {
+      (Some(id), None) => {
+        let id = Self::parse_runtime_target(Some(id), "Tab")?;
+        self.tab_location(id).ok_or("Tab does not exist")?
+      }
+      (None, Some(index)) => {
+        let workspace_id = Self::parse_runtime_target(workspace_id, "Workspace")?;
+        let (session_id, workspace_id) = self
+          .workspace_location(workspace_id)
+          .ok_or("Workspace does not exist")?;
+        let tab_id = self
+          .session(&session_id)
+          .and_then(|session| {
+            session
+              .model
+              .workspaces()
+              .iter()
+              .find(|workspace| workspace.id() == workspace_id)
+              .and_then(|workspace| workspace.tab_at_index(index))
+          })
+          .ok_or("Tab does not exist")?;
+        (session_id, workspace_id, tab_id)
+      }
+      _ => return Err("tab focus requires exactly one of id or index".to_owned()),
+    };
     let session = self
       .session_mut(&session_id)
       .ok_or("Session does not exist")?;
-    let (workspace_id, workspace_tabs) = session
-      .model
-      .workspaces()
-      .iter()
-      .find(|workspace| workspace.name() == workspace_name)
-      .map(|workspace| (workspace.id(), workspace.tabs().to_vec()))
-      .ok_or("Workspace does not exist")?;
-    let tab_id = workspace_tabs
-      .iter()
-      .find(|id| session.tabs.get(id).is_some_and(|tab| tab.name == tab_name))
-      .copied()
-      .ok_or("Tab does not exist")?;
     session.model.select_workspace(workspace_id);
     session.model.select_tab(tab_id);
     self.broadcast_state(&session_id)?;
+    Ok(HeadlessResult::Accepted)
+  }
+
+  pub(super) fn headless_tab_move(
+    &mut self,
+    id: Option<String>,
+    index: i64,
+  ) -> Result<HeadlessResult, String> {
+    let id = Self::parse_runtime_target(id, "Tab")?;
+    let (session_id, _, tab_id) = self.tab_location(id).ok_or("Tab does not exist")?;
+    let changes = self
+      .session_mut(&session_id)
+      .ok_or("Session does not exist")?
+      .model
+      .move_tab(tab_id, index)
+      .map_err(|error| error.to_string())?;
+    if !changes.is_empty() {
+      self.broadcast_state(&session_id)?;
+    }
     Ok(HeadlessResult::Accepted)
   }
 
@@ -3204,29 +3580,8 @@ impl ServerState {
     &mut self,
     id: Option<String>,
   ) -> Result<HeadlessResult, String> {
-    let (session_id, workspace_name, tab_name) = Self::split_tab_id(id)?;
-    let tab_id = self
-      .session(&session_id)
-      .and_then(|session| {
-        session
-          .model
-          .workspaces()
-          .iter()
-          .find(|workspace| workspace.name() == workspace_name)
-      })
-      .and_then(|workspace| {
-        workspace
-          .tabs()
-          .iter()
-          .find(|id| {
-            self
-              .session(&session_id)
-              .and_then(|session| session.tabs.get(id))
-              .is_some_and(|tab| tab.name == tab_name)
-          })
-          .copied()
-      })
-      .ok_or("Tab does not exist")?;
+    let id = Self::parse_runtime_target(id, "Tab")?;
+    let (session_id, _, tab_id) = self.tab_location(id).ok_or("Tab does not exist")?;
     let outcome = self
       .session_mut(&session_id)
       .ok_or("Session does not exist")?

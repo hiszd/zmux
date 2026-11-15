@@ -186,6 +186,18 @@ local function open_edit()
 	dialog.show()
 end
 
+-- Opens the Session picker over the Session names from `cmd.session.list()`,
+-- which is a snapshot. Without a callback, the chosen Session is focused.
+function session_ui.pick(callback)
+	local names = cmd.session.list()
+	callback = callback or function(name)
+		if name and not (g.session and g.session.number == name) then
+			cmd.session.focus({ name = name })
+		end
+	end
+	cmd.ui.pick.item(names, callback, { title = "Choose Session" })
+end
+
 function session_ui.create()
 	open_create()
 end

@@ -13,11 +13,11 @@ A TUI connected to the Server that sends commands and displays current applicati
 _Avoid_: Server (the process owning sessions)
 
 **Session**:
-A server-owned collection of one or more Workspaces, identified by a unique string name, that retains its active Workspace while Clients detach or switch away. A Session remains alive when its Clients detach and ends when it is killed, its last Workspace closes, or its Server stops.
+A server-owned collection of one or more Workspaces, identified by a stable numeric id (a string to Lua and headless callers) and a unique user-facing Session Name, that retains its active Workspace while Clients detach or switch away. A Session remains alive when its Clients detach and ends when it is killed, its last Workspace closes, or its Server stops.
 _Avoid_: Application process (a Server may own multiple Sessions)
 
 **Session Name**:
-The string used to identify a Session to users. `new NAME` attaches a Client to an existing Session or creates the named Session when it does not exist; `new NAME --strict` fails if it already exists. Launching without a target creates a Session with the first unused numeric name represented as a string.
+The user-facing name of a Session. Renaming it does not change its id. `new NAME` attaches a Client to an existing Session or creates the named Session when it does not exist; `new NAME --strict` fails if it already exists. Launching without a target creates a Session with the first unused numeric name represented as a string.
 _Avoid_: Session Number (numeric names are still strings)
 
 **Workspace**:
@@ -25,7 +25,7 @@ A grouping of Tabs within a Session with a working directory used as the startin
 _Avoid_: Session (the parent collection); Tab (one PTY)
 
 **Tab**:
-One PTY-backed terminal within a Workspace; it can be selected by an attached Client. A Tab's shell may change its own current directory independently of the Workspace's directory.
+One PTY-backed terminal within a Workspace, identified by a stable numeric id that is unique across the Server; it can be selected by an attached Client. A Tab may have an optional custom name, which need not be unique; without one, the Bar shows the foreground process name, or only the index. A Tab's shell may change its own current directory independently of the Workspace's directory.
 _Avoid_: Session (the top-level collection); Window (ambiguous with terminal-emulator windows)
 
 **Shared PTY Geometry**:
@@ -91,3 +91,10 @@ _Avoid_: Theme (when referring to one Bar's style)
 **Fuzzy Picker**:
 A generic focus-taking overlay that fuzzy-filters a supplied list of items and invokes its completion callback with the selected item on Enter, or no item on Escape.
 _Avoid_: Bar (a Fuzzy Picker temporarily owns keyboard focus)
+
+## Output Channels
+
+- **Warnings** report a request that succeeded without changing state, such as focusing "last" with no previous item. Headless and CLI warnings go to stdout and exit zero. TUI warnings are shown with `cmd.ui.notify` at level `warn`.
+- **Errors** report a failed request. Headless and CLI errors go to stderr and produce a nonzero exit status. TUI errors are shown with `cmd.ui.notify` at level `err` and stored in `g.last_error`.
+- _Avoid_: printing a warning to stderr, or treating a no-op warning as a failure.
+

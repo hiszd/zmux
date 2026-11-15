@@ -48,10 +48,11 @@ pub enum ScriptInput {
   Source(String),
 }
 
-pub fn list_workspaces(
+/// Sends one headless request on a fresh connection and returns its result.
+pub fn send_request(
   endpoint: &Endpoint,
-  session_id: String,
-) -> Result<Vec<HeadlessWorkspace>, Box<dyn std::error::Error>> {
+  request: HeadlessRequest,
+) -> Result<HeadlessResult, Box<dyn std::error::Error>> {
   let mut stream = transport::connect(endpoint)?;
   write_frame(
     &mut stream,
@@ -64,22 +65,38 @@ pub fn list_workspaces(
       environment: std::env::vars().collect(),
     }),
   )?;
-  write_frame(&mut stream, &ClientMessage::HeadlessRequest {
-    id: 1,
-    request: HeadlessRequest::WorkspaceList {
-      session_id: Some(session_id),
-    },
-  })?;
+  write_frame(&mut stream, &ClientMessage::HeadlessRequest { id: 1, request })?;
   let response: ServerMessage = read_frame(&mut stream)?;
   match response {
     ServerMessage::HeadlessReply {
       id: 1,
-      result: Ok(HeadlessResult::Workspaces(workspaces)),
-    } => Ok(workspaces),
+      result: Ok(result),
+    } => Ok(result),
     ServerMessage::HeadlessReply {
       id: 1,
       result: Err(error),
     } => Err(io::Error::other(error).into()),
+    other => Err(format!("unexpected server response: {other:?}").into()),
+  }
+}
+
+pub fn list_sessions(
+  endpoint: &Endpoint,
+) -> Result<Vec<HeadlessSession>, Box<dyn std::error::Error>> {
+  match send_request(endpoint, HeadlessRequest::SessionList)? {
+    HeadlessResult::Sessions(sessions) => Ok(sessions),
+    other => Err(format!("unexpected server response: {other:?}").into()),
+  }
+}
+
+pub fn list_workspaces(
+  endpoint: &Endpoint,
+  session_id: String,
+) -> Result<Vec<HeadlessWorkspace>, Box<dyn std::error::Error>> {
+  match send_request(endpoint, HeadlessRequest::WorkspaceList {
+    session_id: Some(session_id),
+  })? {
+    HeadlessResult::Workspaces(workspaces) => Ok(workspaces),
     other => Err(format!("unexpected server response: {other:?}").into()),
   }
 }
@@ -192,9 +209,15 @@ pub fn run(
     match result {
       Ok(value) => {
         g.set("last_error", Value::Nil)?;
+        if let HeadlessResult::Warning(message) = &value {
+          println!("{message}");
+        }
         if let Some(callback) = pending.callback.take() {
-          let lua_value = result_to_lua(&lua, value)?;
-          if let Err(error) = callback.call::<()>(lua_value) {
+          let called = match value {
+            HeadlessResult::Created(id) => callback.call::<()>(id),
+            other => callback.call::<()>(result_to_lua(&lua, other)?),
+          };
+          if let Err(error) = called {
             let message = error.to_string();
             log_script_error(&message);
             eprintln!("zmux run: {message}");
@@ -250,12 +273,15 @@ fn register_commands(
   add(workspace, "rename", queue.clone(), parse_workspace_rename)?;
   add(workspace, "setcwd", queue.clone(), parse_workspace_setcwd)?;
   add(workspace, "focus", queue.clone(), parse_workspace_focus)?;
+  add(workspace, "last", queue.clone(), parse_workspace_last)?;
   add(workspace, "remove", queue.clone(), parse_workspace_remove)?;
   add(tab, "create", queue.clone(), parse_tab_create)?;
   add(tab, "list", queue.clone(), parse_tab_list)?;
   add(tab, "rename", queue.clone(), parse_tab_rename)?;
   add(tab, "focus", queue.clone(), parse_tab_focus)?;
+  add(tab, "last", queue.clone(), parse_tab_last)?;
   add(tab, "remove", queue.clone(), parse_tab_remove)?;
+  add(tab, "move", queue.clone(), parse_tab_move)?;
   add(server, "stop", queue.clone(), |_| Ok((HeadlessRequest::StopServer, None)))?;
   Ok(())
 }
@@ -298,7 +324,7 @@ fn parse_session_create(
       name,
       workspace_name,
     },
-    None,
+    callback(values.get(2))?,
   ))
 }
 fn parse_session_list(
@@ -351,7 +377,7 @@ fn parse_workspace_create(
       name: option_name(Some(opts))?,
       working_directory: directory.into(),
     },
-    None,
+    callback(values.get(2))?,
   ))
 }
 fn parse_workspace_list(
@@ -392,9 +418,11 @@ fn parse_workspace_setcwd(
 fn parse_workspace_focus(
   values: Variadic<Value>,
 ) -> mlua::Result<(HeadlessRequest, Option<Function>)> {
+  let options = table(values.first())?
+    .ok_or_else(|| mlua::Error::external("workspace focus requires an options table"))?;
   Ok((
     HeadlessRequest::WorkspaceFocus {
-      id: string(values.first(), "Workspace ID")?,
+      id: options.get("id")?,
     },
     None,
   ))
@@ -409,6 +437,24 @@ fn parse_workspace_remove(
     None,
   ))
 }
+fn parse_workspace_last(
+  values: Variadic<Value>,
+) -> mlua::Result<(HeadlessRequest, Option<Function>)> {
+  Ok((
+    HeadlessRequest::WorkspaceLast {
+      session_id: string(values.first(), "Session ID")?,
+    },
+    None,
+  ))
+}
+fn parse_tab_last(values: Variadic<Value>) -> mlua::Result<(HeadlessRequest, Option<Function>)> {
+  Ok((
+    HeadlessRequest::TabLast {
+      workspace_id: string(values.first(), "Workspace ID")?,
+    },
+    None,
+  ))
+}
 fn parse_tab_create(values: Variadic<Value>) -> mlua::Result<(HeadlessRequest, Option<Function>)> {
   let opts = table(values.get(1))?;
   Ok((
@@ -416,7 +462,7 @@ fn parse_tab_create(values: Variadic<Value>) -> mlua::Result<(HeadlessRequest, O
       workspace_id: string(values.first(), "Workspace ID")?,
       name: option_name(opts)?,
     },
-    None,
+    callback(values.get(2))?,
   ))
 }
 fn parse_tab_list(values: Variadic<Value>) -> mlua::Result<(HeadlessRequest, Option<Function>)> {
@@ -431,16 +477,19 @@ fn parse_tab_rename(values: Variadic<Value>) -> mlua::Result<(HeadlessRequest, O
   Ok((
     HeadlessRequest::TabRename {
       id: string(values.first(), "Tab ID")?,
-      name: string(values.get(1), "new name")?
-        .ok_or_else(|| mlua::Error::external("new name is required"))?,
+      name: string(values.get(1), "tab name")?,
     },
     None,
   ))
 }
 fn parse_tab_focus(values: Variadic<Value>) -> mlua::Result<(HeadlessRequest, Option<Function>)> {
+  let options = table(values.first())?
+    .ok_or_else(|| mlua::Error::external("tab focus requires an options table"))?;
   Ok((
     HeadlessRequest::TabFocus {
-      id: string(values.first(), "Tab ID")?,
+      id: options.get("id")?,
+      index: options.get("index")?,
+      workspace_id: options.get("workspace_id")?,
     },
     None,
   ))
@@ -449,6 +498,20 @@ fn parse_tab_remove(values: Variadic<Value>) -> mlua::Result<(HeadlessRequest, O
   Ok((
     HeadlessRequest::TabRemove {
       id: string(values.first(), "Tab ID")?,
+    },
+    None,
+  ))
+}
+
+fn parse_tab_move(values: Variadic<Value>) -> mlua::Result<(HeadlessRequest, Option<Function>)> {
+  let index = match values.get(1) {
+    Some(Value::Integer(index)) => *index,
+    _ => return Err(mlua::Error::external("tab index must be an integer")),
+  };
+  Ok((
+    HeadlessRequest::TabMove {
+      id: string(values.first(), "Tab ID")?,
+      index,
     },
     None,
   ))
@@ -472,7 +535,7 @@ fn result_to_lua(lua: &Lua, result: HeadlessResult) -> mlua::Result<Table> {
         values.set(i + 1, tab_to_lua(lua, item)?)?
       }
     }
-    HeadlessResult::Accepted => {}
+    HeadlessResult::Accepted | HeadlessResult::Created(_) | HeadlessResult::Warning(_) => {}
   }
   Ok(values)
 }

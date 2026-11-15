@@ -94,9 +94,10 @@ local function update_picker(entries, selected, first_visible, query, row_nodes,
 	return visible, selected, first_visible
 end
 
-function pick.item(items, callback)
+function pick.item(items, callback, opts)
 	assert(type(items) == "table", "picker items must be an array")
 	assert(type(callback) == "function", "picker callback must be a function")
+	local title = opts and opts.title or "Choose"
 
 	local entries = {}
 	for _, item in ipairs(items) do
@@ -152,7 +153,7 @@ function pick.item(items, callback)
 	update()
 	picker_element = ui.create({
 		type = "modal",
-		title = "Choose",
+		title = title,
 		content = ui.column(children),
 		on_key = function(_, key)
 			if key.key == "<Esc>" then

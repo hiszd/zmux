@@ -11,7 +11,7 @@ use serde::{
 };
 
 /// Wire protocol version required by connected Clients.
-pub const PROTOCOL_VERSION: u16 = 13;
+pub const PROTOCOL_VERSION: u16 = 14;
 /// Maximum payload size accepted for one framed IPC message.
 pub const MAX_FRAME_BYTES: usize = 64 * 1024 * 1024;
 
@@ -60,6 +60,8 @@ pub struct WorkspaceSnapshot {
   pub tabs: Vec<TabSnapshot>,
   /// Identifier of the active Tab.
   pub active_tab_id: u64,
+  /// Identifier of the Tab focused before the active one, if it still exists.
+  pub previous_tab_id: Option<u64>,
 }
 
 /// Server-authoritative state for one Tab.
@@ -69,6 +71,8 @@ pub struct TabSnapshot {
   pub id: u64,
   /// User-visible Tab name.
   pub name: String,
+  /// Stored one-based index, unique within the Workspace.
+  pub index: usize,
   /// Name of the Tab's foreground process, when it can be determined.
   pub process: Option<String>,
   /// Working directory of the Tab's foreground process, when it can be determined.
@@ -88,6 +92,8 @@ pub struct SessionSnapshot {
   pub workspaces: Vec<WorkspaceSnapshot>,
   /// Identifier of the active Workspace.
   pub active_workspace_id: u64,
+  /// Identifier of the Workspace focused before the active one, if it still exists.
+  pub previous_workspace_id: Option<u64>,
 }
 
 /// Terminal-emulator contents and geometry for one Tab.
@@ -177,13 +183,25 @@ pub enum HeadlessRequest {
   },
   TabRename {
     id: Option<String>,
-    name: String,
+    name: Option<String>,
   },
   TabFocus {
     id: Option<String>,
+    index: Option<usize>,
+    workspace_id: Option<String>,
   },
   TabRemove {
     id: Option<String>,
+  },
+  TabMove {
+    id: Option<String>,
+    index: i64,
+  },
+  TabLast {
+    workspace_id: Option<String>,
+  },
+  WorkspaceLast {
+    session_id: Option<String>,
   },
   StopServer,
 }
@@ -192,9 +210,13 @@ pub enum HeadlessRequest {
 #[derive(Clone, Debug, Deserialize, PartialEq, Eq, Serialize)]
 pub enum HeadlessResult {
   Accepted,
+  /// Stable identifier of the Session, Workspace, or Tab that a create request made.
+  Created(String),
   Sessions(Vec<HeadlessSession>),
   Workspaces(Vec<HeadlessWorkspace>),
   Tabs(Vec<HeadlessTab>),
+  /// The operation changed nothing and carries a warning for stdout.
+  Warning(String),
 }
 
 /// Summary of a Session returned to a headless client.
@@ -284,10 +306,14 @@ pub enum ClientRequest {
   Input(Vec<u8>),
   ListSessions,
   SwitchSession(String),
+  SwitchSessionById(u64),
   Resize(Viewport),
-  NewTab,
+  NewTab {
+    name: Option<String>,
+  },
   CloseTab,
   SelectTab(usize),
+  SelectTabById(u64),
   CreateWorkspace {
     working_directory: std::path::PathBuf,
     name: Option<String>,
@@ -309,14 +335,27 @@ pub enum ClientRequest {
   },
   RenameTab {
     id: u64,
-    name: String,
+    name: Option<String>,
+  },
+  MoveTab {
+    id: u64,
+    index: i64,
   },
   RenameSession {
     name: String,
   },
+  /// Focus the previously focused Tab in the active Workspace.
+  LastTab,
+  /// Focus the previously focused Workspace in the Client's Session.
+  LastWorkspace,
+  /// Switch to the Session with this stable identifier, if it still exists.
+  SwitchLastSession {
+    session_id: u64,
+  },
 }
 
 /// Message sent by the Server to a connected Client.
+
 #[derive(Clone, Debug, Deserialize, PartialEq, Eq, Serialize)]
 pub enum ServerMessage {
   HelloAccepted {
@@ -341,8 +380,18 @@ pub enum ServerMessage {
     id: u64,
     result: Result<(), String>,
   },
+  /// Stable identifier of the Session, Workspace, or Tab created by the request with this id.
+  /// Sent immediately before the successful `Reply` for that request.
+  Created {
+    id: u64,
+    created: String,
+  },
   SessionList {
     sessions: Vec<SessionSummary>,
+  },
+  /// Non-fatal outcome of a request that changed nothing, such as no previous item.
+  Warning {
+    message: String,
   },
   StateChanged {
     session: SessionSnapshot,
