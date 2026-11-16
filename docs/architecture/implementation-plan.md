@@ -62,7 +62,7 @@ Introduce a library-facing domain module so tests and the future Server use the 
 ### 5. Add Workspace and picker interactions
 
 - Remove the built-in Workspace Drawer; users may build Workspace navigation through the generic UI Element and Layout APIs. Implement Workspace dialogs and pickers as default Lua UI functions rather than Rust-owned screens.
-- Expose `cmd.ui.workspace_create()` and `cmd.ui.workspace_edit()` as overridable default Lua dialogs. Share a path-picker implementation behind `cmd.ui.pick.file(start_path, callback)` and `cmd.ui.pick.dir(start_path, callback)`; retain the generic item picker at `cmd.ui.pick.item(items, callback)`. The directory picker navigates and selects directories; the file picker navigates and selects files.
+- Expose `cmd.workspace.ui.create()` and `cmd.workspace.ui.edit()` as overridable default Lua dialogs. Share a path-picker implementation behind `cmd.ui.pick.file(start_path, callback)` and `cmd.ui.pick.dir(start_path, callback)`; retain the generic item picker at `cmd.ui.pick.item(items, callback)`. The directory picker navigates and selects directories; the file picker navigates and selects files.
 - Workspace dialogs use a directory selector and optional name field. Tab and Shift+Tab switch fields; blank edit names preserve the existing name, while omitted create names use the Server default. Creating a Workspace spawns one initial Tab in the chosen directory and immediately activates it. Create and edit are separately bindable actions.
 - Test the public Lua picker and Workspace dialog interfaces through UI key callbacks and queued Server mutations, then add manual TUI tests for focus, overlay, selection, cancellation, and narrow terminals.
 

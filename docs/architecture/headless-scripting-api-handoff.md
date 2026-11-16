@@ -1,5 +1,7 @@
 # Headless Lua Scripting API — Implementation Handoff
 
+> Historical design document. The implemented version-1 contract is [`docs/lua-api.md`](../lua-api.md); where this note uses older verbs or positional arguments, that reference wins.
+
 ## Destination
 
 Implement a headless CLI scripting mode that executes Lua against the zmux Server without starting or affecting a TUI Client. The implementation should be executable as one focused coding session from this document.

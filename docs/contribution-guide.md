@@ -81,7 +81,7 @@ For either API, update Lua-facing defaults or helpers where appropriate (`lua/de
 | Crossterm keys, paste, and events | Input worker and `handle_input` in `src/client/event_loop.rs`; key mapping in `src/input/` | Input/dispatch tests in `src/client/event_loop.rs` and `src/input/` |
 | Server state and session loop | `src/server/event_loop.rs`; domain types in `src/domain/model.rs` | Inline server state/transition tests in `src/server/event_loop.rs` |
 | IPC messages and framing | `src/protocol/framing.rs`; sender/receiver logic in the client, CLI, headless client, and server | Serialization and bincode-v1 compatibility tests in `src/protocol/framing.rs` |
-| Interactive Lua configuration API | `src/lua/config.rs`; default helpers in `lua/defaults.lua` and `lua/zmux.lua` | Lua config tests in `src/lua/config.rs` |
+| Interactive Lua configuration API | `src/lua/config.rs`; default helpers in `lua/defaults.lua`; canonical reference in `docs/lua-api.md`; LuaLS types in `lua/zmux.lua` | Lua config tests in `src/lua/config.rs` |
 | Headless Lua script API | `src/headless.rs`; corresponding server operation in `src/server/event_loop.rs` | Headless tests in `src/headless.rs` and server tests in `src/server/event_loop.rs` |
 | PTY creation, I/O, and resizing | `src/pane/process.rs`; event handling in `src/server/event_loop.rs` | Pane tests in `src/pane/process.rs`; server PTY behavior tests in `src/server/event_loop.rs` |
 | Terminal parsing and grid behavior | `src/terminal_emulator/emulator.rs`; rendering projection in `src/ui/render.rs` | Emulator tests in `src/terminal_emulator/emulator.rs`; grid-render tests in `src/ui/render.rs` |
