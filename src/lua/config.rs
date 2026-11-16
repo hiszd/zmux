@@ -85,6 +85,7 @@ const EMBEDDED_LUA_MODULES: &[(&str, &str)] = &[
   ("zmux.ui.workspace", include_str!("../../lua/ui/workspace.lua")),
   ("zmux.ui.session", include_str!("../../lua/ui/session.lua")),
   ("zmux.ui.tab", include_str!("../../lua/ui/tab.lua")),
+  ("zmux.ui.input", include_str!("../../lua/ui/input.lua")),
   ("zmux.util", include_str!("../../lua/util.lua")),
 ];
 
@@ -5208,6 +5209,84 @@ mod tests {
         .resolve_style("derived")
         .add_modifier
         .contains(Modifier::BOLD)
+    );
+  }
+
+  #[test]
+  fn embedded_input_submits_prefilled_text_and_nil_on_escape() {
+    use crossterm::event::{
+      KeyCode,
+      KeyEvent,
+      KeyModifiers,
+    };
+
+    let config = load_config(
+      r#"
+        submitted = "unset"
+        cmd.event.on("TabSelected", function()
+          cmd.ui.input({ prompt = "Name:", value = "ab" }, function(value)
+            submitted = value
+          end)
+        end)
+      "#,
+    )
+    .expect("input callback config");
+    let callback = config.lua.event_handlers("TabSelected").remove(0);
+
+    config
+      .lua
+      .invoke_event_handler(&callback, &AppEvent::default())
+      .expect("open input");
+    assert!(config.lua.focused_ui_captures_input());
+    let (_, key_callback, handle) = config.lua.focused_ui_on_key().expect("input key callback");
+    config
+      .lua
+      .invoke_ui_key_callback(
+        &key_callback,
+        handle,
+        KeyEvent::new(KeyCode::Char('c'), KeyModifiers::NONE),
+      )
+      .expect("type into input");
+    let (_, key_callback, handle) = config.lua.focused_ui_on_key().expect("input key callback");
+    config
+      .lua
+      .invoke_ui_key_callback(
+        &key_callback,
+        handle,
+        KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE),
+      )
+      .expect("submit input");
+    assert_eq!(
+      config
+        .lua
+        .lua
+        .globals()
+        .get::<String>("submitted")
+        .expect("submitted value"),
+      "abc"
+    );
+
+    config
+      .lua
+      .invoke_event_handler(&callback, &AppEvent::default())
+      .expect("reopen input");
+    let (_, key_callback, handle) = config.lua.focused_ui_on_key().expect("input key callback");
+    config
+      .lua
+      .invoke_ui_key_callback(
+        &key_callback,
+        handle,
+        KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE),
+      )
+      .expect("cancel input");
+    assert!(
+      config
+        .lua
+        .lua
+        .globals()
+        .get::<Option<String>>("submitted")
+        .expect("cancelled value")
+        .is_none()
     );
   }
 

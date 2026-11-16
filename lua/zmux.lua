@@ -346,6 +346,7 @@
 ---@field session_create fun() Open the default Session creation dialog; replace this function to customize it.
 ---@field session_edit fun() Open the default active Session editor; replace this function to customize it.
 ---@field tab_edit fun() Open the default active Tab editor; replace this function to customize it.
+---@field input fun(options?: ZmuxInputOptions, callback: fun(value: string|nil)) Open a single-line text modal; Enter calls back with the text (possibly empty), Escape with nil.
 ---@field text fun(options: ZmuxTextOptions): ZmuxTextHandle Create a Text node.
 ---@field row fun(children: ZmuxLayoutChild[], options?: ZmuxUiNodeEventOptions): ZmuxLayoutHandle Create a horizontal Layout.
 ---@field column fun(children: ZmuxLayoutChild[], options?: ZmuxUiNodeEventOptions): ZmuxLayoutHandle Create a vertical Layout.
@@ -378,6 +379,12 @@
 ---@class ZmuxFileSystemApi
 ---@field read_dir fun(path: string, options?: ZmuxReadDirOptions): ZmuxFileSystemEntry[] List immediate entries in an absolute directory, sorted by name.
 ---@field parent fun(path: string): string|nil Return the parent of an absolute path, or nil when it has no parent.
+
+---@class ZmuxInputOptions
+---@field title? string Modal title; defaults to "Input".
+---@field prompt? string Label shown before the entered text.
+---@field value? string Initial text.
+---@field placeholder? string Hint shown while the text is empty.
 
 ---@class ZmuxSessionFocusOptions
 ---@field id? string Stable Session id; give exactly one of `id` or `name`.
