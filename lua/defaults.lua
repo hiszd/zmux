@@ -115,17 +115,17 @@ end
 
 cmd.ui.pick = require("zmux.ui.pick")
 local workspace_ui = require("zmux.ui.workspace")
-cmd.ui.workspace_create = workspace_ui.create
-cmd.ui.workspace_edit = workspace_ui.edit
-cmd.ui.workspace_pick = workspace_ui.pick
+cmd.workspace.ui.create = workspace_ui.create
+cmd.workspace.ui.edit = workspace_ui.edit
+cmd.workspace.ui.pick = workspace_ui.pick
 local tab_ui = require("zmux.ui.tab")
-cmd.ui.tab_edit = tab_ui.edit
+cmd.tab.ui.edit = tab_ui.edit
 local input_ui = require("zmux.ui.input")
 cmd.ui.input = input_ui.open
 local session_ui = require("zmux.ui.session")
-cmd.ui.session_create = session_ui.create
-cmd.ui.session_edit = session_ui.edit
-cmd.ui.session_pick = session_ui.pick
+cmd.session.ui.create = session_ui.create
+cmd.session.ui.edit = session_ui.edit
+cmd.session.ui.pick = session_ui.pick
 local notifications = require("zmux.ui.notifications")
 cmd.ui.show_notifications = notifications.show
 local util = require("zmux.util")

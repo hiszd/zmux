@@ -71,6 +71,8 @@
 ---| "WorkspaceCreated"
 ---| "WorkspaceClosed"
 ---| "WorkspaceChanged"
+---| "WorkspaceRenamed"
+---| "WorkspaceDirectoryChanged"
 ---| "TabCreated"
 ---| "TabClosed"
 ---| "TabSelected"
@@ -89,6 +91,8 @@
 ---@field workspace_id? string Affected Workspace identifier, when applicable.
 ---@field workspace_index? integer Current one-based Workspace position, when applicable.
 ---@field previous_workspace_id? string Previously active Workspace identifier.
+---@field workspace_name? string New Workspace name, for WorkspaceRenamed.
+---@field workspace_directory? string New Workspace directory, for WorkspaceDirectoryChanged.
 ---@field tab_id? string Affected tab identifier, when applicable.
 ---@field index? integer Current one-based tab number, when applicable.
 ---@field previous_index? integer Previously selected one-based tab number.
@@ -341,11 +345,6 @@
 ---@field show_notifications fun() Open the default Lua notification history dialog; replace this function to customize the viewer.
 ---@field redraw fun() Request a client redraw.
 ---@field create fun(options: ZmuxUiElementOptions): ZmuxUiElementHandle Create a Bar, Drawer, Modal, Popover, Bottom Panel, or Toast.
----@field workspace_create fun() Open the default Workspace creation dialog; replace this function to customize it.
----@field workspace_edit fun() Open the default active Workspace editor; replace this function to customize it.
----@field session_create fun() Open the default Session creation dialog; replace this function to customize it.
----@field session_edit fun() Open the default active Session editor; replace this function to customize it.
----@field tab_edit fun() Open the default active Tab editor; replace this function to customize it.
 ---@field input fun(options?: ZmuxInputOptions, callback: fun(value: string|nil)) Open a single-line text modal; Enter calls back with the text (possibly empty), Escape with nil.
 ---@field text fun(options: ZmuxTextOptions): ZmuxTextHandle Create a Text node.
 ---@field row fun(children: ZmuxLayoutChild[], options?: ZmuxUiNodeEventOptions): ZmuxLayoutHandle Create a horizontal Layout.
@@ -363,8 +362,10 @@
 ---@field stop fun() Stop the Server and all Sessions.
 
 ---@class ZmuxSessionCreateOptions
+---@field name? string Session name; omitted names use the first available numeric name.
 ---@field working_directory? string Initial Workspace directory; defaults to the active Workspace directory.
 ---@field workspace_name? string Optional explicit name for the initial Workspace.
+---@field callback? fun(id: string) Called with the new Session id after success.
 
 ---@class ZmuxFileSystemEntry
 ---@field name string Entry name.
@@ -394,60 +395,121 @@
 ---@field id string Stable identifier of the target.
 
 ---@class ZmuxTabCreateOptions
+---@field workspace? string Parent Workspace id; defaults to the active Workspace in TUI runtime.
 ---@field name? string Optional custom Tab name; omitted names leave the Tab unnamed.
+---@field callback? fun(id: string) Called with the new Tab id after success.
 
 ---@class ZmuxTabFocusOptions
 ---@field id? string Stable Tab id; give exactly one of `id` or `index`.
 ---@field index? integer One-based stored index in the active Workspace; give exactly one of `id` or `index`.
 
+---@class ZmuxSessionSummary
+---@field id string Stable Session identifier, as a decimal string.
+---@field name string Session name.
+---@field workspace_count integer Number of Workspaces in the Session.
+---@field tab_count integer Number of Tabs across the Session.
+
+---@class ZmuxWorkspaceSummary
+---@field id string Stable Workspace identifier.
+---@field name string Explicit or derived Workspace name.
+---@field working_directory string Directory used for new Tabs.
+---@field selected boolean Whether this Workspace is active in its Session.
+
+---@class ZmuxTabSummary
+---@field id string Stable Tab identifier.
+---@field name? string Custom Tab name, omitted when unnamed.
+---@field process? string Foreground process name, when known.
+---@field directory? string Foreground process directory, when known.
+---@field exit_code? integer Process exit code, omitted while running.
+---@field selected boolean Whether this Tab is active in its Workspace.
+
+---@class ZmuxListOptions
+---@field session? string Session id whose Workspaces to list.
+---@field workspace? string Workspace id whose Tabs to list.
+
+---@class ZmuxSessionUpdateOptions
+---@field id? string Session id; defaults to the active Session in TUI runtime.
+---@field name string New Session name.
+
+---@class ZmuxIdOptions
+---@field id? string Target id; defaults to the active entity in TUI runtime.
+
+---@class ZmuxSessionUiApi
+---@field create fun() Open the default Session creation dialog; replace this function to customize it.
+---@field edit fun() Open the default active Session editor; replace this function to customize it.
+---@field pick fun(callback?: fun(id: string|nil)) Open the default Session picker; without a callback it focuses the chosen Session.
+
 ---@class ZmuxSessionApi
----@field create fun(name?: string, options?: ZmuxSessionCreateOptions, callback?: fun(id: string)) Create a new Session and switch this Client to it; omitted names use the first available numeric name, and existing names are errors. The callback receives the new Session id after success only.
----@field remove fun() Remove the current Session and all of its Workspaces and Tabs.
----@field switch fun() Open the Session picker.
+---@field ui ZmuxSessionUiApi Lua defaults for Session dialogs and pickers.
+---@field create fun(options?: ZmuxSessionCreateOptions) Create a Session and switch this Client to it.
+---@field list fun(): ZmuxSessionSummary[] Return the Sessions currently known to this Client.
+---@field update fun(options: ZmuxSessionUpdateOptions) Rename a Session.
+---@field remove fun(options?: ZmuxIdOptions) Remove a Session; defaults to the active Session in TUI runtime.
 ---@field focus fun(target: ZmuxSessionFocusOptions) Switch this Client to an existing Session by exactly one of `id` or `name`.
----@field last fun() Switch this Client back to the Session it was focused on before the current one; warns and changes nothing if there is none or it was removed.
+---@field last fun() Switch this Client back to the Session it was focused on before the current one.
 
 ---@class ZmuxWorkspaceCreateOptions
+---@field session? string Parent Session id; defaults to the active Session in TUI runtime.
 ---@field working_directory string Directory for the new Workspace.
 ---@field name? string Optional explicit Workspace name; omitted names use the server's default.
+---@field callback? fun(id: string) Called with the new Workspace id after success.
 
 ---@class ZmuxWorkspaceUpdateOptions
+---@field id? string Workspace id; defaults to the active Workspace in TUI runtime.
 ---@field working_directory string New directory for the Workspace.
----@field name? string New explicit name; omission preserves the current explicit name.
+---@field name? string New explicit name; omission preserves it, while an empty string clears it.
+
+---@class ZmuxWorkspaceUiApi
+---@field create fun() Open the default Workspace creation dialog; replace this function to customize it.
+---@field edit fun() Open the default active Workspace editor; replace this function to customize it.
+---@field pick fun() Open the default Workspace picker.
 
 ---@class ZmuxWorkspaceApi
----@field create fun(options: ZmuxWorkspaceCreateOptions, callback?: fun(id: string)) Create a Workspace and its initial Tab. The callback receives the new Workspace id after success only.
----@field update fun(id: string, options: ZmuxWorkspaceUpdateOptions) Update a Workspace's directory and optionally its explicit name.
----@field remove fun() Remove the active Workspace and all of its Tabs.
+---@field ui ZmuxWorkspaceUiApi Lua defaults for Workspace dialogs and pickers.
+---@field create fun(options: ZmuxWorkspaceCreateOptions) Create a Workspace and its initial Tab.
+---@field list fun(options?: ZmuxListOptions): ZmuxWorkspaceSummary[] Return Workspaces in the selected Session.
+---@field update fun(options: ZmuxWorkspaceUpdateOptions) Update a Workspace's directory and name.
+---@field remove fun(options?: ZmuxIdOptions) Remove a Workspace; defaults to the active Workspace in TUI runtime.
 ---@field next fun() Focus the next Workspace.
 ---@field previous fun() Focus the previous Workspace.
 ---@field focus fun(target: ZmuxIdFocusOptions) Focus a Workspace by its stable `id`.
----@field last fun() Focus the Workspace focused before the current one in this Session; warns and changes nothing if there is none or it was removed.
+---@field last fun() Focus the Workspace focused before the current one in this Session.
+
+---@class ZmuxTabUpdateOptions
+---@field id? string Tab id; defaults to the active Tab in TUI runtime.
+---@field name? string New custom name; an empty string clears it.
+---@field index? integer One-based index; an index held by another Tab swaps the two.
+
+---@class ZmuxTabUiApi
+---@field edit fun() Open the default active Tab editor; replace this function to customize it.
 
 ---@class ZmuxTabApi
----@field create fun(options?: ZmuxTabCreateOptions, callback?: fun(id: string)) Request creation of a terminal Tab. The callback receives the new Tab id after success only.
----@field remove fun() Request removal of the active Tab.
+---@field ui ZmuxTabUiApi Lua defaults for Tab dialogs.
+---@field create fun(options?: ZmuxTabCreateOptions) Request creation of a terminal Tab.
+---@field list fun(options?: ZmuxListOptions): ZmuxTabSummary[] Return Tabs in the selected Workspace.
+---@field update fun(options: ZmuxTabUpdateOptions) Rename and/or move a Tab.
+---@field remove fun(options?: ZmuxIdOptions) Remove a Tab; defaults to the active Tab in TUI runtime.
 ---@field next fun() Request focus of the next Tab.
 ---@field previous fun() Request focus of the previous Tab.
----@field last fun() Request focus of the Tab focused before the current one in this Workspace; warns and changes nothing if there is none or it was removed.
+---@field last fun() Request focus of the Tab focused before the current one in this Workspace.
 ---@field focus fun(target: ZmuxTabFocusOptions) Request focus of a Tab by exactly one of `id` or one-based stored `index`; an index is resolved in the active Workspace.
----@field rename fun(id: string, name?: string) Rename a Tab by its stable identifier; omitting the name or passing an empty name clears it. Names are not unique.
----@field move fun(id: string, index: integer) Move a Tab by its stable identifier to a one-based index; an index held by another Tab swaps the two.
 
 ---@class ZmuxPreAttachSessionApi
----@field rename fun(name: string) Rename the Session selected for this Client.
----@field remove fun() Remove the Session selected for this Client.
+---@field list fun(): ZmuxSessionSummary[] Return the Sessions currently on the Server.
+---@field update fun(options: ZmuxSessionUpdateOptions) Rename the selected Session, or the Session named by `id`.
+---@field remove fun(options?: ZmuxIdOptions) Remove the selected Session, or the Session named by `id`.
 
 ---@class ZmuxPreAttachWorkspaceApi
----@field create fun(working_directory: string, name?: string, callback?: fun(id: string)) Create a Workspace in the selected Session before Client attachment. The callback receives the new Workspace id after success only.
----@field rename fun(id: string, name: string) Rename a Workspace using a qualified `session:workspace` ID.
----@field setcwd fun(id: string, working_directory: string) Change a Workspace directory using a qualified ID.
----@field remove fun(id: string) Remove a Workspace using a qualified ID.
+---@field list fun(options?: ZmuxListOptions): ZmuxWorkspaceSummary[] Return Workspaces in the selected Session.
+---@field create fun(options: ZmuxWorkspaceCreateOptions) Create a Workspace in the selected Session before Client attachment.
+---@field update fun(options: ZmuxWorkspaceUpdateOptions) Rename and/or change the directory of a Workspace; `id` is required.
+---@field remove fun(options: ZmuxIdOptions) Remove a Workspace; `id` is required.
 
 ---@class ZmuxPreAttachTabApi
----@field create fun(workspace_id: string, name?: string, callback?: fun(id: string)) Create a Tab in the Workspace with this id. The callback receives the new Tab id after success only.
----@field rename fun(id: string, name?: string) Rename a Tab by its id; omitting the name clears it.
----@field remove fun(id: string) Remove a Tab using a qualified ID.
+---@field list fun(options?: ZmuxListOptions): ZmuxTabSummary[] Return Tabs in the selected Workspace.
+---@field create fun(options: ZmuxTabCreateOptions) Create a Tab; `workspace` is required.
+---@field update fun(options: ZmuxTabUpdateOptions) Rename and/or move a Tab; `id` is required.
+---@field remove fun(options: ZmuxIdOptions) Remove a Tab; `id` is required.
 
 ---@class ZmuxPreAttachApi
 ---@field session ZmuxPreAttachSessionApi
@@ -492,18 +554,12 @@
 ---@field which? ZmuxWhichOptions
 ---@field pty? ZmuxPtyOptions
 
----@class ZmuxTerminalSizeOptions
----@field policy? "latest"|"largest"|"smallest"|"manual" Policy for choosing the Session's one shared PTY geometry; defaults to "latest".
----@field manual? ZmuxTerminalState Fixed rows and columns when policy is "manual".
-
 ---@class ZmuxOptions
----@field config_version integer Required config API version; must match `zmux.config_api_version`.
+---@field config_version integer Required config API version; must be 1, matching `zmux.config_api_version`.
 ---@field notify? ZmuxNotificationOptions Notification defaults, including per-level dismissal durations.
 ---@field cursor_shape? "block"|"underline"|"bar"
 ---@field live_reload? boolean Watch the active Client's config file for changes; defaults to false.
 ---@field default_shell? string Shell executable for newly created sessions. Defaults to $SHELL.
----@field ignore_size? boolean Whether this Client's terminal dimensions are excluded from shared PTY sizing; defaults to false.
----@field terminal_size? ZmuxTerminalSizeOptions Server-wide shared PTY sizing policy and manual dimensions.
 ---@field prefix_key? string Prefix key in neovim notation. Defaults to <C-Space>.
 ---@field sequence_timeout_ms? integer Timeout in milliseconds between sequence keys. Defaults to 700; zero disables timeout.
 ---@field ui? ZmuxUIOptions

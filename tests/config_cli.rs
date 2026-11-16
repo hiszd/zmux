@@ -222,7 +222,7 @@ fn config_init_requires_confirmation_before_replacing_and_keeps_one_backup() {
 fn config_check_validates_explicit_config_without_starting_the_server() {
   let directory = TempDirectory::new();
   let config = directory.path().join("user.lua");
-  fs::write(&config, "opt.config_version = 6\nopt.prefix_key = '<C-x>'\n")
+  fs::write(&config, "opt.config_version = 1\nopt.prefix_key = '<C-x>'\n")
     .expect("write valid config");
 
   let output = zmux()

@@ -1,7 +1,7 @@
 -- User configuration for zmux.
 -- `opt.config_version` must be the first executable statement.
 -- Run `zmux config init` to install LuaLS definitions and library source files.
-opt.config_version = 6
+opt.config_version = 1
 
 -- Uncomment to customize the prefix key, sequence timeout, or default shell.
 -- opt.prefix_key = "<C-Space>"

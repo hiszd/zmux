@@ -11,7 +11,7 @@ use serde::{
 };
 
 /// Wire protocol version required by connected Clients.
-pub const PROTOCOL_VERSION: u16 = 14;
+pub const PROTOCOL_VERSION: u16 = 15;
 /// Maximum payload size accepted for one framed IPC message.
 pub const MAX_FRAME_BYTES: usize = 64 * 1024 * 1024;
 
@@ -309,24 +309,32 @@ pub enum ClientRequest {
   SwitchSessionById(u64),
   Resize(Viewport),
   NewTab {
+    workspace_id: Option<u64>,
     name: Option<String>,
   },
-  CloseTab,
+  CloseTab {
+    id: Option<u64>,
+  },
   SelectTab(usize),
   SelectTabById(u64),
   CreateWorkspace {
+    session_id: Option<u64>,
     working_directory: std::path::PathBuf,
     name: Option<String>,
   },
   EditWorkspace {
-    id: u64,
+    id: Option<u64>,
     working_directory: std::path::PathBuf,
     name: Option<String>,
   },
   SelectWorkspace(u64),
-  CloseWorkspace,
+  CloseWorkspace {
+    id: Option<u64>,
+  },
   Detach,
-  KillSession,
+  KillSession {
+    id: Option<u64>,
+  },
   StopServer,
   CreateSession {
     name: Option<String>,
@@ -342,6 +350,7 @@ pub enum ClientRequest {
     index: i64,
   },
   RenameSession {
+    id: Option<u64>,
     name: String,
   },
   /// Focus the previously focused Tab in the active Workspace.

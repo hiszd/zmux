@@ -31,7 +31,7 @@ local function open_edit()
 
 	-- A blank name clears the custom name, so the Bar falls back to the process name.
 	local function submit()
-		cmd.tab.rename(tab_id, name:match("%S") and name or nil)
+		cmd.tab.update({ id = tab_id, name = name:match("%S") and name or "" })
 		dialog.hide()
 	end
 

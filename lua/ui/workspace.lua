@@ -74,7 +74,8 @@ local function open_dialog(mode, workspace)
 				name = submitted_name,
 			})
 		else
-			cmd.workspace.update(workspace_id, {
+			cmd.workspace.update({
+				id = workspace_id,
 				working_directory = working_directory,
 				name = submitted_name,
 			})

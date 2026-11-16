@@ -59,7 +59,8 @@ local function open_create()
 
 	local function submit()
 		local submitted_name = name:match("%S") and name or nil
-		cmd.session.create(submitted_name, {
+		cmd.session.create({
+			name = submitted_name,
 			working_directory = working_directory,
 		})
 		dialog.hide()
@@ -145,7 +146,7 @@ local function open_edit()
 
 	local function submit()
 		if name:match("%S") then
-			cmd.session.rename(name)
+			cmd.session.update({ name = name })
 		end
 		dialog.hide()
 	end
@@ -186,16 +187,19 @@ local function open_edit()
 	dialog.show()
 end
 
--- Opens the Session picker over the Session names from `cmd.session.list()`,
--- which is a snapshot. Without a callback, the chosen Session is focused.
+-- Opens the Session picker over summaries from `cmd.session.list()`, which is a
+-- snapshot. Without a callback, the chosen Session is focused by stable id.
 function session_ui.pick(callback)
-	local names = cmd.session.list()
-	callback = callback or function(name)
-		if name and not (g.session and g.session.number == name) then
-			cmd.session.focus({ name = name })
+	local items = {}
+	for _, session in ipairs(cmd.session.list()) do
+		items[#items + 1] = { label = session.name, value = session.id }
+	end
+	callback = callback or function(id)
+		if id and not (g.session and g.session.id == id) then
+			cmd.session.focus({ id = id })
 		end
 	end
-	cmd.ui.pick.item(names, callback, { title = "Choose Session" })
+	cmd.ui.pick.item(items, callback, { title = "Choose Session" })
 end
 
 function session_ui.create()

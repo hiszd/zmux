@@ -35,6 +35,10 @@ use ratatui::style::{
 };
 use zmux::protocol::{
   HeadlessRequest,
+  HeadlessResult,
+  HeadlessSession,
+  HeadlessTab,
+  HeadlessWorkspace,
   SessionSnapshot,
 };
 
@@ -47,6 +51,7 @@ use crate::{
       parse_key_notation,
     },
   },
+  transport::Endpoint,
   ui::{
     BarPosition,
     CursorShape,
@@ -72,7 +77,7 @@ use crate::{
   },
 };
 
-pub const CONFIG_API_VERSION: u32 = 6;
+pub const CONFIG_API_VERSION: u32 = 1;
 pub const DEFAULT_CONFIG_SOURCE: &str = include_str!("../../defaults/zmux.lua");
 const DEFAULT_LUA_API_SOURCE: &str = include_str!("../../lua/defaults.lua");
 const MAX_UI_LIFECYCLE_CALLBACKS: usize = 1024;
@@ -147,6 +152,8 @@ pub struct AppEvent {
   pub workspace_id: Option<u64>,
   pub workspace_index: Option<usize>,
   pub previous_workspace_id: Option<u64>,
+  pub workspace_name: Option<String>,
+  pub workspace_directory: Option<PathBuf>,
   pub tab_id: Option<u64>,
   pub index: Option<usize>,
   pub previous_index: Option<usize>,
@@ -161,10 +168,11 @@ pub struct AppEvent {
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum RuntimeCommand {
-  RefreshSessions,
   Redraw,
   Detach,
-  KillSession,
+  KillSession {
+    id: Option<u64>,
+  },
   SwitchSession(String),
   CreateSession {
     name: Option<String>,
@@ -174,25 +182,31 @@ pub enum RuntimeCommand {
   },
   StopServer,
   CreateWorkspace {
+    session_id: Option<u64>,
     working_directory: PathBuf,
     name: Option<String>,
     callback: Option<u64>,
   },
   UpdateWorkspace {
-    id: u64,
+    id: Option<u64>,
     working_directory: PathBuf,
     name: Option<String>,
   },
   SelectWorkspace(u64),
   LastWorkspace,
-  CloseWorkspace,
+  CloseWorkspace {
+    id: Option<u64>,
+  },
   LastSession,
   NewTab {
+    workspace_id: Option<u64>,
     name: Option<String>,
     callback: Option<u64>,
   },
   LastTab,
-  CloseTab,
+  CloseTab {
+    id: Option<u64>,
+  },
   SelectTab(usize),
   SelectTabById(u64),
   SwitchSessionById(u64),
@@ -205,6 +219,7 @@ pub enum RuntimeCommand {
     index: i64,
   },
   RenameSession {
+    id: Option<u64>,
     name: String,
   },
   ReloadConfig,
@@ -585,7 +600,8 @@ pub struct LuaConfig {
   _ui_leases: Table,
   ui_releases: RefCell<Receiver<UiHandleRelease>>,
   launch: Table,
-  session_names: Rc<RefCell<Vec<String>>>,
+  session_summaries: Rc<RefCell<Vec<HeadlessSession>>>,
+  pre_attach_endpoint: Rc<RefCell<Option<Endpoint>>>,
 }
 
 impl LuaConfig {
@@ -1052,17 +1068,22 @@ impl LuaConfig {
     Ok(self.commands.borrow_mut().drain(..).collect())
   }
 
-  /// Replaces the Session names that `cmd.session.list()` returns.
-  pub fn set_session_names(&self, names: &[String]) {
-    *self.session_names.borrow_mut() = names.to_vec();
+  /// Replaces the Session summaries that `cmd.session.list()` returns.
+  pub fn set_session_summaries(&self, summaries: &[HeadlessSession]) {
+    *self.session_summaries.borrow_mut() = summaries.to_vec();
+  }
+
+  pub fn set_pre_attach_endpoint(&self, endpoint: Option<Endpoint>) {
+    *self.pre_attach_endpoint.borrow_mut() = endpoint;
   }
 
   /// Opens the Lua Session picker. Without a callback, the Lua default focuses
   /// the chosen Session.
   pub fn open_session_picker(&self, callback: Option<Function>) -> LuaResult<Vec<RuntimeCommand>> {
     let command: Table = self.lua.globals().get("cmd")?;
-    let ui: Table = command.get("ui")?;
-    let session_pick: Function = ui.get("session_pick")?;
+    let session: Table = command.get("session")?;
+    let ui: Table = session.get("ui")?;
+    let session_pick: Function = ui.get("pick")?;
     self.invoke_callback(&session_pick, (callback,))
   }
 
@@ -1129,6 +1150,8 @@ impl LuaConfig {
     value.set("workspace_id", event.workspace_id.map(|id| id.to_string()))?;
     value.set("workspace_index", event.workspace_index)?;
     value.set("previous_workspace_id", event.previous_workspace_id.map(|id| id.to_string()))?;
+    value.set("workspace_name", event.workspace_name.clone())?;
+    value.set("workspace_directory", event.workspace_directory.as_deref())?;
     value.set("tab_id", event.tab_id.map(|id| id.to_string()))?;
     value.set("index", event.index)?;
     value.set("previous_index", event.previous_index)?;
@@ -1625,7 +1648,7 @@ fn load_config_with_source_path(
   let lua = Lua::new();
   let keymap = Rc::new(RefCell::new(KeyMap::default()));
   let snapshot = Rc::new(RefCell::new(AppSnapshot::default()));
-  let session_names = Rc::new(RefCell::new(Vec::<String>::new()));
+  let session_summaries = Rc::new(RefCell::new(Vec::<HeadlessSession>::new()));
   let created_callbacks = Rc::new(CreatedCallbacks::default());
   let subscriptions = Rc::new(RefCell::new(EventSubscriptions::default()));
   let commands = Rc::new(RefCell::new(VecDeque::<RuntimeCommand>::new()));
@@ -1729,6 +1752,7 @@ fn load_config_with_source_path(
   let tab = lua.create_table()?;
   let fs = lua.create_table()?;
   let pre_attach = lua.create_table()?;
+  let pre_attach_endpoint = Rc::new(RefCell::new(None::<Endpoint>));
   cmd.set("key", key)?;
   cmd.set("event", event)?;
   cmd.set("ui", ui.clone())?;
@@ -1749,6 +1773,7 @@ fn load_config_with_source_path(
     &commands,
     &in_event_callback,
     &created_callbacks,
+    &pre_attach_endpoint,
   )?;
   let ui_api = UiApiContext {
     tree: Rc::clone(&ui_tree),
@@ -1782,6 +1807,13 @@ fn load_config_with_source_path(
     "stop",
     RuntimeCommand::StopServer,
   )?;
+  let session_ui = lua.create_table()?;
+  let workspace_ui = lua.create_table()?;
+  let tab_ui = lua.create_table()?;
+  session.set("ui", session_ui)?;
+  workspace.set("ui", workspace_ui)?;
+  tab.set("ui", tab_ui)?;
+
   {
     let commands = Rc::clone(&commands);
     let in_event_callback = Rc::clone(&in_event_callback);
@@ -1791,85 +1823,77 @@ fn load_config_with_source_path(
       "create",
       lua.create_function(move |lua, values: Variadic<Value>| {
         ensure_command_context(&in_event_callback)?;
-        if values.len() > 3 {
-          return Err(mlua::Error::external(
-            "cmd.session.create accepts a name, an options table, and a callback",
-          ));
-        }
-        let callback = created_callbacks.register_optional(optional_callback(values.get(2))?);
-        let name = optional_lua_string(values.first(), "Session name")?;
-        let options = match values.get(1) {
-          None | Some(Value::Nil) => None,
-          Some(Value::Table(value)) => Some(value.clone()),
-          Some(_) => return Err(mlua::Error::external("session options must be a table")),
-        };
-        let workspace_name = options
-          .as_ref()
-          .map(|value| value.get("workspace_name"))
-          .transpose()?
-          .flatten();
-        let working_directory = if let Some(directory) = options
-          .as_ref()
-          .map(|value| value.get::<Option<String>>("working_directory"))
-          .transpose()?
-          .flatten()
-        {
-          PathBuf::from(directory)
-        } else {
-          let globals: Table = lua.globals().get("g")?;
-          if let Some(workspace) = globals.get::<Option<Table>>("active_workspace")? {
-            PathBuf::from(workspace.get::<String>("working_directory")?)
+        let options = command_options(&lua, values.first())?;
+        let name = option_string(&options, "name")?;
+        let workspace_name = option_string(&options, "workspace_name")?;
+        let working_directory =
+          if let Some(directory) = option_string(&options, "working_directory")? {
+            PathBuf::from(directory)
           } else {
-            PathBuf::from(launch.get::<String>("working_directory")?)
-          }
-        };
+            let globals: Table = lua.globals().get("g")?;
+            if let Some(workspace) = globals.get::<Option<Table>>("active_workspace")? {
+              PathBuf::from(workspace.get::<String>("working_directory")?)
+            } else {
+              PathBuf::from(launch.get::<String>("working_directory")?)
+            }
+          };
         commands
           .borrow_mut()
           .push_back(RuntimeCommand::CreateSession {
             name,
             working_directory,
             workspace_name,
-            callback,
+            callback: created_callbacks.register_optional(option_callback(&options)?),
           });
         Ok(())
       })?,
     )?;
   }
-  register_command(
-    &lua,
-    &session,
-    &commands,
-    &in_event_callback,
-    "remove",
-    RuntimeCommand::KillSession,
-  )?;
-  register_command(
-    &lua,
-    &session,
-    &commands,
-    &in_event_callback,
-    "refresh",
-    RuntimeCommand::RefreshSessions,
-  )?;
   {
-    let session_names = Rc::clone(&session_names);
+    let session_summaries = Rc::clone(&session_summaries);
     session.set(
       "list",
       lua.create_function(move |lua, ()| {
-        lua.create_sequence_from(session_names.borrow().iter().map(String::as_str))
+        let summaries = session_summaries.borrow();
+        summaries_to_lua(lua, &summaries, session_summary_to_lua)
       })?,
     )?;
   }
   {
     let commands = Rc::clone(&commands);
     let in_event_callback = Rc::clone(&in_event_callback);
+    let snapshot = Rc::clone(&snapshot);
     session.set(
-      "rename",
-      lua.create_function(move |_, name: String| {
+      "update",
+      lua.create_function(move |lua, values: Variadic<Value>| {
         ensure_command_context(&in_event_callback)?;
+        let options = command_options(&lua, values.first())?;
+        let name = option_string(&options, "name")?
+          .ok_or_else(|| mlua::Error::external("cmd.session.update requires 'name'"))?;
         commands
           .borrow_mut()
-          .push_back(RuntimeCommand::RenameSession { name });
+          .push_back(RuntimeCommand::RenameSession {
+            id: resolve_command_id(&options, &snapshot, "session")?,
+            name,
+          });
+        Ok(())
+      })?,
+    )?;
+  }
+  {
+    let commands = Rc::clone(&commands);
+    let in_event_callback = Rc::clone(&in_event_callback);
+    let snapshot = Rc::clone(&snapshot);
+    session.set(
+      "remove",
+      lua.create_function(move |lua, values: Variadic<Value>| {
+        ensure_command_context(&in_event_callback)?;
+        let options = command_options(&lua, values.first())?;
+        commands
+          .borrow_mut()
+          .push_back(RuntimeCommand::KillSession {
+            id: resolve_command_id(&options, &snapshot, "session")?,
+          });
         Ok(())
       })?,
     )?;
@@ -1879,12 +1903,13 @@ fn load_config_with_source_path(
     let in_event_callback = Rc::clone(&in_event_callback);
     session.set(
       "focus",
-      lua.create_function(move |_, options: Table| {
+      lua.create_function(move |lua, values: Variadic<Value>| {
         ensure_command_context(&in_event_callback)?;
-        let id: Option<String> = options.get("id")?;
-        let name: Option<String> = options.get("name")?;
+        let options = command_options(&lua, values.first())?;
+        let id = option_id(&options, "id")?;
+        let name = option_string(&options, "name")?;
         let command = match (id, name) {
-          (Some(id), None) => RuntimeCommand::SwitchSessionById(parse_runtime_id(&id)?),
+          (Some(id), None) => RuntimeCommand::SwitchSessionById(id),
           (None, Some(name)) => RuntimeCommand::SwitchSession(name),
           _ => {
             return Err(mlua::Error::external(
@@ -1905,26 +1930,78 @@ fn load_config_with_source_path(
     "last",
     RuntimeCommand::LastSession,
   )?;
+
   {
     let commands = Rc::clone(&commands);
     let in_event_callback = Rc::clone(&in_event_callback);
     let created_callbacks = Rc::clone(&created_callbacks);
     workspace.set(
       "create",
-      lua.create_function(move |_, (options, callback): (Table, Option<Function>)| {
+      lua.create_function(move |lua, values: Variadic<Value>| {
         ensure_command_context(&in_event_callback)?;
-        let working_directory = options
-          .get::<Option<String>>("working_directory")?
-          .ok_or_else(|| {
-            mlua::Error::external("Workspace creation requires 'working_directory'")
-          })?;
-        let name = options.get::<Option<String>>("name")?;
+        let options = command_options(&lua, values.first())?;
+        let working_directory = option_string(&options, "working_directory")?.ok_or_else(|| {
+          mlua::Error::external("Workspace creation requires 'working_directory'")
+        })?;
         commands
           .borrow_mut()
           .push_back(RuntimeCommand::CreateWorkspace {
+            session_id: option_id(&options, "session")?,
             working_directory: working_directory.into(),
-            name,
-            callback: created_callbacks.register_optional(callback),
+            name: option_string(&options, "name")?,
+            callback: created_callbacks.register_optional(option_callback(&options)?),
+          });
+        Ok(())
+      })?,
+    )?;
+  }
+  {
+    let snapshot = Rc::clone(&snapshot);
+    workspace.set(
+      "list",
+      lua.create_function(move |lua, values: Variadic<Value>| {
+        let options = command_options(&lua, values.first())?;
+        let session_id = option_id(&options, "session")?;
+        let snapshot = snapshot.borrow();
+        let session = snapshot
+          .session
+          .as_ref()
+          .filter(|session| session_id.is_none_or(|id| id == session.id));
+        let Some(session) = session else {
+          return Err(mlua::Error::external(
+            "only the active Session's Workspaces are available in this Client snapshot",
+          ));
+        };
+        let values = lua.create_table_with_capacity(session.workspaces.len(), 0)?;
+        for (index, workspace) in session.workspaces.iter().enumerate() {
+          let value = lua.create_table()?;
+          value.set("id", workspace.id.to_string())?;
+          value.set("name", workspace.name.as_str())?;
+          value.set("working_directory", workspace.working_directory.to_string_lossy().as_ref())?;
+          value.set("selected", session.active_workspace_id == workspace.id)?;
+          values.set(index + 1, value)?;
+        }
+        Ok(values)
+      })?,
+    )?;
+  }
+  {
+    let commands = Rc::clone(&commands);
+    let in_event_callback = Rc::clone(&in_event_callback);
+    let snapshot = Rc::clone(&snapshot);
+    workspace.set(
+      "update",
+      lua.create_function(move |lua, values: Variadic<Value>| {
+        ensure_command_context(&in_event_callback)?;
+        let options = command_options(&lua, values.first())?;
+        let working_directory = option_string(&options, "working_directory")?
+          .ok_or_else(|| mlua::Error::external("Workspace update requires 'working_directory'"))?;
+        commands
+          .borrow_mut()
+          .push_back(RuntimeCommand::UpdateWorkspace {
+            id: resolve_command_id(&options, &snapshot, "workspace")?,
+            working_directory: working_directory.into(),
+            name: option_string(&options, "name")?,
           });
         Ok(())
       })?,
@@ -1933,34 +2010,21 @@ fn load_config_with_source_path(
   {
     let commands = Rc::clone(&commands);
     let in_event_callback = Rc::clone(&in_event_callback);
+    let snapshot = Rc::clone(&snapshot);
     workspace.set(
-      "update",
-      lua.create_function(move |_, (id, options): (String, Table)| {
+      "remove",
+      lua.create_function(move |lua, values: Variadic<Value>| {
         ensure_command_context(&in_event_callback)?;
-        let id = parse_runtime_id(&id)?;
-        let working_directory = options
-          .get::<Option<String>>("working_directory")?
-          .ok_or_else(|| mlua::Error::external("Workspace update requires 'working_directory'"))?;
-        let name = options.get::<Option<String>>("name")?;
+        let options = command_options(&lua, values.first())?;
         commands
           .borrow_mut()
-          .push_back(RuntimeCommand::UpdateWorkspace {
-            id,
-            working_directory: working_directory.into(),
-            name,
+          .push_back(RuntimeCommand::CloseWorkspace {
+            id: resolve_command_id(&options, &snapshot, "workspace")?,
           });
         Ok(())
       })?,
     )?;
   }
-  register_command(
-    &lua,
-    &workspace,
-    &commands,
-    &in_event_callback,
-    "remove",
-    RuntimeCommand::CloseWorkspace,
-  )?;
   register_command(
     &lua,
     &workspace,
@@ -1974,10 +2038,11 @@ fn load_config_with_source_path(
     let in_event_callback = Rc::clone(&in_event_callback);
     workspace.set(
       "focus",
-      lua.create_function(move |_, options: Table| {
+      lua.create_function(move |lua, values: Variadic<Value>| {
         ensure_command_context(&in_event_callback)?;
-        let id: String = options.get("id")?;
-        let id = parse_runtime_id(&id)?;
+        let options = command_options(&lua, values.first())?;
+        let id = option_id(&options, "id")?
+          .ok_or_else(|| mlua::Error::external("cmd.workspace.focus requires 'id'"))?;
         commands
           .borrow_mut()
           .push_back(RuntimeCommand::SelectWorkspace(id));
@@ -1985,39 +2050,93 @@ fn load_config_with_source_path(
       })?,
     )?;
   }
+
   {
     let commands = Rc::clone(&commands);
     let in_event_callback = Rc::clone(&in_event_callback);
     let created_callbacks = Rc::clone(&created_callbacks);
     tab.set(
       "create",
-      lua.create_function(move |_, (options, callback): (Option<Table>, Option<Function>)| {
+      lua.create_function(move |lua, values: Variadic<Value>| {
         ensure_command_context(&in_event_callback)?;
-        let name = options
-          .map(|options| options.get::<Option<String>>("name"))
-          .transpose()?
-          .flatten();
+        let options = command_options(&lua, values.first())?;
         commands.borrow_mut().push_back(RuntimeCommand::NewTab {
-          name,
-          callback: created_callbacks.register_optional(callback),
+          workspace_id: option_id(&options, "workspace")?,
+          name: option_string(&options, "name")?,
+          callback: created_callbacks.register_optional(option_callback(&options)?),
         });
         Ok(())
       })?,
     )?;
   }
-  register_command(&lua, &tab, &commands, &in_event_callback, "remove", RuntimeCommand::CloseTab)?;
-  register_command(&lua, &tab, &commands, &in_event_callback, "last", RuntimeCommand::LastTab)?;
+  {
+    let snapshot = Rc::clone(&snapshot);
+    tab.set(
+      "list",
+      lua.create_function(move |lua, values: Variadic<Value>| {
+        let options = command_options(&lua, values.first())?;
+        let workspace_id = option_id(&options, "workspace")?;
+        let snapshot = snapshot.borrow();
+        let workspace = snapshot.session.as_ref().and_then(|session| {
+          session.workspaces.iter().find(|workspace| {
+            workspace_id.is_none_or(|id| id == workspace.id)
+              && session.active_workspace_id == workspace.id
+          })
+        });
+        let Some(workspace) = workspace else {
+          return Err(mlua::Error::external(
+            "only the active Workspace's Tabs are available in this Client snapshot",
+          ));
+        };
+        let values = lua.create_table_with_capacity(workspace.tabs.len(), 0)?;
+        for (index, tab) in workspace.tabs.iter().enumerate() {
+          let value = lua.create_table()?;
+          value.set("id", tab.id.to_string())?;
+          if !tab.name.is_empty() {
+            value.set("name", tab.name.as_str())?;
+          }
+          value.set("process", tab.process.as_deref())?;
+          value.set("directory", tab.directory.as_deref())?;
+          value.set("exit_code", tab.exit_code)?;
+          value.set("selected", workspace.active_tab_id == tab.id)?;
+          values.set(index + 1, value)?;
+        }
+        Ok(values)
+      })?,
+    )?;
+  }
   {
     let commands = Rc::clone(&commands);
     let in_event_callback = Rc::clone(&in_event_callback);
+    let snapshot = Rc::clone(&snapshot);
     tab.set(
-      "rename",
-      lua.create_function(move |_, (id, name): (String, Option<String>)| {
+      "update",
+      lua.create_function(move |lua, values: Variadic<Value>| {
         ensure_command_context(&in_event_callback)?;
-        let id = parse_runtime_id(&id)?;
-        commands
-          .borrow_mut()
-          .push_back(RuntimeCommand::RenameTab { id, name });
+        let options = command_options(&lua, values.first())?;
+        let id = resolve_command_id(&options, &snapshot, "tab")?;
+        let name = if options.contains_key("name")? {
+          Some(option_string(&options, "name")?)
+        } else {
+          None
+        };
+        let index = option_id(&options, "index")?.map(|index| index as i64);
+        if name.is_none() && index.is_none() {
+          return Ok(());
+        }
+        let mut queued = commands.borrow_mut();
+        if let Some(name) = name {
+          queued.push_back(RuntimeCommand::RenameTab {
+            id: id.ok_or_else(|| mlua::Error::external("no active Tab to update"))?,
+            name,
+          });
+        }
+        if let Some(index) = index {
+          queued.push_back(RuntimeCommand::MoveTab {
+            id: id.ok_or_else(|| mlua::Error::external("no active Tab to update"))?,
+            index,
+          });
+        }
         Ok(())
       })?,
     )?;
@@ -2025,14 +2144,32 @@ fn load_config_with_source_path(
   {
     let commands = Rc::clone(&commands);
     let in_event_callback = Rc::clone(&in_event_callback);
+    let snapshot = Rc::clone(&snapshot);
+    tab.set(
+      "remove",
+      lua.create_function(move |lua, values: Variadic<Value>| {
+        ensure_command_context(&in_event_callback)?;
+        let options = command_options(&lua, values.first())?;
+        commands.borrow_mut().push_back(RuntimeCommand::CloseTab {
+          id: resolve_command_id(&options, &snapshot, "tab")?,
+        });
+        Ok(())
+      })?,
+    )?;
+  }
+  register_command(&lua, &tab, &commands, &in_event_callback, "last", RuntimeCommand::LastTab)?;
+  {
+    let commands = Rc::clone(&commands);
+    let in_event_callback = Rc::clone(&in_event_callback);
     tab.set(
       "focus",
-      lua.create_function(move |_, options: Table| {
+      lua.create_function(move |lua, values: Variadic<Value>| {
         ensure_command_context(&in_event_callback)?;
-        let id: Option<String> = options.get("id")?;
-        let index: Option<usize> = options.get("index")?;
+        let options = command_options(&lua, values.first())?;
+        let id = option_id(&options, "id")?;
+        let index = options.get::<Option<usize>>("index")?;
         let command = match (id, index) {
-          (Some(id), None) => RuntimeCommand::SelectTabById(parse_runtime_id(&id)?),
+          (Some(id), None) => RuntimeCommand::SelectTabById(id),
           (None, Some(0)) => return Err(mlua::Error::external("tab indexes are one-based")),
           (None, Some(index)) => RuntimeCommand::SelectTab(index),
           _ => {
@@ -2040,21 +2177,6 @@ fn load_config_with_source_path(
           }
         };
         commands.borrow_mut().push_back(command);
-        Ok(())
-      })?,
-    )?;
-  }
-  {
-    let commands = Rc::clone(&commands);
-    let in_event_callback = Rc::clone(&in_event_callback);
-    tab.set(
-      "move",
-      lua.create_function(move |_, (id, index): (String, i64)| {
-        ensure_command_context(&in_event_callback)?;
-        let id = parse_runtime_id(&id)?;
-        commands
-          .borrow_mut()
-          .push_back(RuntimeCommand::MoveTab { id, index });
         Ok(())
       })?,
     )?;
@@ -2143,7 +2265,8 @@ fn load_config_with_source_path(
       _ui_leases: ui_leases,
       ui_releases: RefCell::new(ui_releases),
       launch,
-      session_names,
+      session_summaries,
+      pre_attach_endpoint,
     },
   })
 }
@@ -2195,6 +2318,7 @@ fn register_pre_attach_api(
   commands: &Rc<RefCell<VecDeque<RuntimeCommand>>>,
   in_callback: &Rc<Cell<bool>>,
   created_callbacks: &Rc<CreatedCallbacks>,
+  pre_attach_endpoint: &Rc<RefCell<Option<Endpoint>>>,
 ) -> LuaResult<()> {
   let session = lua.create_table()?;
   let workspace = lua.create_table()?;
@@ -2204,18 +2328,46 @@ fn register_pre_attach_api(
   api.set("tab", tab.clone())?;
 
   {
+    let endpoint = Rc::clone(pre_attach_endpoint);
+    session.set(
+      "list",
+      lua.create_function(move |lua, ()| {
+        let endpoint = endpoint
+          .borrow()
+          .clone()
+          .ok_or_else(|| mlua::Error::external("server requests require the PreAttach phase"))?;
+        match crate::headless::send_request(&endpoint, HeadlessRequest::SessionList)
+          .map_err(mlua::Error::external)?
+        {
+          HeadlessResult::Sessions(items) => summaries_to_lua(lua, &items, session_summary_to_lua),
+          _ => Err(mlua::Error::external("unexpected Session list response")),
+        }
+      })?,
+    )?;
+  }
+  {
     let launch = launch.clone();
     let commands = Rc::clone(commands);
     let in_callback = Rc::clone(in_callback);
     session.set(
-      "rename",
-      lua.create_function(move |_, name: String| {
-        let session_name = launch
-          .get::<Option<String>>("session")?
-          .ok_or_else(|| mlua::Error::external("PreAttach requires a resolved Session target"))?;
-        launch.set("session", name.as_str())?;
+      "update",
+      lua.create_function(move |lua, values: Variadic<Value>| {
+        let options = command_options(&lua, values.first())?;
+        let name = option_string(&options, "name")?
+          .ok_or_else(|| mlua::Error::external("cmd.pre_attach.session.update requires 'name'"))?;
+        let explicit_id = option_string(&options, "id")?;
+        let implicit = explicit_id.is_none();
+        let session_id = match explicit_id {
+          Some(id) => Some(id),
+          None => Some(launch.get::<Option<String>>("session")?.ok_or_else(|| {
+            mlua::Error::external("PreAttach requires a resolved Session target")
+          })?),
+        };
+        if implicit {
+          launch.set("session", name.as_str())?;
+        }
         queue_pre_attach_request(&commands, &in_callback, HeadlessRequest::SessionRename {
-          id: Some(session_name),
+          id: session_id,
           name,
         })
       })?,
@@ -2227,14 +2379,47 @@ fn register_pre_attach_api(
     let in_callback = Rc::clone(in_callback);
     session.set(
       "remove",
-      lua.create_function(move |_, ()| {
-        let session_name = launch
-          .get::<Option<String>>("session")?
-          .ok_or_else(|| mlua::Error::external("PreAttach requires a resolved Session target"))?;
-        launch.set("session", Value::Nil)?;
+      lua.create_function(move |lua, values: Variadic<Value>| {
+        let options = command_options(&lua, values.first())?;
+        let explicit_id = option_string(&options, "id")?;
+        let implicit = explicit_id.is_none();
+        let session_id = match explicit_id {
+          Some(id) => Some(id),
+          None => Some(launch.get::<Option<String>>("session")?.ok_or_else(|| {
+            mlua::Error::external("PreAttach requires a resolved Session target")
+          })?),
+        };
+        if implicit {
+          launch.set("session", Value::Nil)?;
+        }
         queue_pre_attach_request(&commands, &in_callback, HeadlessRequest::SessionRemove {
-          id: Some(session_name),
+          id: session_id,
         })
+      })?,
+    )?;
+  }
+
+  {
+    let endpoint = Rc::clone(pre_attach_endpoint);
+    workspace.set(
+      "list",
+      lua.create_function(move |lua, values: Variadic<Value>| {
+        let options = command_options(&lua, values.first())?;
+        let session_id = option_string(&options, "session")?;
+        let endpoint = endpoint
+          .borrow()
+          .clone()
+          .ok_or_else(|| mlua::Error::external("server requests require the PreAttach phase"))?;
+        match crate::headless::send_request(&endpoint, HeadlessRequest::WorkspaceList {
+          session_id,
+        })
+        .map_err(mlua::Error::external)?
+        {
+          HeadlessResult::Workspaces(items) => {
+            summaries_to_lua(lua, &items, workspace_summary_to_lua)
+          }
+          _ => Err(mlua::Error::external("unexpected Workspace list response")),
+        }
       })?,
     )?;
   }
@@ -2245,35 +2430,27 @@ fn register_pre_attach_api(
     let created_callbacks = Rc::clone(created_callbacks);
     workspace.set(
       "create",
-      lua.create_function(
-        move |_, (directory, name, callback): (String, Option<String>, Option<Function>)| {
-          let session_id = launch
-            .get::<Option<String>>("session")?
-            .ok_or_else(|| mlua::Error::external("PreAttach requires a resolved Session target"))?;
-          queue_pre_attach_create(
-            &commands,
-            &in_callback,
-            HeadlessRequest::WorkspaceCreate {
-              session_id: Some(session_id),
-              name,
-              working_directory: PathBuf::from(directory),
-            },
-            created_callbacks.register_optional(callback),
-          )
-        },
-      )?,
-    )?;
-  }
-  {
-    let commands = Rc::clone(commands);
-    let in_callback = Rc::clone(in_callback);
-    workspace.set(
-      "rename",
-      lua.create_function(move |_, (id, name): (String, String)| {
-        queue_pre_attach_request(&commands, &in_callback, HeadlessRequest::WorkspaceRename {
-          id: Some(id),
-          name,
-        })
+      lua.create_function(move |lua, values: Variadic<Value>| {
+        let options = command_options(&lua, values.first())?;
+        let directory = option_string(&options, "working_directory")?.ok_or_else(|| {
+          mlua::Error::external("Workspace creation requires 'working_directory'")
+        })?;
+        let session_id = match option_string(&options, "session")? {
+          Some(id) => Some(id),
+          None => Some(launch.get::<Option<String>>("session")?.ok_or_else(|| {
+            mlua::Error::external("PreAttach requires a resolved Session target")
+          })?),
+        };
+        queue_pre_attach_create(
+          &commands,
+          &in_callback,
+          HeadlessRequest::WorkspaceCreate {
+            session_id: session_id,
+            name: option_string(&options, "name")?,
+            working_directory: PathBuf::from(directory),
+          },
+          created_callbacks.register_optional(option_callback(&options)?),
+        )
       })?,
     )?;
   }
@@ -2281,12 +2458,26 @@ fn register_pre_attach_api(
     let commands = Rc::clone(commands);
     let in_callback = Rc::clone(in_callback);
     workspace.set(
-      "setcwd",
-      lua.create_function(move |_, (id, directory): (String, String)| {
-        queue_pre_attach_request(&commands, &in_callback, HeadlessRequest::WorkspaceSetCwd {
-          id: Some(id),
-          working_directory: PathBuf::from(directory),
-        })
+      "update",
+      lua.create_function(move |lua, values: Variadic<Value>| {
+        let options = command_options(&lua, values.first())?;
+        let id = option_string(&options, "id")?
+          .ok_or_else(|| mlua::Error::external("cmd.pre_attach.workspace.update requires 'id'"))?;
+        let name = option_string(&options, "name")?;
+        let directory = option_string(&options, "working_directory")?;
+        if let Some(name) = name {
+          queue_pre_attach_request(&commands, &in_callback, HeadlessRequest::WorkspaceRename {
+            id: Some(id.clone()),
+            name,
+          })?;
+        }
+        if let Some(working_directory) = directory {
+          queue_pre_attach_request(&commands, &in_callback, HeadlessRequest::WorkspaceSetCwd {
+            id: Some(id),
+            working_directory: PathBuf::from(working_directory),
+          })?;
+        }
+        Ok(())
       })?,
     )?;
   }
@@ -2295,44 +2486,81 @@ fn register_pre_attach_api(
     let in_callback = Rc::clone(in_callback);
     workspace.set(
       "remove",
-      lua.create_function(move |_, id: String| {
+      lua.create_function(move |lua, values: Variadic<Value>| {
+        let options = command_options(&lua, values.first())?;
+        let id = option_string(&options, "id")?
+          .ok_or_else(|| mlua::Error::external("cmd.pre_attach.workspace.remove requires 'id'"))?;
         queue_pre_attach_request(&commands, &in_callback, HeadlessRequest::WorkspaceRemove {
           id: Some(id),
         })
       })?,
     )?;
   }
+
+  {
+    let endpoint = Rc::clone(pre_attach_endpoint);
+    tab.set(
+      "list",
+      lua.create_function(move |lua, values: Variadic<Value>| {
+        let options = command_options(&lua, values.first())?;
+        let workspace_id = option_string(&options, "workspace")?;
+        let endpoint = endpoint
+          .borrow()
+          .clone()
+          .ok_or_else(|| mlua::Error::external("server requests require the PreAttach phase"))?;
+        match crate::headless::send_request(&endpoint, HeadlessRequest::TabList { workspace_id })
+          .map_err(mlua::Error::external)?
+        {
+          HeadlessResult::Tabs(items) => summaries_to_lua(lua, &items, tab_summary_to_lua),
+          _ => Err(mlua::Error::external("unexpected Tab list response")),
+        }
+      })?,
+    )?;
+  }
   {
     let commands = Rc::clone(commands);
     let in_callback = Rc::clone(in_callback);
     let created_callbacks = Rc::clone(created_callbacks);
     tab.set(
       "create",
-      lua.create_function(
-        move |_, (workspace_id, name, callback): (String, Option<String>, Option<Function>)| {
-          queue_pre_attach_create(
-            &commands,
-            &in_callback,
-            HeadlessRequest::TabCreate {
-              workspace_id: Some(workspace_id),
-              name,
-            },
-            created_callbacks.register_optional(callback),
-          )
-        },
-      )?,
+      lua.create_function(move |lua, values: Variadic<Value>| {
+        let options = command_options(&lua, values.first())?;
+        let workspace_id = option_string(&options, "workspace")?
+          .ok_or_else(|| mlua::Error::external("cmd.pre_attach.tab.create requires 'workspace'"))?;
+        queue_pre_attach_create(
+          &commands,
+          &in_callback,
+          HeadlessRequest::TabCreate {
+            workspace_id: Some(workspace_id),
+            name: option_string(&options, "name")?,
+          },
+          created_callbacks.register_optional(option_callback(&options)?),
+        )
+      })?,
     )?;
   }
   {
     let commands = Rc::clone(commands);
     let in_callback = Rc::clone(in_callback);
     tab.set(
-      "rename",
-      lua.create_function(move |_, (id, name): (String, Option<String>)| {
-        queue_pre_attach_request(&commands, &in_callback, HeadlessRequest::TabRename {
-          id: Some(id),
-          name,
-        })
+      "update",
+      lua.create_function(move |lua, values: Variadic<Value>| {
+        let options = command_options(&lua, values.first())?;
+        let id = option_string(&options, "id")?
+          .ok_or_else(|| mlua::Error::external("cmd.pre_attach.tab.update requires 'id'"))?;
+        if options.contains_key("name")? {
+          queue_pre_attach_request(&commands, &in_callback, HeadlessRequest::TabRename {
+            id: Some(id.clone()),
+            name: option_string(&options, "name")?,
+          })?;
+        }
+        if let Some(index) = options.get::<Option<i64>>("index")? {
+          queue_pre_attach_request(&commands, &in_callback, HeadlessRequest::TabMove {
+            id: Some(id),
+            index,
+          })?;
+        }
+        Ok(())
       })?,
     )?;
   }
@@ -2341,7 +2569,10 @@ fn register_pre_attach_api(
     let in_callback = Rc::clone(in_callback);
     tab.set(
       "remove",
-      lua.create_function(move |_, id: String| {
+      lua.create_function(move |lua, values: Variadic<Value>| {
+        let options = command_options(&lua, values.first())?;
+        let id = option_string(&options, "id")?
+          .ok_or_else(|| mlua::Error::external("cmd.pre_attach.tab.remove requires 'id'"))?;
         queue_pre_attach_request(&commands, &in_callback, HeadlessRequest::TabRemove {
           id: Some(id),
         })
@@ -2370,14 +2601,6 @@ fn queue_pre_attach_create(
     .borrow_mut()
     .push_back(RuntimeCommand::PreAttachServer { request, callback });
   Ok(())
-}
-
-fn optional_callback(value: Option<&Value>) -> LuaResult<Option<Function>> {
-  match value {
-    None | Some(Value::Nil) => Ok(None),
-    Some(Value::Function(function)) => Ok(Some(function.clone())),
-    Some(_) => Err(mlua::Error::external("callback must be a function")),
-  }
 }
 
 fn register_style_api(
@@ -3400,6 +3623,8 @@ fn canonical_event_name(name: &str) -> Option<&'static str> {
     "WorkspaceCreated" => "WorkspaceCreated",
     "WorkspaceClosed" => "WorkspaceClosed",
     "WorkspaceChanged" => "WorkspaceChanged",
+    "WorkspaceRenamed" => "WorkspaceRenamed",
+    "WorkspaceDirectoryChanged" => "WorkspaceDirectoryChanged",
     "TabCreated" => "TabCreated",
     "TabClosed" => "TabClosed",
     "TabSelected" => "TabSelected",
@@ -3425,7 +3650,11 @@ const TAB_SCOPE: u8 = 1 << 2;
 fn event_scope_mask(name: &str) -> u8 {
   match name {
     "SessionChanged" | "SessionClosed" | "WorkspaceCreated" => SESSION_SCOPE,
-    "WorkspaceChanged" | "WorkspaceClosed" | "TabCreated" => SESSION_SCOPE | WORKSPACE_SCOPE,
+    "WorkspaceChanged"
+    | "WorkspaceClosed"
+    | "TabCreated"
+    | "WorkspaceRenamed"
+    | "WorkspaceDirectoryChanged" => SESSION_SCOPE | WORKSPACE_SCOPE,
     "TabSelected"
     | "TabClosed"
     | "TabRenamed"
@@ -3648,12 +3877,96 @@ fn register_command(
   Ok(())
 }
 
-fn optional_lua_string(value: Option<&Value>, label: &str) -> LuaResult<Option<String>> {
+/// Reads the single options table used by every command. A missing value becomes an empty table.
+fn command_options(lua: &Lua, value: Option<&Value>) -> LuaResult<Table> {
   match value {
-    None | Some(Value::Nil) => Ok(None),
-    Some(Value::String(value)) => Ok(Some(value.to_str()?.to_owned())),
-    Some(_) => Err(mlua::Error::external(format!("{label} must be a string"))),
+    None | Some(Value::Nil) => lua.create_table(),
+    Some(Value::Table(table)) => Ok(table.clone()),
+    Some(_) => Err(mlua::Error::external("command arguments must be a table")),
   }
+}
+
+fn option_callback(options: &Table) -> LuaResult<Option<Function>> {
+  options.get::<Option<Function>>("callback")
+}
+
+fn option_id(options: &Table, key: &str) -> LuaResult<Option<u64>> {
+  options
+    .get::<Option<String>>(key)?
+    .map(|id| parse_runtime_id(&id))
+    .transpose()
+}
+
+fn option_string(options: &Table, key: &str) -> LuaResult<Option<String>> {
+  options.get::<Option<String>>(key)
+}
+
+pub(crate) fn session_summary_to_lua(lua: &Lua, item: &HeadlessSession) -> LuaResult<Table> {
+  let value = lua.create_table()?;
+  value.set("id", item.id.as_str())?;
+  value.set("name", item.name.as_str())?;
+  value.set("workspace_count", item.workspaces)?;
+  value.set("tab_count", item.tabs)?;
+  Ok(value)
+}
+
+pub(crate) fn workspace_summary_to_lua(lua: &Lua, item: &HeadlessWorkspace) -> LuaResult<Table> {
+  let value = lua.create_table()?;
+  value.set("id", item.id.as_str())?;
+  value.set("name", item.name.as_str())?;
+  value.set("working_directory", item.working_directory.to_string_lossy().as_ref())?;
+  value.set("selected", item.active)?;
+  Ok(value)
+}
+
+pub(crate) fn tab_summary_to_lua(lua: &Lua, item: &HeadlessTab) -> LuaResult<Table> {
+  let value = lua.create_table()?;
+  value.set("id", item.id.as_str())?;
+  if !item.name.is_empty() {
+    value.set("name", item.name.as_str())?;
+  }
+  value.set("process", item.process.as_deref())?;
+  value.set("directory", item.directory.as_deref().map(|path| path.to_string_lossy()))?;
+  value.set("exit_code", item.exit_code)?;
+  value.set("selected", item.active)?;
+  Ok(value)
+}
+
+pub(crate) fn summaries_to_lua<T>(
+  lua: &Lua,
+  items: &[T],
+  convert: impl Fn(&Lua, &T) -> LuaResult<Table>,
+) -> LuaResult<Table> {
+  let values = lua.create_table_with_capacity(items.len(), 0)?;
+  for (index, item) in items.iter().enumerate() {
+    values.set(index + 1, convert(lua, item)?)?;
+  }
+  Ok(values)
+}
+
+/// Resolves an explicit `id` option, falling back to the active entity in the current snapshot.
+fn resolve_command_id(
+  options: &Table,
+  snapshot: &Rc<RefCell<AppSnapshot>>,
+  domain: &str,
+) -> LuaResult<Option<u64>> {
+  if let Some(id) = option_id(options, "id")? {
+    return Ok(Some(id));
+  }
+  let snapshot = snapshot.borrow();
+  let id = match domain {
+    "session" => snapshot.session.as_ref().map(|session| session.id),
+    "workspace" => snapshot
+      .session
+      .as_ref()
+      .map(|session| session.active_workspace_id),
+    "tab" => snapshot
+      .active_tab
+      .and_then(|index| snapshot.tabs.get(index))
+      .map(|tab| tab.id),
+    _ => None,
+  };
+  Ok(id)
 }
 
 fn ensure_command_context(in_callback: &Cell<bool>) -> LuaResult<()> {
@@ -3786,7 +4099,7 @@ mod tests {
   #[test]
   fn lua_exposes_program_and_config_api_versions() {
     load_config(
-      "assert(type(zmux.version) == 'string' and #zmux.version > 0)\nassert(zmux.config_api_version == 6)",
+      "assert(type(zmux.version) == 'string' and #zmux.version > 0)\nassert(zmux.config_api_version == 1)",
     )
     .expect("runtime version metadata");
   }
@@ -3795,7 +4108,7 @@ mod tests {
   fn embedded_vendor_modules_are_available_through_require_and_import() {
     load_config(
       r#"
-        opt.config_version = 6
+        opt.config_version = 1
         local fun = require("fun")
         assert(type(fun.map) == "function")
         assert(require("fun") == fun)
@@ -4084,7 +4397,7 @@ mod tests {
 
     let source = format!(
       r#"
-        opt.config_version = 6
+        opt.config_version = 1
         local entries = cmd.fs.read_dir([=[{}]=])
         assert(#entries == 2)
         assert(entries[1].name == "a-file.txt")
@@ -4169,7 +4482,7 @@ mod tests {
     std::fs::write(
       &root,
       format!(
-        "opt.config_version = 6\nlocal bars = require('{module_name}')\nassert(bars.value == 'from config directory')\nassert(import('{module_name}') == bars)"
+        "opt.config_version = 1\nlocal bars = require('{module_name}')\nassert(bars.value == 'from config directory')\nassert(import('{module_name}') == bars)"
       ),
     )
     .expect("write root configuration");
@@ -4205,7 +4518,7 @@ mod tests {
       &root,
       format!(
         r#"
-          opt.config_version = 6
+          opt.config_version = 1
           package.path = [=[{package_path}/?.lua;]=] .. package.path
           local bare = import("bare.main")
           assert(bare.value == "bare:nested" and bare.name == "bare.main")
@@ -4260,7 +4573,7 @@ mod tests {
       Err(error) => error,
     };
     assert!(error.to_string().contains("config API version 5"));
-    assert!(error.to_string().contains("supports version 6"));
+    assert!(error.to_string().contains("supports version 1"));
   }
 
   #[test]
@@ -4285,7 +4598,7 @@ mod tests {
     assert!(
       error
         .to_string()
-        .contains("must declare opt.config_version = 6")
+        .contains("must declare opt.config_version = 1")
     );
 
     std::fs::write(&path, "opt.config_version = 5\nerror('stale config must not execute')")
@@ -4299,7 +4612,7 @@ mod tests {
 
     std::fs::write(
       &path,
-      "--[[ config header\nmultiline comment ]]\nopt.config_version = 6 -- current API",
+      "--[[ config header\nmultiline comment ]]\nopt.config_version = 1 -- current API",
     )
     .expect("write versioned config");
     let config = load_file_with_context(&path, &[], LaunchState::default())
@@ -4385,6 +4698,7 @@ mod tests {
         })
         .expect("run PreAttach handler"),
       vec![RuntimeCommand::NewTab {
+        workspace_id: None,
         name: None,
         callback: None,
       }]
@@ -4411,9 +4725,9 @@ mod tests {
     let config = load_config_with_context(
       r#"
         cmd.event.on("PreAttach", function()
-          cmd.pre_attach.session.rename("renamed")
-          cmd.pre_attach.workspace.create("/work/second", "second")
-          cmd.pre_attach.tab.create("7", "shell")
+          cmd.pre_attach.session.update({ name = "renamed" })
+          cmd.pre_attach.workspace.create({ working_directory = "/work/second", name = "second" })
+          cmd.pre_attach.tab.create({ workspace = "7", name = "shell" })
         end)
       "#,
       &[],
@@ -4609,7 +4923,7 @@ mod tests {
           assert(g.active_workspace.tabs[1].id == "5436976637327441920")
           assert(g.session.name == "main")
           cmd.event.on("TabSelected", function() end, { tab = g.active_workspace.tabs[1].id })
-          cmd.tab.rename(g.active_workspace.tabs[1].id, "build")
+          cmd.tab.update({ id = g.active_workspace.tabs[1].id, name = "build" })
         end)
       "#,
     )
@@ -4789,7 +5103,7 @@ mod tests {
       r#"
         cmd.event.on("ClientLoaded", function()
           cmd.event.on("TabIndexChanged", function() end, { tab = 1 })
-          cmd.tab.move(1, 2)
+          cmd.tab.update({ id = 1, index = 2 })
         end)
       "#,
     )
@@ -4816,7 +5130,7 @@ mod tests {
       r#"
         cmd.event.on("ClientLoaded", function()
           cmd.event.on("TabRenamed", function() end, { tab = 1 })
-          cmd.tab.rename(1, "build")
+          cmd.tab.update({ id = 1, name = "build" })
         end)
       "#,
     )
@@ -5597,20 +5911,31 @@ mod tests {
         picker_called = false
         cmd.ui.pick.item = function(items, callback)
           picker_called = true
-          callback(items[2])
+          callback(items[2].value)
         end
       "#,
     )
     .expect("custom picker config");
-    config
-      .lua
-      .set_session_names(&["one".to_owned(), "two".to_owned()]);
+    config.lua.set_session_summaries(&[
+      HeadlessSession {
+        id: "1".to_owned(),
+        name: "one".to_owned(),
+        workspaces: 1,
+        tabs: 1,
+      },
+      HeadlessSession {
+        id: "2".to_owned(),
+        name: "two".to_owned(),
+        workspaces: 1,
+        tabs: 1,
+      },
+    ]);
     assert_eq!(
       config
         .lua
         .open_session_picker(None)
         .expect("invoke custom Session picker"),
-      vec![RuntimeCommand::SwitchSession("two".to_owned())]
+      vec![RuntimeCommand::SwitchSessionById(2)]
     );
     assert!(
       config
@@ -5623,16 +5948,27 @@ mod tests {
   }
 
   #[test]
-  fn session_list_returns_the_names_supplied_by_the_client() {
+  fn session_list_returns_summaries_supplied_by_the_client() {
     let config = load_config("").expect("empty config");
-    config
-      .lua
-      .set_session_names(&["work".to_owned(), "personal".to_owned()]);
+    config.lua.set_session_summaries(&[
+      HeadlessSession {
+        id: "7".to_owned(),
+        name: "work".to_owned(),
+        workspaces: 2,
+        tabs: 3,
+      },
+      HeadlessSession {
+        id: "8".to_owned(),
+        name: "personal".to_owned(),
+        workspaces: 1,
+        tabs: 1,
+      },
+    ]);
     assert_eq!(
       config
         .lua
         .lua
-        .load("return table.concat(cmd.session.list(), ',')")
+        .load("return cmd.session.list()[1].name .. ',' .. cmd.session.list()[2].name")
         .eval::<String>()
         .expect("list Sessions"),
       "work,personal"
@@ -5789,7 +6125,7 @@ mod tests {
   #[test]
   fn default_workspace_bindings_call_overridable_lua_ui_functions() {
     let source = format!(
-      "{}\ncmd.ui.workspace_create = function() workspace_create_overridden = true end\ncmd.ui.workspace_edit = function() workspace_edit_overridden = true end",
+      "{}\ncmd.workspace.ui.create = function() workspace_create_overridden = true end\ncmd.workspace.ui.edit = function() workspace_edit_overridden = true end",
       DEFAULT_CONFIG_SOURCE,
     );
     let config = load_config(&source).expect("default Workspace bindings with overrides");
@@ -5827,7 +6163,7 @@ mod tests {
       KeyModifiers,
     };
 
-    let config = load_config("cmd.key.bind('we', function() cmd.ui.workspace_edit() end)")
+    let config = load_config("cmd.key.bind('we', function() cmd.workspace.ui.edit() end)")
       .expect("Workspace edit binding");
     let mut state = snapshot();
     state.session = Some(SessionSnapshot {
@@ -5888,7 +6224,7 @@ mod tests {
     ));
     let child_directory = directory.join("child");
     std::fs::create_dir_all(&child_directory).expect("create Workspace focus directory");
-    let config = load_config("cmd.key.bind('we', function() cmd.ui.workspace_edit() end)")
+    let config = load_config("cmd.key.bind('we', function() cmd.workspace.ui.edit() end)")
       .expect("Workspace edit binding");
     let mut state = snapshot();
     state.session = Some(SessionSnapshot {
@@ -5969,7 +6305,7 @@ mod tests {
       style::Modifier,
     };
 
-    let config = load_config("cmd.key.bind('we', function() cmd.ui.workspace_edit() end)")
+    let config = load_config("cmd.key.bind('we', function() cmd.workspace.ui.edit() end)")
       .expect("Workspace edit binding");
     let mut state = snapshot();
     state.session = Some(SessionSnapshot {
@@ -6024,7 +6360,7 @@ mod tests {
       KeyModifiers,
     };
 
-    let config = load_config("cmd.key.bind('we', function() cmd.ui.workspace_edit() end)")
+    let config = load_config("cmd.key.bind('we', function() cmd.workspace.ui.edit() end)")
       .expect("Workspace edit binding");
     let mut state = snapshot();
     state.session = Some(SessionSnapshot {
@@ -6064,7 +6400,7 @@ mod tests {
 
     assert_eq!(commands, vec![
       RuntimeCommand::UpdateWorkspace {
-        id: 42,
+        id: Some(42),
         working_directory: "/work/frontend".into(),
         name: None,
       },
@@ -6089,7 +6425,7 @@ mod tests {
     ));
     let child_directory = directory.join("child");
     std::fs::create_dir_all(&child_directory).expect("create Workspace test directory");
-    let source = "cmd.key.bind('we', function() cmd.ui.workspace_edit() end)";
+    let source = "cmd.key.bind('we', function() cmd.workspace.ui.edit() end)";
     let config = load_config(source).expect("Workspace edit binding");
     let mut state = snapshot();
     state.session = Some(SessionSnapshot {
@@ -6129,7 +6465,7 @@ mod tests {
     let commands = invoke_focused_key(&config, KeyCode::Enter, KeyModifiers::NONE);
 
     assert_eq!(commands[0], RuntimeCommand::UpdateWorkspace {
-      id: 42,
+      id: Some(42),
       working_directory: child_directory.clone(),
       name: None,
     });
@@ -6143,7 +6479,7 @@ mod tests {
       KeyModifiers,
     };
 
-    let config = load_config("cmd.key.bind('we', function() cmd.ui.workspace_edit() end)")
+    let config = load_config("cmd.key.bind('we', function() cmd.workspace.ui.edit() end)")
       .expect("Workspace edit binding");
     let mut state = snapshot();
     state.session = Some(SessionSnapshot {
@@ -6181,7 +6517,7 @@ mod tests {
     let commands = invoke_focused_key(&config, KeyCode::Enter, KeyModifiers::NONE);
 
     assert_eq!(commands[0], RuntimeCommand::UpdateWorkspace {
-      id: 42,
+      id: Some(42),
       working_directory: "/work/frontend".into(),
       name: Some("_".to_owned()),
     });
@@ -6194,7 +6530,7 @@ mod tests {
       KeyModifiers,
     };
 
-    let config = load_config("cmd.key.bind('wc', function() cmd.ui.workspace_create() end)")
+    let config = load_config("cmd.key.bind('wc', function() cmd.workspace.ui.create() end)")
       .expect("Workspace create binding");
     let mut state = snapshot();
     state.session = Some(SessionSnapshot {
@@ -6229,6 +6565,7 @@ mod tests {
 
     assert_eq!(commands, vec![
       RuntimeCommand::CreateWorkspace {
+        session_id: None,
         working_directory: "/work/frontend".into(),
         name: None,
         callback: None,
@@ -6246,7 +6583,7 @@ mod tests {
           cmd.workspace.create({ working_directory = "/work/new" })
         end)
         cmd.key.bind("we", function()
-          cmd.workspace.update(42, {
+          cmd.workspace.update({ id = 42,
             working_directory = "/work/changed",
             name = "renamed",
           })
@@ -6265,6 +6602,7 @@ mod tests {
         .invoke_key_callback(&create)
         .expect("invoke create"),
       vec![RuntimeCommand::CreateWorkspace {
+        session_id: None,
         working_directory: "/work/new".into(),
         name: None,
         callback: None,
@@ -6281,7 +6619,7 @@ mod tests {
         .invoke_key_callback(&update)
         .expect("invoke update"),
       vec![RuntimeCommand::UpdateWorkspace {
-        id: 42,
+        id: Some(42),
         working_directory: "/work/changed".into(),
         name: Some("renamed".to_owned()),
       }]
@@ -6293,7 +6631,8 @@ mod tests {
     let config = load_config(
       r#"
         cmd.key.bind("sc", function()
-          cmd.session.create("review", {
+          cmd.session.create({
+            name = "review",
             working_directory = "/work/review",
             workspace_name = "main",
           })
@@ -6378,7 +6717,7 @@ mod tests {
       .binding_for(&parse_key_notation("tw").expect("sequence"))
       .expect("bound callback");
     assert_eq!(config.lua.invoke_key_callback(&callback).expect("invoke"), vec![
-      RuntimeCommand::CloseTab
+      RuntimeCommand::CloseTab { id: None }
     ]);
     assert!(
       config
@@ -6433,7 +6772,7 @@ mod tests {
         .lua
         .invoke_key_callback(&successful)
         .expect("invoke later callback"),
-      vec![RuntimeCommand::CloseTab]
+      vec![RuntimeCommand::CloseTab { id: None }]
     );
   }
 

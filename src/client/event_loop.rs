@@ -95,14 +95,12 @@ use ratatui::{
 };
 use zmux::{
   protocol::{
-    AdminRequest,
-    AdminResponse,
     ClientHello,
     ClientMessage,
     ClientRequest,
+    HeadlessSession,
     ServerMessage,
     SessionSnapshot,
-    SessionSummary,
     TabSnapshot as WireTab,
     TerminalSnapshot,
     Viewport,
@@ -267,9 +265,9 @@ pub fn run(
 fn list_sessions(
   endpoint: &Endpoint,
   config: &lua::AppConfig,
-) -> Result<Vec<SessionSummary>, Box<dyn std::error::Error>> {
-  let mut stream = match transport::connect(endpoint) {
-    Ok(stream) => stream,
+) -> Result<Vec<HeadlessSession>, Box<dyn std::error::Error>> {
+  match crate::headless::list_sessions(endpoint) {
+    Ok(sessions) => Ok(sessions),
     Err(error) => {
       tracing::error!(
         target: "zmux::operation",
@@ -280,17 +278,9 @@ fn list_sessions(
       config
         .lua
         .notify_error(&format!("Could not list Sessions: {error}"))?;
-      return Ok(Vec::new());
+      Ok(Vec::new())
     }
-  };
-  write_frame(&mut stream, &ClientMessage::Admin(AdminRequest::ListSessions))?;
-  let ServerMessage::AdminResult { result } = read_frame(&mut stream)? else {
-    return Err("server returned an unexpected session-list response".into());
-  };
-  let AdminResponse::Sessions(sessions) = result? else {
-    return Err("server returned an unexpected administrative response".into());
-  };
-  Ok(sessions)
+  }
 }
 
 fn run_pre_attach_ui(
@@ -303,13 +293,11 @@ fn run_pre_attach_ui(
     KeyDispatcher::new(config.prefix_key, config.sequence_timeout, config.keymap.clone());
   draw_pre_attach_ui(terminal, config)?;
 
+  config.lua.set_pre_attach_endpoint(Some(endpoint.clone()));
   let handlers = config.lua.event_handlers("PreAttach");
   if !handlers.is_empty() {
-    let names: Vec<_> = list_sessions(endpoint, config)?
-      .into_iter()
-      .map(|session| session.number)
-      .collect();
-    config.lua.set_session_names(&names);
+    let sessions = list_sessions(endpoint, config)?;
+    config.lua.set_session_summaries(&sessions);
   }
   for handler in handlers {
     let commands = config.lua.invoke_event_handler(&handler, &UiEvent {
@@ -342,6 +330,7 @@ fn run_pre_attach_ui(
     pick_session_before_attach(endpoint, terminal, config, &mut dispatcher, &mut deferred)?;
     launch = config.lua.launch_state()?;
   }
+  config.lua.set_pre_attach_endpoint(None);
   Ok((launch, deferred))
 }
 
@@ -353,21 +342,21 @@ fn pick_session_before_attach(
   deferred: &mut Vec<RuntimeCommand>,
 ) -> Result<(), Box<dyn std::error::Error>> {
   let sessions = list_sessions(endpoint, config)?;
-  let names: Vec<_> = sessions
-    .iter()
-    .map(|session| session.number.clone())
-    .collect();
-  if names.is_empty() {
+  if sessions.is_empty() {
     return Ok(());
   }
-  config.lua.set_session_names(&names);
+  config.lua.set_session_summaries(&sessions);
   let (completion, commands) = config.lua.start_session_picker()?;
   process_pre_attach_commands(endpoint, config, commands, deferred)?;
   run_pre_attach_input_until(endpoint, terminal, config, dispatcher, deferred, || {
     completion.is_complete()
   })?;
-  if let Some(session) = completion.selected() {
-    config.lua.set_launch_session(Some(&session))?;
+  if let Some(session_id) = completion.selected() {
+    let name = sessions
+      .iter()
+      .find(|session| session.id == session_id)
+      .map(|session| session.name.clone());
+    config.lua.set_launch_session(name.as_deref())?;
   }
   Ok(())
 }
@@ -493,6 +482,17 @@ fn resolve_session_id(
     .ok_or_else(|| format!("Session {name} does not exist").into())
 }
 
+fn resolve_session_target(
+  endpoint: &Endpoint,
+  id: &str,
+) -> Result<String, Box<dyn std::error::Error>> {
+  if id.parse::<u64>().is_ok() {
+    Ok(id.to_owned())
+  } else {
+    resolve_session_id(endpoint, id)
+  }
+}
+
 fn run_pre_attach_server_request(
   endpoint: &Endpoint,
   config: &lua::AppConfig,
@@ -521,12 +521,12 @@ fn run_pre_attach_server_request(
       id: Some(name),
       name: new_name,
     } => zmux::protocol::HeadlessRequest::SessionRename {
-      id: Some(resolve_session_id(endpoint, &name)?),
+      id: Some(resolve_session_target(endpoint, &name)?),
       name: new_name,
     },
     zmux::protocol::HeadlessRequest::SessionRemove { id: Some(name) } => {
       zmux::protocol::HeadlessRequest::SessionRemove {
-        id: Some(resolve_session_id(endpoint, &name)?),
+        id: Some(resolve_session_target(endpoint, &name)?),
       }
     }
     zmux::protocol::HeadlessRequest::WorkspaceCreate {
@@ -534,7 +534,7 @@ fn run_pre_attach_server_request(
       name: workspace_name,
       working_directory,
     } => zmux::protocol::HeadlessRequest::WorkspaceCreate {
-      session_id: Some(resolve_session_id(endpoint, &name)?),
+      session_id: Some(resolve_session_target(endpoint, &name)?),
       name: workspace_name,
       working_directory,
     },
@@ -1389,15 +1389,6 @@ fn run_event_loop(
         }
       }
       Ok(ClientEvent::Server(message)) => {
-        let session_names = match &message {
-          ServerMessage::SessionList { sessions } => Some(
-            sessions
-              .iter()
-              .map(|session| session.number.clone())
-              .collect::<Vec<_>>(),
-          ),
-          _ => None,
-        };
         let message_label = match &message {
           ServerMessage::StateChanged { .. } => "state-changed",
           ServerMessage::Reply { id, .. } => {
@@ -1413,21 +1404,6 @@ fn run_event_loop(
           startup_requests.remove(id);
         }
         let mut effects = handle_server_message(message, &mut session);
-        if let Some(session_names) = session_names {
-          config.lua.set_session_names(&session_names);
-          let commands = config.lua.open_session_picker(None)?;
-          let picker_effects = execute_runtime_commands(commands, &mut ClientContext {
-            session: &mut session,
-            outer_size: &mut outer_size,
-            viewport: &mut viewport,
-            dispatcher: &mut dispatcher,
-            sender: &sender,
-            next_request_id: &mut next_request_id,
-            lua: &config.lua,
-            trace: &trace,
-          })?;
-          effects.merge(picker_effects);
-        }
         for (tab_id, input) in &effects.inputs {
           let _ = tab_id;
           send_request(&sender, &mut next_request_id, ClientRequest::Input(input.clone()))?;
@@ -1905,6 +1881,37 @@ fn diff_session_state(old: &SessionSnapshot, new: &SessionSnapshot) -> Vec<UiEve
         workspace_index: Some(index + 1),
         ..UiEvent::default()
       });
+    }
+  }
+
+  for (workspace_index, workspace) in new.workspaces.iter().enumerate() {
+    if let Some(previous) = old
+      .workspaces
+      .iter()
+      .find(|previous| previous.id == workspace.id)
+    {
+      if previous.name != workspace.name {
+        events.push(UiEvent {
+          name: "WorkspaceRenamed".to_owned(),
+          session_number: Some(new.number.clone()),
+          session_id: Some(new.id),
+          workspace_id: Some(workspace.id),
+          workspace_index: Some(workspace_index + 1),
+          workspace_name: Some(workspace.name.clone()),
+          ..UiEvent::default()
+        });
+      }
+      if previous.working_directory != workspace.working_directory {
+        events.push(UiEvent {
+          name: "WorkspaceDirectoryChanged".to_owned(),
+          session_number: Some(new.number.clone()),
+          session_id: Some(new.id),
+          workspace_id: Some(workspace.id),
+          workspace_index: Some(workspace_index + 1),
+          workspace_directory: Some(workspace.working_directory.clone()),
+          ..UiEvent::default()
+        });
+      }
     }
   }
 
@@ -2652,10 +2659,8 @@ fn execute_runtime_commands(
         context.trace.mark("ui-redraw-requested");
         effects.redraw = true;
       }
-      RuntimeCommand::RefreshSessions => {
-        send_tracked_request(context, &mut effects, ClientRequest::ListSessions)?;
-      }
       RuntimeCommand::CreateWorkspace {
+        session_id,
         working_directory,
         name,
         callback,
@@ -2663,6 +2668,7 @@ fn execute_runtime_commands(
         context,
         &mut effects,
         ClientRequest::CreateWorkspace {
+          session_id,
           working_directory,
           name,
         },
@@ -2691,15 +2697,15 @@ fn execute_runtime_commands(
         }
         None => effects.warnings.push("No previous Session".to_owned()),
       },
-      RuntimeCommand::CloseWorkspace => {
-        send_tracked_request(context, &mut effects, ClientRequest::CloseWorkspace)?;
+      RuntimeCommand::CloseWorkspace { id } => {
+        send_tracked_request(context, &mut effects, ClientRequest::CloseWorkspace { id })?;
       }
       RuntimeCommand::Detach => {
         send_tracked_request(context, &mut effects, ClientRequest::Detach)?;
         effects.quit = true;
       }
-      RuntimeCommand::KillSession => {
-        send_tracked_request(context, &mut effects, ClientRequest::KillSession)?
+      RuntimeCommand::KillSession { id } => {
+        send_tracked_request(context, &mut effects, ClientRequest::KillSession { id })?
       }
       RuntimeCommand::SwitchSession(name) => {
         send_tracked_request(context, &mut effects, ClientRequest::SwitchSession(name))?
@@ -2726,17 +2732,21 @@ fn execute_runtime_commands(
         send_tracked_request(context, &mut effects, ClientRequest::StopServer)?;
         effects.quit = true;
       }
-      RuntimeCommand::NewTab { name, callback } => send_tracked_request_with_callback(
+      RuntimeCommand::NewTab {
+        workspace_id,
+        name,
+        callback,
+      } => send_tracked_request_with_callback(
         context,
         &mut effects,
-        ClientRequest::NewTab { name },
+        ClientRequest::NewTab { workspace_id, name },
         callback,
       )?,
       RuntimeCommand::LastTab => {
         send_tracked_request(context, &mut effects, ClientRequest::LastTab)?
       }
-      RuntimeCommand::CloseTab => {
-        send_tracked_request(context, &mut effects, ClientRequest::CloseTab)?
+      RuntimeCommand::CloseTab { id } => {
+        send_tracked_request(context, &mut effects, ClientRequest::CloseTab { id })?
       }
       RuntimeCommand::SelectTab(index) => {
         send_tracked_request(context, &mut effects, ClientRequest::SelectTab(index))?
@@ -2750,8 +2760,8 @@ fn execute_runtime_commands(
       RuntimeCommand::MoveTab { id, index } => {
         send_tracked_request(context, &mut effects, ClientRequest::MoveTab { id, index })?
       }
-      RuntimeCommand::RenameSession { name } => {
-        send_tracked_request(context, &mut effects, ClientRequest::RenameSession { name })?
+      RuntimeCommand::RenameSession { id, name } => {
+        send_tracked_request(context, &mut effects, ClientRequest::RenameSession { id, name })?
       }
       RuntimeCommand::ReloadConfig => context.lua.request_config_reload(),
       RuntimeCommand::PreAttachServer { .. } => {
@@ -2993,6 +3003,45 @@ mod tests {
   }
 
   #[test]
+  fn workspace_field_changes_emit_granular_events() {
+    let snapshot = |name: &str, directory: &str| SessionSnapshot {
+      id: 1,
+      number: "1".to_owned(),
+      workspaces: vec![zmux::protocol::WorkspaceSnapshot {
+        id: 1,
+        name: name.to_owned(),
+        explicit_name: None,
+        working_directory: std::path::PathBuf::from(directory),
+        tabs: Vec::new(),
+        active_tab_id: 0,
+        previous_tab_id: None,
+      }],
+      active_workspace_id: 1,
+      previous_workspace_id: None,
+    };
+
+    let events = diff_session_state(&snapshot("project", "/work"), &snapshot("docs", "/docs"));
+    let renamed = events
+      .iter()
+      .find(|event| event.name == "WorkspaceRenamed")
+      .expect("WorkspaceRenamed event");
+    assert_eq!(renamed.workspace_name.as_deref(), Some("docs"));
+    assert_eq!(renamed.workspace_id, Some(1));
+    let changed = events
+      .iter()
+      .find(|event| event.name == "WorkspaceDirectoryChanged")
+      .expect("WorkspaceDirectoryChanged event");
+    assert_eq!(changed.workspace_directory.as_deref(), Some(std::path::Path::new("/docs")));
+
+    let unchanged = diff_session_state(&snapshot("docs", "/docs"), &snapshot("docs", "/docs"));
+    assert!(
+      unchanged
+        .iter()
+        .all(|event| event.name != "WorkspaceRenamed" && event.name != "WorkspaceDirectoryChanged")
+    );
+  }
+
+  #[test]
   fn terminal_info_changes_emit_process_and_directory() {
     let snapshot = |process: Option<&str>, directory: Option<&str>| SessionSnapshot {
       id: 1,
@@ -3127,12 +3176,13 @@ mod tests {
     let effects = execute_runtime_commands(
       vec![
         RuntimeCommand::CreateWorkspace {
+          session_id: None,
           working_directory: "/work/new".into(),
           name: None,
           callback: None,
         },
         RuntimeCommand::UpdateWorkspace {
-          id: 7,
+          id: Some(7),
           working_directory: "/work/updated".into(),
           name: Some("renamed".to_owned()),
         },
@@ -3146,6 +3196,7 @@ mod tests {
       ClientMessage::Request {
         id: 1,
         request: ClientRequest::CreateWorkspace {
+          session_id: None,
           working_directory: "/work/new".into(),
           name: None,
         },
@@ -3153,7 +3204,7 @@ mod tests {
       ClientMessage::Request {
         id: 2,
         request: ClientRequest::EditWorkspace {
-          id: 7,
+          id: Some(7),
           working_directory: "/work/updated".into(),
           name: Some("renamed".to_owned()),
         },
@@ -3303,6 +3354,7 @@ mod tests {
 
     assert_eq!(launch.session_name.as_deref(), Some("replacement"));
     assert_eq!(commands, vec![RuntimeCommand::NewTab {
+      workspace_id: None,
       name: None,
       callback: None,
     }]);
@@ -3352,6 +3404,7 @@ mod tests {
     assert!(first.is_empty());
     assert_eq!(launch.session_name.as_deref(), Some("alpha"));
     assert_eq!(second, vec![RuntimeCommand::NewTab {
+      workspace_id: None,
       name: None,
       callback: None,
     }]);
@@ -3763,7 +3816,7 @@ mod tests {
     assert!(matches!(
       receiver.try_recv(),
       Ok(ClientMessage::Request {
-        request: ClientRequest::CloseTab,
+        request: ClientRequest::CloseTab { id: Some(1) },
         ..
       })
     ));
@@ -3903,7 +3956,7 @@ mod tests {
 
     crate::headless::run(
       endpoint.clone(),
-      crate::headless::ScriptInput::Source("cmd.session.create('project')".to_owned()),
+      crate::headless::ScriptInput::Source("cmd.session.create({ name = 'project' })".to_owned()),
       &[],
       std::env::current_dir().expect("current directory"),
     )
@@ -3912,9 +3965,13 @@ mod tests {
     let config = lua::load_config_with_context(
       r#"
         cmd.event.on("PreAttach", function()
-          cmd.pre_attach.workspace.create("/tmp", "review", function(id)
-            cmd.pre_attach.tab.create(id, "shell")
-          end)
+          cmd.pre_attach.workspace.create({
+            working_directory = "/tmp",
+            name = "review",
+            callback = function(id)
+              cmd.pre_attach.tab.create({ workspace = id, name = "shell" })
+            end,
+          })
         end)
       "#,
       &[],
@@ -3953,7 +4010,7 @@ mod tests {
     crate::headless::run(
       endpoint.clone(),
       crate::headless::ScriptInput::Source(format!(
-        "cmd.tab.list({review:?}, function(tabs) assert(#tabs == 2) end)"
+        "assert(#cmd.tab.list({{ workspace = {review:?} }}) == 2)"
       )),
       &[],
       std::env::current_dir().expect("current directory"),

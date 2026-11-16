@@ -670,12 +670,12 @@ impl ServerState {
       ClientRequest::NewTab { .. } => "new-tab",
       ClientRequest::SelectTabById(_) => "select-tab-by-id",
       ClientRequest::SwitchSessionById(_) => "switch-session-by-id",
-      ClientRequest::CloseTab => "close-tab",
+      ClientRequest::CloseTab { .. } => "close-tab",
       ClientRequest::SelectTab(_) => "select-tab",
       ClientRequest::CreateWorkspace { .. } => "create-workspace",
       ClientRequest::EditWorkspace { .. } => "edit-workspace",
       ClientRequest::SelectWorkspace(_) => "select-workspace",
-      ClientRequest::CloseWorkspace => "close-workspace",
+      ClientRequest::CloseWorkspace { .. } => "close-workspace",
       ClientRequest::RenameTab { .. } => "rename-tab",
       ClientRequest::MoveTab { .. } => "move-tab",
       ClientRequest::RenameSession { .. } => "rename-session",
@@ -683,7 +683,7 @@ impl ServerState {
       ClientRequest::LastWorkspace => "last-workspace",
       ClientRequest::SwitchLastSession { .. } => "switch-last-session",
       ClientRequest::Detach => "detach",
-      ClientRequest::KillSession => "kill-session",
+      ClientRequest::KillSession { .. } => "kill-session",
       ClientRequest::StopServer => "stop-server",
     };
     let log_operation = !matches!(
@@ -725,10 +725,29 @@ impl ServerState {
           .map_err(|error| error.to_string())
           .and_then(|()| self.broadcast_state(&session_name))
       }
-      ClientRequest::NewTab { name } => self
-        .create_tab(&session_name, name)
-        .map(|tab_id| created = Some(tab_id.get().to_string())),
-      ClientRequest::CloseTab => self.close_active_tab(&session_name),
+      ClientRequest::NewTab { workspace_id, name } => {
+        let (target, workspace) = match workspace_id {
+          Some(id) => {
+            let (target, workspace) = self
+              .workspace_location(id)
+              .ok_or_else(|| format!("Workspace {id} does not exist"))?;
+            (target, Some(workspace))
+          }
+          None => (session_name.clone(), None),
+        };
+        self
+          .create_tab(&target, workspace, name)
+          .map(|tab_id| created = Some(tab_id.get().to_string()))
+      }
+      ClientRequest::CloseTab { id } => match id {
+        Some(id) => {
+          let (target, _, tab) = self
+            .tab_location(id)
+            .ok_or_else(|| format!("Tab {id} does not exist"))?;
+          self.close_tab(&target, tab)
+        }
+        None => self.close_active_tab(&session_name),
+      },
       ClientRequest::SelectTab(index) => self.select_tab(&session_name, index),
       ClientRequest::SelectTabById(id) => self.select_tab_by_id(&session_name, id),
       ClientRequest::SwitchSessionById(id) => {
@@ -741,21 +760,56 @@ impl ServerState {
         self.switch_client_session(client_id, &target)
       }
       ClientRequest::CreateWorkspace {
+        session_id,
         working_directory,
         name,
-      } => self
-        .create_workspace(&session_name, working_directory, name)
-        .map(|workspace_id| created = Some(workspace_id.get().to_string())),
+      } => {
+        let target = match session_id {
+          Some(id) => self
+            .session_name_for_id(id)
+            .ok_or_else(|| format!("Session {id} does not exist"))?,
+          None => session_name.clone(),
+        };
+        self
+          .create_workspace(&target, working_directory, name)
+          .map(|workspace_id| created = Some(workspace_id.get().to_string()))
+      }
       ClientRequest::EditWorkspace {
         id,
         working_directory,
         name,
-      } => self.edit_workspace(&session_name, id, working_directory, name),
+      } => {
+        let id = match id {
+          Some(id) => id,
+          None => self
+            .session(&session_name)
+            .and_then(|session| session.model.active_workspace_id())
+            .map(WorkspaceId::get)
+            .ok_or_else(|| "Session has no active Workspace".to_owned())?,
+        };
+        self.edit_workspace(&session_name, id, working_directory, name)
+      }
       ClientRequest::SelectWorkspace(id) => self.select_workspace(&session_name, id),
       ClientRequest::RenameTab { id, name } => self.rename_tab(&session_name, id, name),
       ClientRequest::MoveTab { id, index } => self.move_tab(&session_name, id, index),
-      ClientRequest::RenameSession { name } => self.rename_session(&session_name, name),
-      ClientRequest::CloseWorkspace => self.close_active_workspace(&session_name),
+      ClientRequest::RenameSession { id, name } => {
+        let target = match id {
+          Some(id) => self
+            .session_name_for_id(id)
+            .ok_or_else(|| format!("Session {id} does not exist"))?,
+          None => session_name.clone(),
+        };
+        self.rename_session(&target, name)
+      }
+      ClientRequest::CloseWorkspace { id } => match id {
+        Some(id) => {
+          let (target, workspace) = self
+            .workspace_location(id)
+            .ok_or_else(|| format!("Workspace {id} does not exist"))?;
+          self.close_workspace_by_id(&target, workspace)
+        }
+        None => self.close_active_workspace(&session_name),
+      },
       ClientRequest::LastTab => self.last_tab_request(client_id, &session_name),
       ClientRequest::LastWorkspace => self.last_workspace_request(client_id, &session_name),
       ClientRequest::SwitchLastSession { session_id } => {
@@ -765,8 +819,14 @@ impl ServerState {
         detach = true;
         Ok(())
       }
-      ClientRequest::KillSession => {
-        self.close_session(&session_name)?;
+      ClientRequest::KillSession { id } => {
+        let target = match id {
+          Some(id) => self
+            .session_name_for_id(id)
+            .ok_or_else(|| format!("Session {id} does not exist"))?,
+          None => session_name.clone(),
+        };
+        self.close_session(&target)?;
         Ok(())
       }
       ClientRequest::StopServer => {
@@ -833,15 +893,25 @@ impl ServerState {
       .map_err(|error| error.to_string())
   }
 
-  fn create_tab(&mut self, number: &str, name: Option<String>) -> Result<TabId, String> {
+  fn create_tab(
+    &mut self,
+    number: &str,
+    workspace_id: Option<WorkspaceId>,
+    name: Option<String>,
+  ) -> Result<TabId, String> {
     let (working_directory, pty_size, shell) = {
       let session = self
         .session(number)
         .ok_or_else(|| "Session no longer exists".to_owned())?;
-      let workspace = session
-        .model
-        .active_workspace()
-        .ok_or_else(|| "Session has no active Workspace".to_owned())?;
+      let workspace = match workspace_id {
+        Some(id) => session
+          .model
+          .workspaces()
+          .iter()
+          .find(|workspace| workspace.id() == id),
+        None => session.model.active_workspace(),
+      }
+      .ok_or_else(|| "Session has no target Workspace".to_owned())?;
       (workspace.working_directory().to_path_buf(), session.last_pty_size, session.shell.clone())
     };
     let id = TabId::new(self.allocate_tab_id().map_err(|error| error.to_string())?);
@@ -859,8 +929,22 @@ impl ServerState {
     let session = self
       .session_mut(number)
       .ok_or_else(|| "Session no longer exists".to_owned())?;
-    if !session.model.add_tab_to_active_workspace(id) {
-      return Err("could not add Tab to active Workspace".to_owned());
+    let target_workspace = workspace_id.or_else(|| {
+      session
+        .model
+        .active_workspace()
+        .map(|workspace| workspace.id())
+    });
+    let added = target_workspace
+      .and_then(|workspace_id| {
+        session
+          .model
+          .workspace_mut(workspace_id)
+          .map(|workspace| workspace.add_tab(id))
+      })
+      .unwrap_or(false);
+    if !added {
+      return Err("could not add Tab to target Workspace".to_owned());
     }
     let process = pane.foreground_process_name();
     let directory = pane.foreground_directory();
@@ -1035,7 +1119,7 @@ impl ServerState {
       .ok_or_else(|| "Workspace does not exist in the Session".to_owned())?;
     workspace.set_working_directory(working_directory);
     if let Some(name) = name {
-      workspace.set_name(Some(name));
+      workspace.set_name(if name.is_empty() { None } else { Some(name) });
     }
     self.broadcast_state(number)
   }
@@ -1195,6 +1279,44 @@ impl ServerState {
       .close_workspace(workspace_id);
     if matches!(outcome, SessionTabCloseOutcome::NotFound) {
       return Err("active Workspace was not found in its Session".to_owned());
+    }
+    if let Some(session) = self.session_mut(number) {
+      for tab_id in tab_ids {
+        session.tabs.remove(&tab_id);
+      }
+    }
+    if outcome == SessionTabCloseOutcome::SessionClosed {
+      return self
+        .close_session(number)
+        .map_err(|error| error.to_string());
+    }
+    self.broadcast_state(number)
+  }
+
+  /// Closes a Workspace by id, including Tabs that belong to it.
+  fn close_workspace_by_id(
+    &mut self,
+    number: &str,
+    workspace_id: WorkspaceId,
+  ) -> Result<(), String> {
+    let tab_ids = self
+      .session(number)
+      .and_then(|session| {
+        session
+          .model
+          .workspaces()
+          .iter()
+          .find(|workspace| workspace.id() == workspace_id)
+          .map(|workspace| workspace.tabs().to_vec())
+      })
+      .ok_or_else(|| "Workspace was not found in its Session".to_owned())?;
+    let outcome = self
+      .session_mut(number)
+      .ok_or_else(|| "Session no longer exists".to_owned())?
+      .model
+      .close_workspace(workspace_id);
+    if matches!(outcome, SessionTabCloseOutcome::NotFound) {
+      return Err("Workspace was not found in its Session".to_owned());
     }
     if let Some(session) = self.session_mut(number) {
       for tab_id in tab_ids {
@@ -1929,7 +2051,10 @@ mod tests {
 
     write_frame(&mut client, &ClientMessage::Request {
       id: 1,
-      request: ClientRequest::NewTab { name: None },
+      request: ClientRequest::NewTab {
+        workspace_id: None,
+        name: None,
+      },
     })
     .expect("create second Tab");
     let state = read_state_with_active_tab_count(&mut client, 2);
@@ -1978,7 +2103,10 @@ mod tests {
 
     write_frame(&mut client, &ClientMessage::Request {
       id: 1,
-      request: ClientRequest::NewTab { name: None },
+      request: ClientRequest::NewTab {
+        workspace_id: None,
+        name: None,
+      },
     })
     .expect("create second Tab");
     let state = read_state_with_active_tab_count(&mut client, 2);
@@ -2060,7 +2188,10 @@ mod tests {
 
     write_frame(&mut client, &ClientMessage::Request {
       id: 1,
-      request: ClientRequest::NewTab { name: None },
+      request: ClientRequest::NewTab {
+        workspace_id: None,
+        name: None,
+      },
     })
     .expect("create second Tab");
     let state = read_state_with_active_tab_count(&mut client, 2);
@@ -2222,6 +2353,7 @@ mod tests {
     write_frame(&mut first, &ClientMessage::Request {
       id: 2,
       request: ClientRequest::CreateWorkspace {
+        session_id: None,
         working_directory: std::env::current_dir().expect("current directory"),
         name: Some("shared".to_owned()),
       },
@@ -2265,7 +2397,7 @@ mod tests {
       .id;
     write_frame(&mut second, &ClientMessage::Request {
       id: 5,
-      request: ClientRequest::CloseTab,
+      request: ClientRequest::CloseTab { id: None },
     })
     .expect("close active Tab");
     let after_close_first = read_state_with_workspace_count(&mut first, 1);
@@ -2283,7 +2415,7 @@ mod tests {
 
     write_frame(&mut first, &ClientMessage::Request {
       id: 6,
-      request: ClientRequest::KillSession,
+      request: ClientRequest::KillSession { id: None },
     })
     .expect("kill Session");
     assert_eq!(read_state_with_session_name(&mut first, "2").number, "2");
@@ -2325,6 +2457,7 @@ mod tests {
     write_frame(&mut client, &ClientMessage::Request {
       id: 1,
       request: ClientRequest::CreateWorkspace {
+        session_id: None,
         working_directory: first_directory.clone(),
         name: None,
       },
@@ -2358,7 +2491,7 @@ mod tests {
     write_frame(&mut client, &ClientMessage::Request {
       id: 3,
       request: ClientRequest::EditWorkspace {
-        id: workspace_id,
+        id: Some(workspace_id),
         working_directory: second_directory.clone(),
         name: None,
       },
@@ -2377,7 +2510,10 @@ mod tests {
     );
     write_frame(&mut client, &ClientMessage::Request {
       id: 4,
-      request: ClientRequest::NewTab { name: None },
+      request: ClientRequest::NewTab {
+        workspace_id: None,
+        name: None,
+      },
     })
     .expect("create Tab after directory edit");
     let state = read_state_with_active_tab_count(&mut client, 2);
@@ -2404,6 +2540,7 @@ mod tests {
     write_frame(&mut client, &ClientMessage::Request {
       id: 6,
       request: ClientRequest::CreateWorkspace {
+        session_id: None,
         working_directory: first_directory.clone(),
         name: None,
       },
@@ -2423,6 +2560,7 @@ mod tests {
     write_frame(&mut client, &ClientMessage::Request {
       id: 7,
       request: ClientRequest::CreateWorkspace {
+        session_id: None,
         working_directory: first_directory,
         name: None,
       },
@@ -2637,7 +2775,7 @@ mod tests {
 
     write_frame(&mut client, &ClientMessage::Request {
       id: 1,
-      request: ClientRequest::CloseTab,
+      request: ClientRequest::CloseTab { id: None },
     })
     .expect("close final Tab");
     assert_eq!(
@@ -2665,7 +2803,10 @@ mod tests {
 
     write_frame(&mut client, &ClientMessage::Request {
       id: 1,
-      request: ClientRequest::NewTab { name: None },
+      request: ClientRequest::NewTab {
+        workspace_id: None,
+        name: None,
+      },
     })
     .expect("create second Tab");
     let state = read_state_with_active_tab_count(&mut client, 2);
@@ -2692,7 +2833,7 @@ mod tests {
 
     write_frame(&mut client, &ClientMessage::Request {
       id: 3,
-      request: ClientRequest::CloseTab,
+      request: ClientRequest::CloseTab { id: None },
     })
     .expect("close remaining Tab");
     loop {
@@ -3432,7 +3573,7 @@ impl ServerState {
       .ok_or("Session does not exist")?
       .model
       .select_workspace(id);
-    let tab_id = self.create_tab(&session_id, name.filter(|name| !name.is_empty()))?;
+    let tab_id = self.create_tab(&session_id, None, name.filter(|name| !name.is_empty()))?;
     Ok(HeadlessResult::Created(tab_id.get().to_string()))
   }
 
