@@ -597,7 +597,7 @@ impl ServerState {
       );
     }
     let name = if name.is_empty() {
-      self.next_session_name()
+      self.next_session_name(working_directory)
     } else {
       name
     };
@@ -1678,15 +1678,29 @@ impl ServerState {
       .find(|session| session.model.name().get() == number)
   }
 
-  fn next_session_name(&self) -> String {
+  fn next_session_name(&self, working_directory: &std::path::Path) -> String {
+    let used: HashSet<&str> = self
+      .sessions
+      .iter()
+      .map(|session| session.model.name().get())
+      .collect();
+    let base = working_directory
+      .file_name()
+      .unwrap_or(working_directory.as_os_str())
+      .to_string_lossy()
+      .replace(':', "-");
+    let base = if base.is_empty() {
+      "session".to_owned()
+    } else {
+      base
+    };
+    if !used.contains(base.as_str()) {
+      return base;
+    }
     let mut number = 1_u64;
     loop {
-      let candidate = number.to_string();
-      if !self
-        .sessions
-        .iter()
-        .any(|session| session.model.name().get() == candidate)
-      {
+      let candidate = format!("{base}{number}");
+      if !used.contains(candidate.as_str()) {
         return candidate;
       }
       number = number.saturating_add(1);
@@ -1839,6 +1853,15 @@ mod tests {
   };
 
   use super::run;
+
+  fn current_directory_session_name() -> String {
+    let directory = std::env::current_dir().expect("current directory");
+    directory
+      .file_name()
+      .unwrap_or(directory.as_os_str())
+      .to_string_lossy()
+      .into_owned()
+  }
 
   fn connect_test_client(
     endpoint: &Endpoint,
@@ -2260,11 +2283,12 @@ mod tests {
       .expect("test endpoint");
     let server_endpoint = endpoint.clone();
     let server = thread::spawn(move || run(server_endpoint).expect("server loop"));
+    let initial_name = current_directory_session_name();
     let (mut first, _, _) = connect_test_client(&endpoint, None, Viewport {
       rows: 24,
       columns: 80,
     });
-    let (mut second, _, _) = connect_test_client(&endpoint, Some("1".to_owned()), Viewport {
+    let (mut second, _, _) = connect_test_client(&endpoint, Some(initial_name.clone()), Viewport {
       rows: 24,
       columns: 80,
     });
@@ -2282,7 +2306,7 @@ mod tests {
     let created = read_state_with_session_name(&mut first, "review");
     assert_eq!(created.workspaces[0].name, "main");
     assert_eq!(created.workspaces[0].working_directory, working_directory);
-    assert_eq!(read_state_with_session_name(&mut second, "1").number, "1");
+    assert_eq!(read_state_with_session_name(&mut second, &initial_name).number, initial_name);
 
     write_frame(&mut first, &ClientMessage::Request {
       id: 2,
@@ -2330,25 +2354,30 @@ mod tests {
       .expect("test endpoint");
     let server_endpoint = endpoint.clone();
     let server = thread::spawn(move || run(server_endpoint).expect("server loop"));
+    let initial_name = current_directory_session_name();
     let (mut first, first_state, first_terminals) =
       connect_test_client(&endpoint, None, Viewport {
         rows: 24,
         columns: 80,
       });
-    assert_eq!(first_state.number, "1");
+    assert_eq!(first_state.number, initial_name);
     let (mut second, second_state, second_terminals) =
-      connect_test_client(&endpoint, Some("1".to_owned()), Viewport {
+      connect_test_client(&endpoint, Some(initial_name.clone()), Viewport {
         rows: 40,
         columns: 120,
       });
-    assert_eq!(second_state.number, "1");
+    assert_eq!(second_state.number, initial_name);
     assert_eq!((first_terminals[0].rows, first_terminals[0].columns), (24, 80));
     assert_eq!((second_terminals[0].rows, second_terminals[0].columns), (40, 120));
     let (mut third, third_state, _) = connect_test_client(&endpoint, None, Viewport {
       rows: 24,
       columns: 80,
     });
-    assert_eq!(third_state.number, "2", "a no-target launch creates a new Session");
+    let second_name = format!("{initial_name}1");
+    assert_eq!(
+      third_state.number, second_name,
+      "a no-target launch derives a unique Session name from its directory"
+    );
 
     write_frame(&mut first, &ClientMessage::Request {
       id: 2,
@@ -2418,8 +2447,8 @@ mod tests {
       request: ClientRequest::KillSession { id: None },
     })
     .expect("kill Session");
-    assert_eq!(read_state_with_session_name(&mut first, "2").number, "2");
-    assert_eq!(read_state_with_session_name(&mut second, "2").number, "2");
+    assert_eq!(read_state_with_session_name(&mut first, &second_name).number, second_name);
+    assert_eq!(read_state_with_session_name(&mut second, &second_name).number, second_name);
 
     write_frame(&mut first, &ClientMessage::Request {
       id: 7,
@@ -2851,9 +2880,68 @@ mod tests {
     server.join().expect("Server exits after final Tab closes");
   }
 
+  #[test]
+  fn unnamed_session_uses_working_directory_name() {
+    let endpoint = Endpoint::try_new(Some(&format!("server-dir-name-test-{}", std::process::id())))
+      .expect("test endpoint");
+    let server_endpoint = endpoint.clone();
+    let server = thread::spawn(move || run(server_endpoint).expect("server loop"));
+    let directory =
+      std::env::temp_dir().join(format!("zmux-session-name-test-{}", std::process::id()));
+    std::fs::create_dir_all(&directory).expect("create Session directory");
+    let expected = directory
+      .file_name()
+      .expect("directory name")
+      .to_string_lossy()
+      .into_owned();
+
+    let mut client = None;
+    for _ in 0..100 {
+      match transport::connect(&endpoint) {
+        Ok(stream) => {
+          client = Some(stream);
+          break;
+        }
+        Err(_) => thread::sleep(Duration::from_millis(10)),
+      }
+    }
+    let mut client = client.expect("server listener becomes ready");
+    write_frame(
+      &mut client,
+      &ClientMessage::Hello(ClientHello {
+        protocol_version: zmux::protocol::PROTOCOL_VERSION,
+        session_name: None,
+        create_if_missing: false,
+        fail_if_exists: false,
+        shell: "/bin/sh".into(),
+        environment: vec![("SHELL".to_owned(), "/bin/sh".to_owned())],
+        working_directory: directory.clone(),
+        viewport: Viewport {
+          rows: 24,
+          columns: 80,
+        },
+      }),
+    )
+    .expect("send Client hello");
+    assert!(matches!(
+      read_frame::<_, ServerMessage>(&mut client).expect("read acceptance"),
+      ServerMessage::HelloAccepted { session_name, .. } if session_name == expected
+    ));
+
+    write_frame(&mut client, &ClientMessage::Request {
+      id: 1,
+      request: ClientRequest::StopServer,
+    })
+    .expect("stop Server");
+    assert_server_stopping(&mut client);
+    drop(client);
+    server.join().expect("Server stops cleanly");
+    std::fs::remove_dir_all(&directory).expect("remove Session directory");
+  }
+
   // Developer approved: do not remove.
   #[test]
-  fn no_target_connection_creates_numbered_session_and_stop_destroys_server() {
+  fn no_target_connection_uses_directory_name_and_stop_destroys_server() {
     let endpoint = Endpoint::try_new(Some(&format!("server-test-{}", std::process::id())))
       .expect("test endpoint");
     let server_endpoint = endpoint.clone();
@@ -2871,6 +2959,7 @@ mod tests {
     }
     let mut client = client.expect("server listener becomes ready");
     let working_directory = std::env::current_dir().expect("current directory");
+    let session_name = current_directory_session_name();
     write_frame(
       &mut client,
       &ClientMessage::Hello(ClientHello {
@@ -2891,14 +2980,14 @@ mod tests {
 
     assert!(matches!(
       read_frame::<_, ServerMessage>(&mut client).expect("read acceptance"),
-      ServerMessage::HelloAccepted { session_name, .. } if session_name == "1"
+      ServerMessage::HelloAccepted { session_name: accepted, .. } if accepted == session_name
     ));
     let ServerMessage::InitialState { session, .. } =
       read_frame::<_, ServerMessage>(&mut client).expect("read initial state")
     else {
       panic!("Server should send initial state after accepting Client");
     };
-    assert_eq!(session.number, "1");
+    assert_eq!(session.number, session_name);
     assert_eq!(session.workspaces.len(), 1);
     assert_eq!(session.workspaces[0].working_directory, working_directory);
     assert_eq!(session.workspaces[0].tabs.len(), 1);
@@ -2919,11 +3008,11 @@ mod tests {
     drop(client);
 
     let (mut reattached, reattached_state, _) =
-      connect_test_client(&endpoint, Some("1".to_owned()), Viewport {
+      connect_test_client(&endpoint, Some(session_name.clone()), Viewport {
         rows: 24,
         columns: 80,
       });
-    assert_eq!(reattached_state.number, "1");
+    assert_eq!(reattached_state.number, session_name);
     assert_eq!(reattached_state.workspaces.len(), 1);
 
     write_frame(&mut reattached, &ClientMessage::Request {

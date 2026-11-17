@@ -17,8 +17,8 @@ A server-owned collection of one or more Workspaces, identified by a stable nume
 _Avoid_: Application process (a Server may own multiple Sessions)
 
 **Session Name**:
-The user-facing name of a Session. Renaming it does not change its id. `new NAME` attaches a Client to an existing Session or creates the named Session when it does not exist; `new NAME --strict` fails if it already exists. Launching without a target creates a Session with the first unused numeric name represented as a string.
-_Avoid_: Session Number (numeric names are still strings)
+The user-facing name of a Session. Renaming it does not change its id. `new NAME` attaches a Client to an existing Session or creates the named Session when it does not exist; `new NAME --strict` fails if it already exists. Launching without a target creates a Session named after the launch directory basename, with a numeric suffix when that name is already in use.
+_Avoid_: Session Number (numeric suffixes remain part of the string name)
 
 **Workspace**:
 A grouping of Tabs within a Session with a working directory used as the starting directory for new Tabs; it retains its last active Tab while another Workspace is selected. A Workspace closes when its last Tab closes. Its directory changes only through Workspace UI; a Tab shell changing its own current directory does not change it. An automatically derived Workspace name tracks the directory basename, while an explicit name is user-controlled.

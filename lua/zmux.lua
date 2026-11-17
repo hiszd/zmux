@@ -44,7 +44,7 @@
 ---@class ZmuxSession
 ---@field id string Stable Session identifier as a decimal string; unlike the name, it does not change on rename.
 ---@field name string Session name; the same value as `number`.
----@field number string Session name; automatically created sessions use numeric names represented as strings.
+---@field number string Session name; unnamed Sessions derive it from the launch directory basename.
 ---@field active_workspace_id string Identifier of the active Workspace, as a decimal string.
 ---@field workspaces ZmuxWorkspace[] Workspaces in creation order.
 ---@field active_workspace ZmuxWorkspace|nil Currently active Workspace.
@@ -362,7 +362,7 @@
 ---@field stop fun() Stop the Server and all Sessions.
 
 ---@class ZmuxSessionCreateOptions
----@field name? string Session name; omitted names use the first available numeric name.
+---@field name? string Session name; omitted names derive it from the working directory basename.
 ---@field working_directory? string Initial Workspace directory; defaults to the active Workspace directory.
 ---@field workspace_name? string Optional explicit name for the initial Workspace.
 ---@field callback? fun(id: string) Called with the new Session id after success.

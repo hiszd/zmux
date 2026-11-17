@@ -69,7 +69,7 @@ Rules:
 - Qualified IDs are derived from current names. Renaming a parent changes its ID and all descendant IDs.
 - Scripts must not expect an ID to survive a rename; they should use the new ID.
 - Automatic names are assigned once at creation and remain unchanged when sibling list positions change.
-- Automatic numeric names use the first unused numeric sibling name (`"1"`, `"2"`, etc.).
+- Automatic names derive from the relevant directory basename, with a numeric suffix when that name is already in use.
 
 The current implementation uses numeric internal IDs and does not give Tabs explicit user-controlled names. Replace or adapt that model so stable user-facing names and qualified IDs are available to the command layer and protocol. Do not use live list indexes as names.
 
@@ -111,7 +111,7 @@ Session creation:
 
 - The optional first positional argument is the Session name.
 - `options` is optional.
-- The Session name receives a stable numeric default if omitted.
+- The Session name derives from the launch directory basename if omitted.
 - `callback`, if given, receives the new Session's stable id as a string after success only.
 - Session rename and remove take the stable id; only focus also accepts a name.
 - A new Session is created atomically with an initial Workspace and initial Tab.
@@ -146,7 +146,7 @@ Workspace creation:
 - `options` is required in both TUI and headless modes.
 - `callback`, if given, receives the new Workspace's stable id after success only.
 - `options.working_directory` is required in both modes.
-- `options.name` is optional; omission assigns the first unused numeric sibling name.
+- `options.name` is optional; omission derives a name from the relevant directory basename.
 - Creating a Workspace also creates its initial Tab and makes the new Workspace active in the Session.
 
 Example:

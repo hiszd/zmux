@@ -61,6 +61,8 @@ cmd.session.ui.edit()
 cmd.session.ui.pick()
 ```
 
+Omitting `name` derives the Session name from `working_directory` (or the active Workspace directory), with a numeric suffix when that name is already used.
+
 ### Workspace
 
 ```lua
