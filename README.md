@@ -75,11 +75,11 @@ The Server starts automatically in the background and remains alive while Sessio
 - **Workspace**: collection of Tabs with a working directory. Its display name defaults to the directory basename, unless explicitly named. New Tabs start there; changing a shell's current directory does not change the Workspace directory.
 - **Tab**: exactly one PTY-backed terminal.
 
-A runtime config callback can create a new Session and switch the current Client to it with `cmd.session.create(name, options)`. Omit `name` to use the first available numeric name. A duplicate explicit name is an error. `options.working_directory` defaults to the active Workspace directory, and `options.workspace_name` optionally names the initial Workspace:
+A runtime config callback can create a new Session and switch the current Client to it with `cmd.session.create(options)`. Omit `name` to derive it from `options.working_directory` (or the active Workspace directory). A duplicate explicit name is an error. `options.workspace_name` optionally names the initial Workspace:
 
 ```lua
 cmd.key.bind("sn", function()
-    cmd.session.create("review", { workspace_name = "main" })
+    cmd.session.create({ name = "review", workspace_name = "main" })
 end, { desc = "Create a review session" })
 ```
 
