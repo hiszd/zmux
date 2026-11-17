@@ -555,6 +555,7 @@ struct UiApiContext {
   subscriptions: Rc<RefCell<EventSubscriptions>>,
   pending_ui_lifecycle: Rc<RefCell<VecDeque<UiLifecycleEvent>>>,
   commands: Rc<RefCell<VecDeque<RuntimeCommand>>>,
+  warnings: Rc<RefCell<Vec<String>>>,
   config_loading: Rc<Cell<bool>>,
   in_callback: Rc<Cell<bool>>,
 }
@@ -590,6 +591,7 @@ pub struct LuaConfig {
   snapshot: Rc<RefCell<AppSnapshot>>,
   subscriptions: Rc<RefCell<EventSubscriptions>>,
   commands: Rc<RefCell<VecDeque<RuntimeCommand>>>,
+  warnings: Rc<RefCell<Vec<String>>>,
   in_event_callback: Rc<Cell<bool>>,
   reload_requested: Cell<bool>,
   ui_tree: Rc<RefCell<UiTree>>,
@@ -949,6 +951,8 @@ impl LuaConfig {
   pub fn request_config_reload(&self) { self.reload_requested.set(true); }
 
   pub fn take_config_reload_request(&self) -> bool { self.reload_requested.replace(false) }
+
+  pub fn take_warnings(&self) -> Vec<String> { std::mem::take(&mut self.warnings.borrow_mut()) }
 
   pub fn launch_state(&self) -> LuaResult<LaunchState> {
     Ok(LaunchState {
@@ -1652,6 +1656,7 @@ fn load_config_with_source_path(
   let created_callbacks = Rc::new(CreatedCallbacks::default());
   let subscriptions = Rc::new(RefCell::new(EventSubscriptions::default()));
   let commands = Rc::new(RefCell::new(VecDeque::<RuntimeCommand>::new()));
+  let warnings = Rc::new(RefCell::new(Vec::<String>::new()));
   let in_event_callback = Rc::new(Cell::new(false));
   let ui_tree = Rc::new(RefCell::new(UiTree::default()));
   let pending_ui_lifecycle = Rc::new(RefCell::new(VecDeque::new()));
@@ -1784,6 +1789,7 @@ fn load_config_with_source_path(
     subscriptions: Rc::clone(&subscriptions),
     pending_ui_lifecycle: Rc::clone(&pending_ui_lifecycle),
     commands: Rc::clone(&commands),
+    warnings: Rc::clone(&warnings),
     config_loading: Rc::clone(&config_loading),
     in_callback: Rc::clone(&in_event_callback),
   };
@@ -2255,6 +2261,7 @@ fn load_config_with_source_path(
       snapshot,
       subscriptions,
       commands,
+      warnings,
       in_event_callback,
       reload_requested: Cell::new(false),
       ui_tree,
@@ -2818,7 +2825,19 @@ fn parse_horizontal_alignment(value: &str) -> LuaResult<HorizontalAlignment> {
 #[derive(Default)]
 struct ParsedUiKeys {
   bindings: HashMap<KeyStroke, Function>,
-  legend: Vec<UiKeyLegendEntry>,
+  legend_slots: Vec<Option<UiKeyLegendEntry>>,
+  legend_indices: HashMap<KeyStroke, usize>,
+  warnings: Vec<String>,
+}
+
+impl ParsedUiKeys {
+  fn legend(&self) -> Vec<UiKeyLegendEntry> {
+    self.legend_slots.iter().flatten().cloned().collect()
+  }
+
+  fn record_warnings(&mut self, warnings: &Rc<RefCell<Vec<String>>>) {
+    warnings.borrow_mut().append(&mut self.warnings);
+  }
 }
 
 fn parse_ui_keys(keys: &Table) -> LuaResult<ParsedUiKeys> {
@@ -2856,17 +2875,32 @@ fn parse_ui_keys(keys: &Table) -> LuaResult<ParsedUiKeys> {
       .get::<Function>("action")
       .map_err(|_| mlua::Error::external("UI key binding entries require a function 'action'"))?;
     let stroke = sequence[0];
-    if parsed.bindings.insert(stroke, callback).is_some() {
-      return Err(mlua::Error::external(format!("duplicate UI key binding '{key}'")));
-    }
-    if let Some(desc) = binding
+    let key_label = crate::input::key_notation::key_stroke_to_string(&stroke);
+    let is_duplicate = parsed.bindings.insert(stroke, callback).is_some();
+    let legend_entry = binding
       .get::<Option<String>>("desc")
       .map_err(|_| mlua::Error::external("UI key binding 'desc' must be a string or nil"))?
-    {
-      parsed.legend.push(UiKeyLegendEntry {
-        key: crate::input::key_notation::key_stroke_to_string(&stroke),
+      .map(|desc| UiKeyLegendEntry {
+        key: key_label.clone(),
         desc,
       });
+    match parsed.legend_indices.get(&stroke) {
+      Some(&legend_index) => parsed.legend_slots[legend_index] = legend_entry,
+      None => {
+        let legend_index = parsed.legend_slots.len();
+        parsed.legend_slots.push(legend_entry);
+        parsed.legend_indices.insert(stroke, legend_index);
+      }
+    }
+    if is_duplicate {
+      tracing::warn!(
+        target: "zmux::operation",
+        key = %key_label,
+        "duplicate UI key binding; later binding wins"
+      );
+      parsed
+        .warnings
+        .push(format!("Duplicate UI key binding '{key_label}'; later binding wins"));
     }
   }
   Ok(parsed)
@@ -3355,11 +3389,13 @@ fn create_ui_element_handle(lua: &Lua, context: &UiApiContext, options: Table) -
     .get::<Option<Table>>("content")?
     .ok_or_else(|| mlua::Error::external("UI elements require a 'content' UI node"))?;
   let content_id = ui_node_id(&content)?;
-  let keys = options
+  let mut keys = options
     .get::<Option<Table>>("keys")?
     .map(|keys| parse_ui_keys(&keys))
     .transpose()?
     .unwrap_or_default();
+  keys.record_warnings(&context.warnings);
+  let key_legend = keys.legend();
   let on_key = options.get::<Option<Function>>("on_key")?;
   let on_paste = options.get::<Option<Function>>("on_paste")?;
   let on_focus = options.get::<Option<Function>>("on_focus")?;
@@ -3387,7 +3423,7 @@ fn create_ui_element_handle(lua: &Lua, context: &UiApiContext, options: Table) -
       border_style,
       style,
       content_id,
-      key_legend: keys.legend.clone(),
+      key_legend,
       visible: options.get::<Option<bool>>("visible")?.unwrap_or(false),
     })
     .map_err(mlua::Error::external)?;
@@ -3427,6 +3463,7 @@ fn make_ui_element_handle(
     let id_for_keys = Rc::clone(&id);
     let pending_ui_lifecycle = Rc::clone(&context.pending_ui_lifecycle);
     let commands = Rc::clone(&context.commands);
+    let warnings = Rc::clone(&context.warnings);
     let config_loading = Rc::clone(&context.config_loading);
     let in_callback = Rc::clone(&context.in_callback);
     let id = Rc::clone(&id);
@@ -3439,13 +3476,14 @@ fn make_ui_element_handle(
         let Value::Table(keys) = value else {
           return Err(mlua::Error::external("UI element 'keys' property must be a table"));
         };
-        let keys = parse_ui_keys(&keys)?;
+        let mut keys = parse_ui_keys(&keys)?;
+        keys.record_warnings(&warnings);
         let handle = handles
           .get::<Option<Table>>(id_for_keys.get())?
           .ok_or_else(|| mlua::Error::external("UI element handle is no longer reachable"))?;
         let changed = tree
           .borrow_mut()
-          .set_element_key_legend(id_for_keys.get(), keys.legend)
+          .set_element_key_legend(id_for_keys.get(), keys.legend())
           .map_err(mlua::Error::external)?;
         handle.set("__zmux_ui_keys", ui_keymap_table(lua, &keys.bindings)?)?;
         finish_ui_mutation(changed, &config_loading, &commands);
@@ -5561,7 +5599,10 @@ mod tests {
         KeyEvent::new(KeyCode::Char('c'), KeyModifiers::NONE),
       )
       .expect("type into input");
-    let (_, key_callback, handle) = config.lua.focused_ui_on_key().expect("input key callback");
+    let (_, key_callback, handle) = config
+      .lua
+      .focused_ui_binding(parse_key_notation("<CR>").expect("submit key")[0])
+      .expect("input submit binding");
     config
       .lua
       .invoke_ui_key_callback(
@@ -5584,7 +5625,10 @@ mod tests {
       .lua
       .invoke_event_handler(&callback, &AppEvent::default())
       .expect("reopen input");
-    let (_, key_callback, handle) = config.lua.focused_ui_on_key().expect("input key callback");
+    let (_, key_callback, handle) = config
+      .lua
+      .focused_ui_binding(parse_key_notation("<Esc>").expect("cancel key")[0])
+      .expect("input cancel binding");
     config
       .lua
       .invoke_ui_key_callback(
@@ -5601,6 +5645,121 @@ mod tests {
         .get::<Option<String>>("submitted")
         .expect("cancelled value")
         .is_none()
+    );
+  }
+
+  #[test]
+  fn embedded_input_adds_keys_overrides_duplicates_and_warns() {
+    use crossterm::event::{
+      KeyCode,
+      KeyEvent,
+      KeyModifiers,
+    };
+    use ratatui::{
+      buffer::Buffer,
+      layout::Rect,
+    };
+
+    let config = load_config(
+      r#"
+        calls = {}
+        submitted = "unset"
+        cmd.event.on("TabSelected", function()
+          cmd.ui.input({
+            title = "Input",
+            prompt = "Name:",
+            keys = {
+              { key = "<return>", action = function() table.insert(calls, "override") end, desc = "replace" },
+              { key = "<C-y>", action = function() table.insert(calls, "extra") end, desc = "yank" },
+              { key = "<C-n>", action = function() table.insert(calls, "hidden") end },
+            },
+          }, function(value) submitted = value end)
+        end)
+      "#,
+    )
+    .expect("input keys config");
+    let callback = config.lua.event_handlers("TabSelected").remove(0);
+    config
+      .lua
+      .invoke_event_handler(&callback, &AppEvent::default())
+      .expect("open input");
+    assert_eq!(config.lua.take_warnings(), vec![
+      "Duplicate UI key binding '<CR>'; later binding wins".to_owned()
+    ]);
+
+    let area = Rect::new(0, 0, 80, 10);
+    let mut buffer = Buffer::empty(area);
+    config.lua.render_ui_elements(area, &mut buffer);
+    let contents = buffer
+      .content
+      .iter()
+      .map(|cell| cell.symbol())
+      .collect::<String>();
+    let replace_position = contents
+      .find("[<CR>] replace")
+      .expect("overridden key keeps its legend position");
+    let cancel_position = contents
+      .find("[<Esc>] cancel")
+      .expect("base cancel legend entry");
+    assert!(replace_position < cancel_position, "legend follows first insertion order");
+    assert!(contents.contains("[<C-y>] yank"));
+    assert!(!contents.contains("[<C-n>]"), "undescribed key stays out of the legend");
+
+    let (_, override_callback, handle) = config
+      .lua
+      .focused_ui_binding(parse_key_notation("<CR>").expect("submit key")[0])
+      .expect("overridden submit binding");
+    config
+      .lua
+      .invoke_ui_key_callback(
+        &override_callback,
+        handle,
+        KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE),
+      )
+      .expect("invoke overridden submit");
+    let (_, extra_callback, handle) = config
+      .lua
+      .focused_ui_binding(parse_key_notation("<C-y>").expect("extra key")[0])
+      .expect("additional input binding");
+    config
+      .lua
+      .invoke_ui_key_callback(
+        &extra_callback,
+        handle,
+        KeyEvent::new(KeyCode::Char('y'), KeyModifiers::CONTROL),
+      )
+      .expect("invoke additional binding");
+    let (_, hidden_callback, handle) = config
+      .lua
+      .focused_ui_binding(parse_key_notation("<C-n>").expect("hidden key")[0])
+      .expect("undescribed input binding");
+    config
+      .lua
+      .invoke_ui_key_callback(
+        &hidden_callback,
+        handle,
+        KeyEvent::new(KeyCode::Char('n'), KeyModifiers::CONTROL),
+      )
+      .expect("invoke undescribed binding");
+
+    let calls = config
+      .lua
+      .lua
+      .globals()
+      .get::<Table>("calls")
+      .expect("recorded key calls")
+      .sequence_values::<String>()
+      .collect::<LuaResult<Vec<_>>>()
+      .expect("collect key calls");
+    assert_eq!(calls, vec!["override".to_owned(), "extra".to_owned(), "hidden".to_owned()]);
+    assert_eq!(
+      config
+        .lua
+        .lua
+        .globals()
+        .get::<String>("submitted")
+        .expect("submitted value"),
+      "unset"
     );
   }
 

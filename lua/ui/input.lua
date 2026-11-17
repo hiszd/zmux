@@ -5,7 +5,8 @@ local text = require("zmux.ui.text")
 local input = {}
 
 -- Opens a focus-taking modal that edits one line of text. Enter calls back with the
--- entered text, including an empty string; Escape calls back with nil.
+-- entered text, including an empty string; Escape calls back with nil. Additional
+-- key bindings are passed through to the Modal and share its bottom legend.
 function input.open(options, callback)
 	assert(type(callback) == "function", "input callback must be a function")
 	options = options or {}
@@ -13,9 +14,9 @@ function input.open(options, callback)
 	assert(type(value) == "string", "input value must be a string")
 	local placeholder = options.placeholder
 	local prompt = options.prompt
+	local additional_keys = options.keys or {}
 
 	local prompt_text = ui.text({ text = "" })
-	local footer = ui.text({ text = "Enter: submit  Esc: cancel" })
 	local input_element
 	local completed = false
 
@@ -43,20 +44,30 @@ function input.open(options, callback)
 		prompt_text.set("style", style.ref("Modal.Input"))
 	end
 
+	local keys = {
+		{ key = "<CR>", action = function() finish(value) end, desc = "submit" },
+		{ key = "<Esc>", action = function() finish(nil) end, desc = "cancel" },
+		{
+			key = "<BS>",
+			action = function()
+				value = text.remove_last_character(value)
+				update()
+			end,
+			desc = "backspace",
+		},
+	}
+	for _, binding in ipairs(additional_keys) do
+		keys[#keys + 1] = binding
+	end
+
 	update()
 	input_element = ui.create({
 		type = "modal",
 		title = options.title or "Input",
-		content = ui.column({ prompt_text, footer }),
+		content = prompt_text,
+		keys = keys,
 		on_key = function(_, key)
-			if key.key == "<Esc>" then
-				finish(nil)
-			elseif key.key == "<CR>" then
-				finish(value)
-			elseif key.key == "<BS>" then
-				value = text.remove_last_character(value)
-				update()
-			elseif key.text then
+			if key.text then
 				value = value .. key.text
 				update()
 			end

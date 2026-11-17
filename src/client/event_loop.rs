@@ -1126,6 +1126,7 @@ fn run_event_loop(
     Effects {
       events: initial_events,
       commands: startup.commands,
+      warnings: config.lua.take_warnings(),
       ..Effects::default()
     },
     &mut ClientContext {
@@ -2527,10 +2528,7 @@ fn dispatch_ui_events(
   for error in errors {
     effects.merge(report_recoverable_message(context, &error));
   }
-  let warnings = std::mem::take(&mut effects.warnings);
-  for warning in warnings {
-    effects.merge(report_warning_message(context, &warning));
-  }
+  report_pending_warnings(&mut effects, context);
   let mut pending: VecDeque<_> = effects.events.drain(..).collect();
   let mut dispatched = 0;
   while let Some(event) = pending.pop_front() {
@@ -2632,7 +2630,17 @@ fn dispatch_ui_events(
       context.lua.prune_closed_scopes(&snapshot);
     }
   }
+  report_pending_warnings(&mut effects, context);
   Ok(effects)
+}
+
+/// Reports queued UI warnings through the overridable Lua notification callback.
+fn report_pending_warnings(effects: &mut Effects, context: &mut ClientContext<'_>) {
+  let mut warnings = std::mem::take(&mut effects.warnings);
+  warnings.append(&mut context.lua.take_warnings());
+  for warning in warnings {
+    effects.merge(report_warning_message(context, &warning));
+  }
 }
 
 /// Returns whether an event reports that a Session, Workspace, or Tab is gone.
@@ -2821,6 +2829,7 @@ fn activate_reloaded_config(
     Effects {
       redraw: true,
       events,
+      warnings: config.lua.take_warnings(),
       ..Effects::default()
     },
     &mut ClientContext {
@@ -3318,6 +3327,85 @@ mod tests {
       .collect::<String>();
     assert!(rendered.contains("Application error: command failed"));
     assert!(rendered.contains("1/2"), "repeated errors should each be retained");
+  }
+
+  #[test]
+  fn queued_ui_key_warnings_are_reported_as_notifications() {
+    use ratatui::layout::Rect;
+
+    let config = lua::load_config(
+      r#"
+        cmd.key.bind("nh", function() cmd.ui.show_notifications() end)
+        local content = cmd.ui.text({ text = "Body" })
+        cmd.ui.create({
+          type = "modal",
+          content = content,
+          keys = {
+            { key = "<CR>", action = function() end },
+            { key = "<return>", action = function() end },
+          },
+        })
+      "#,
+    )
+    .expect("duplicate key config");
+    let snapshot = SessionSnapshot {
+      id: 1,
+      number: "1".to_owned(),
+      workspaces: Vec::new(),
+      active_workspace_id: 0,
+      previous_workspace_id: None,
+    };
+    let mut session = ClientSession::new(snapshot, Vec::new(), Viewport {
+      rows: 24,
+      columns: 80,
+    });
+    let mut outer_size = (80, 24);
+    let mut viewport = Viewport {
+      rows: 24,
+      columns: 80,
+    };
+    let mut dispatcher = KeyDispatcher::new(
+      normalize_prefix_key("<C-Space>").expect("prefix"),
+      Duration::from_millis(700),
+      KeyMap::default(),
+    );
+    let (sender, _receiver) = std::sync::mpsc::channel();
+    let mut next_request_id = 1;
+    let trace = crate::trace::Trace::from_environment();
+    let mut context = ClientContext {
+      session: &mut session,
+      outer_size: &mut outer_size,
+      viewport: &mut viewport,
+      dispatcher: &mut dispatcher,
+      sender: &sender,
+      next_request_id: &mut next_request_id,
+      lua: &config.lua,
+      trace: &trace,
+    };
+
+    dispatch_ui_events(Effects::default(), &mut context).expect("report queued warning");
+
+    let binding = config
+      .keymap
+      .binding_for(&crate::input::key_notation::parse_key_notation("nh").expect("history key"))
+      .expect("notification history binding");
+    config
+      .lua
+      .invoke_key_callback(&binding)
+      .expect("open notification history");
+    let area = Rect::new(0, 0, 80, 24);
+    let mut buffer = ratatui::buffer::Buffer::empty(area);
+    config.lua.render_ui_elements(area, &mut buffer);
+    let rendered = buffer
+      .content
+      .iter()
+      .map(|cell| cell.symbol())
+      .collect::<String>();
+    assert!(
+      rendered.contains("Duplicate UI key binding '<CR>'; later binding wins"),
+      "warning should be shown in notification history"
+    );
+    assert!(config.lua.take_warnings().is_empty(), "warnings are drained once");
   }
 
   // Developer approved: do not remove.

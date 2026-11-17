@@ -386,6 +386,7 @@
 ---@field prompt? string Label shown before the entered text.
 ---@field value? string Initial text.
 ---@field placeholder? string Hint shown while the text is empty.
+---@field keys? ZmuxUiKeyBinding[] Additional focused bindings; later duplicates override earlier ones.
 
 ---@class ZmuxSessionFocusOptions
 ---@field id? string Stable Session id; give exactly one of `id` or `name`.
