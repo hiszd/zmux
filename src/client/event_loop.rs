@@ -183,6 +183,7 @@ pub fn run(
   let backend = CrosstermBackend::new(io::stdout());
   let mut terminal = Terminal::new(backend)?;
   let prepared_session = config.lua.launch_state()?.session_name;
+  config.lua.set_server_endpoint(Some(endpoint.clone()));
   let (launch, pre_attach_commands) = run_pre_attach_ui(&endpoint, &mut terminal, &config)?;
   let created_session = created_session && prepared_session == launch.session_name;
   startup_commands.extend(pre_attach_commands);
@@ -293,7 +294,6 @@ fn run_pre_attach_ui(
     KeyDispatcher::new(config.prefix_key, config.sequence_timeout, config.keymap.clone());
   draw_pre_attach_ui(terminal, config)?;
 
-  config.lua.set_pre_attach_endpoint(Some(endpoint.clone()));
   let handlers = config.lua.event_handlers("PreAttach");
   if !handlers.is_empty() {
     let sessions = list_sessions(endpoint, config)?;
@@ -330,7 +330,6 @@ fn run_pre_attach_ui(
     pick_session_before_attach(endpoint, terminal, config, &mut dispatcher, &mut deferred)?;
     launch = config.lua.launch_state()?;
   }
-  config.lua.set_pre_attach_endpoint(None);
   Ok((launch, deferred))
 }
 

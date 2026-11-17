@@ -126,7 +126,7 @@ cmd.tab.ui.edit()
 }
 ```
 
-Optional fields are omitted when unknown: `name` for unnamed Tabs, `process`/`directory` when not detected, `exit_code` while running. In TUI runtime, “current” means the latest snapshot known to the Client; commands queued in the same callback are reflected after the next server state event.
+Optional fields are omitted when unknown: `name` for unnamed Tabs, `process`/`directory` when not detected, `exit_code` while running. `cmd.session.list()` returns the Sessions currently on the Server; `workspace.list()` and `tab.list()` read the latest Client snapshot, so commands queued in the same callback are reflected after the next server state event.
 
 ## Events
 

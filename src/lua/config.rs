@@ -603,7 +603,7 @@ pub struct LuaConfig {
   ui_releases: RefCell<Receiver<UiHandleRelease>>,
   launch: Table,
   session_summaries: Rc<RefCell<Vec<HeadlessSession>>>,
-  pre_attach_endpoint: Rc<RefCell<Option<Endpoint>>>,
+  server_endpoint: Rc<RefCell<Option<Endpoint>>>,
 }
 
 impl LuaConfig {
@@ -1077,8 +1077,8 @@ impl LuaConfig {
     *self.session_summaries.borrow_mut() = summaries.to_vec();
   }
 
-  pub fn set_pre_attach_endpoint(&self, endpoint: Option<Endpoint>) {
-    *self.pre_attach_endpoint.borrow_mut() = endpoint;
+  pub fn set_server_endpoint(&self, endpoint: Option<Endpoint>) {
+    *self.server_endpoint.borrow_mut() = endpoint;
   }
 
   /// Opens the Lua Session picker. Without a callback, the Lua default focuses
@@ -1757,7 +1757,7 @@ fn load_config_with_source_path(
   let tab = lua.create_table()?;
   let fs = lua.create_table()?;
   let pre_attach = lua.create_table()?;
-  let pre_attach_endpoint = Rc::new(RefCell::new(None::<Endpoint>));
+  let server_endpoint = Rc::new(RefCell::new(None::<Endpoint>));
   cmd.set("key", key)?;
   cmd.set("event", event)?;
   cmd.set("ui", ui.clone())?;
@@ -1778,7 +1778,7 @@ fn load_config_with_source_path(
     &commands,
     &in_event_callback,
     &created_callbacks,
-    &pre_attach_endpoint,
+    &server_endpoint,
   )?;
   let ui_api = UiApiContext {
     tree: Rc::clone(&ui_tree),
@@ -1857,9 +1857,23 @@ fn load_config_with_source_path(
   }
   {
     let session_summaries = Rc::clone(&session_summaries);
+    let server_endpoint = Rc::clone(&server_endpoint);
     session.set(
       "list",
       lua.create_function(move |lua, ()| {
+        let endpoint = server_endpoint.borrow().clone();
+        if let Some(endpoint) = endpoint {
+          match crate::headless::send_request(&endpoint, HeadlessRequest::SessionList)
+            .map_err(mlua::Error::external)?
+          {
+            HeadlessResult::Sessions(items) => {
+              return summaries_to_lua(lua, &items, session_summary_to_lua);
+            }
+            _ => {
+              return Err(mlua::Error::external("unexpected Session list response"));
+            }
+          }
+        }
         let summaries = session_summaries.borrow();
         summaries_to_lua(lua, &summaries, session_summary_to_lua)
       })?,
@@ -2273,7 +2287,7 @@ fn load_config_with_source_path(
       ui_releases: RefCell::new(ui_releases),
       launch,
       session_summaries,
-      pre_attach_endpoint,
+      server_endpoint,
     },
   })
 }
@@ -2325,7 +2339,7 @@ fn register_pre_attach_api(
   commands: &Rc<RefCell<VecDeque<RuntimeCommand>>>,
   in_callback: &Rc<Cell<bool>>,
   created_callbacks: &Rc<CreatedCallbacks>,
-  pre_attach_endpoint: &Rc<RefCell<Option<Endpoint>>>,
+  server_endpoint: &Rc<RefCell<Option<Endpoint>>>,
 ) -> LuaResult<()> {
   let session = lua.create_table()?;
   let workspace = lua.create_table()?;
@@ -2335,7 +2349,7 @@ fn register_pre_attach_api(
   api.set("tab", tab.clone())?;
 
   {
-    let endpoint = Rc::clone(pre_attach_endpoint);
+    let endpoint = Rc::clone(server_endpoint);
     session.set(
       "list",
       lua.create_function(move |lua, ()| {
@@ -2407,7 +2421,7 @@ fn register_pre_attach_api(
   }
 
   {
-    let endpoint = Rc::clone(pre_attach_endpoint);
+    let endpoint = Rc::clone(server_endpoint);
     workspace.set(
       "list",
       lua.create_function(move |lua, values: Variadic<Value>| {
@@ -2505,7 +2519,7 @@ fn register_pre_attach_api(
   }
 
   {
-    let endpoint = Rc::clone(pre_attach_endpoint);
+    let endpoint = Rc::clone(server_endpoint);
     tab.set(
       "list",
       lua.create_function(move |lua, values: Variadic<Value>| {
@@ -6132,6 +6146,70 @@ mod tests {
         .expect("list Sessions"),
       "work,personal"
     );
+  }
+
+  #[test]
+  fn session_picker_uses_server_sessions_when_cache_is_empty() {
+    let endpoint = crate::transport::Endpoint::try_new(Some(&format!(
+      "session-list-runtime-test-{}",
+      std::process::id()
+    )))
+    .expect("test endpoint");
+    let server_endpoint = endpoint.clone();
+    let server = std::thread::spawn(move || {
+      crate::server::run(server_endpoint).expect("server loop");
+    });
+    for _ in 0..100 {
+      if crate::transport::connect(&endpoint).is_ok() {
+        break;
+      }
+      std::thread::sleep(std::time::Duration::from_millis(10));
+    }
+    crate::headless::run(
+      endpoint.clone(),
+      crate::headless::ScriptInput::Source(
+        "cmd.session.create({ name = 'runtime-list' })".to_owned(),
+      ),
+      &[],
+      std::env::current_dir().expect("current directory"),
+    )
+    .expect("create runtime Session");
+
+    let config = load_config(
+      r#"
+        picker_labels = {}
+        cmd.ui.pick.item = function(items, _)
+          for _, item in ipairs(items) do
+            table.insert(picker_labels, item.label)
+          end
+        end
+      "#,
+    )
+    .expect("picker config");
+    config.lua.set_server_endpoint(Some(endpoint.clone()));
+    config
+      .lua
+      .open_session_picker(None)
+      .expect("open Session picker");
+    let labels = config
+      .lua
+      .lua
+      .globals()
+      .get::<Table>("picker_labels")
+      .expect("recorded picker labels")
+      .sequence_values::<String>()
+      .collect::<LuaResult<Vec<_>>>()
+      .expect("collect picker labels");
+    assert_eq!(labels, vec!["runtime-list".to_owned()]);
+
+    crate::headless::run(
+      endpoint,
+      crate::headless::ScriptInput::Source("cmd.server.stop()".to_owned()),
+      &[],
+      std::env::current_dir().expect("current directory"),
+    )
+    .expect("stop test Server");
+    server.join().expect("Server stops cleanly");
   }
 
   #[test]
