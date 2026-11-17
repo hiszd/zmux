@@ -8,7 +8,7 @@ A local terminal multiplexer with a background Server, multiple TUI Clients, PTY
 cargo run
 ```
 
-The command is required. Create a new Session with an automatically generated numeric name, one Workspace, and one Tab. `--path` sets the initial Workspace directory; without it, zmux uses the current directory:
+The command is required. Create a new Session with an automatically generated name based on the launch directory, one Workspace, and one Tab. `--path` sets the initial Workspace directory; without it, zmux uses the current directory:
 
 ```sh
 cargo run -- new --path /path/to/project
@@ -57,7 +57,7 @@ cargo run -- run --socket project --path /path/to/project script.lua first-arg s
 cargo run -- run --socket project --path /path/to/project --string 'cmd.session.list(function(s) print(#s) end)' first-arg
 ```
 
-The script runs in a clean Lua environment and does not load `zmux.lua`. Its Server-owned operations use `cmd.session`, `cmd.workspace`, `cmd.tab`, and `cmd.server`; list calls accept callbacks. Selectors use qualified IDs (`session`, `session:workspace`, `session:workspace:tab`). Names cannot contain `:`. Workspace and Tab names omitted at creation use the first unused numeric sibling name; the initial Workspace defaults to the launch directory basename. For example:
+The script runs in a clean Lua environment and does not load `zmux.lua`. Its Server-owned operations use `cmd.session`, `cmd.workspace`, `cmd.tab`, and `cmd.server`. Selectors use stable numeric ids. Names cannot contain `:`. Sessions, Workspaces, and Tabs whose names are omitted at creation derive a name from the launch or parent directory, with a numeric suffix when that name is already in use. For example:
 
 ```lua
 cmd.session.create("project", { workspace_name = "main" })
@@ -71,7 +71,7 @@ The Server starts automatically in the background and remains alive while Sessio
 
 ## Session model
 
-- **Session**: named collection of Workspaces. Sessions created without a name receive the first unused numeric name represented as a string. Active Workspace and Tab state is shared across attached Clients and resumes after detach or switching away.
+- **Session**: named collection of Workspaces. Sessions created without a name use the launch directory basename, with a numeric suffix when that name is already in use. Active Workspace and Tab state is shared across attached Clients and resumes after detach or switching away.
 - **Workspace**: collection of Tabs with a working directory. Its display name defaults to the directory basename, unless explicitly named. New Tabs start there; changing a shell's current directory does not change the Workspace directory.
 - **Tab**: exactly one PTY-backed terminal.
 
