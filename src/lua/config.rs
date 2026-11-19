@@ -54,6 +54,8 @@ use crate::{
   transport::Endpoint,
   ui::{
     BarPosition,
+    ColorDefinition,
+    ColorSource,
     CursorShape,
     DrawerBorder,
     DrawerSide,
@@ -61,6 +63,7 @@ use crate::{
     LayoutAxis,
     StyleAttribute,
     StyleDefinition,
+    StyleDefinitionPatch,
     StyleRegistry,
     StyleSource,
     ToastPosition,
@@ -1326,13 +1329,54 @@ fn parse_style_definition(value: Value) -> LuaResult<StyleDefinition> {
   })
 }
 
-fn parse_color_attribute(value: Value) -> LuaResult<Option<StyleAttribute<Color>>> {
+fn parse_style_definition_patch(value: Value) -> LuaResult<StyleDefinitionPatch> {
+  let Value::Table(table) = value else {
+    return Err(mlua::Error::external("style group definitions must be tables"));
+  };
+  if !matches!(table.get::<Value>("remove")?, Value::Nil) {
+    return Err(mlua::Error::external(
+      "style group definitions use boolean modifiers instead of 'remove'",
+    ));
+  }
+  Ok(StyleDefinitionPatch {
+    fg: parse_color_patch(table.get::<Value>("fg")?),
+    bg: parse_color_patch(table.get::<Value>("bg")?),
+    bold: parse_bool_patch(table.get::<Value>("bold")?),
+    italic: parse_bool_patch(table.get::<Value>("italic")?),
+    underline: parse_bool_patch(table.get::<Value>("underline")?),
+    reverse: parse_bool_patch(table.get::<Value>("reverse")?),
+  })
+}
+
+fn parse_color_attribute(value: Value) -> LuaResult<Option<ColorSource>> {
+  if matches!(value, Value::Nil) {
+    return Ok(None);
+  }
+  parse_color_attribute_value(value)
+    .map(Some)
+    .map_err(mlua::Error::external)
+}
+
+fn parse_color_attribute_value(value: Value) -> Result<ColorSource, String> {
   match value {
-    Value::Nil => Ok(None),
     Value::UserData(value) => {
-      Ok(Some(StyleAttribute::Reference(value.borrow::<StyleGroupReference>()?.0.clone())))
+      let reference = value
+        .borrow::<StyleGroupReference>()
+        .map_err(|_| "style color reference must come from cmd.style.ref(group_name)".to_owned())?;
+      Ok(ColorSource::Group(reference.0.clone()))
     }
-    value => Ok(Some(StyleAttribute::Value(parse_color(value)?))),
+    value => parse_palette_color(value).map(|definition| match definition {
+      ColorDefinition::Value(color) => ColorSource::Value(color),
+      ColorDefinition::Reference(name) => ColorSource::Color(name),
+    }),
+  }
+}
+
+fn parse_color_patch(value: Value) -> Option<Result<ColorSource, String>> {
+  if matches!(value, Value::Nil) {
+    None
+  } else {
+    Some(parse_color_attribute_value(value))
   }
 }
 
@@ -1349,7 +1393,39 @@ fn parse_bool_attribute(value: Value) -> LuaResult<Option<StyleAttribute<bool>>>
   }
 }
 
-fn parse_theme_definitions(table: &Table) -> LuaResult<HashMap<String, StyleDefinition>> {
+fn parse_bool_patch(value: Value) -> Option<Result<StyleAttribute<bool>, String>> {
+  match value {
+    Value::Nil => None,
+    Value::Boolean(value) => Some(Ok(StyleAttribute::Value(value))),
+    Value::UserData(value) => Some(
+      value
+        .borrow::<StyleGroupReference>()
+        .map(|reference| StyleAttribute::Reference(reference.0.clone()))
+        .map_err(|_| {
+          "style modifier reference must come from cmd.style.ref(group_name)".to_owned()
+        }),
+    ),
+    _ => Some(Err("style modifiers must be booleans or cmd.style.ref(group_name)".to_owned())),
+  }
+}
+
+fn parse_theme_colors(
+  table: &Table,
+) -> LuaResult<HashMap<String, Result<ColorDefinition, String>>> {
+  table
+    .clone()
+    .pairs::<Value, Value>()
+    .map(|entry| {
+      let (name, definition) = entry?;
+      let Value::String(name) = name else {
+        return Err(mlua::Error::external("theme color names must be strings"));
+      };
+      Ok((name.to_string_lossy(), parse_palette_color(definition)))
+    })
+    .collect()
+}
+
+fn parse_theme_groups(table: &Table) -> LuaResult<HashMap<String, StyleDefinitionPatch>> {
   table
     .clone()
     .pairs::<Value, Value>()
@@ -1358,9 +1434,41 @@ fn parse_theme_definitions(table: &Table) -> LuaResult<HashMap<String, StyleDefi
       let Value::String(name) = name else {
         return Err(mlua::Error::external("theme group names must be strings"));
       };
-      Ok((name.to_string_lossy(), parse_style_definition(definition)?))
+      Ok((name.to_string_lossy(), parse_style_definition_patch(definition)?))
     })
     .collect()
+}
+
+fn parse_palette_color(value: Value) -> Result<ColorDefinition, String> {
+  match value {
+    Value::Integer(index) if (0..=255).contains(&index) => {
+      Ok(ColorDefinition::Value(Color::Indexed(index as u8)))
+    }
+    Value::String(value) => {
+      let value = value.to_string_lossy();
+      if let Some(hex) = value.strip_prefix('#') {
+        return parse_hex_color(hex)
+          .map(ColorDefinition::Value)
+          .ok_or_else(|| format!("invalid color '{value}'"));
+      }
+      if value.trim().is_empty() {
+        Err("color name must not be empty".to_owned())
+      } else {
+        Ok(ColorDefinition::Reference(value))
+      }
+    }
+    _ => Err("color must be a color name, RGB hex string, or palette index 0..255".to_owned()),
+  }
+}
+
+fn parse_hex_color(hex: &str) -> Option<Color> {
+  if hex.len() != 6 || !hex.bytes().all(|byte| byte.is_ascii_hexdigit()) {
+    return None;
+  }
+  let red = u8::from_str_radix(&hex[0..2], 16).ok()?;
+  let green = u8::from_str_radix(&hex[2..4], 16).ok()?;
+  let blue = u8::from_str_radix(&hex[4..6], 16).ok()?;
+  Some(Color::Rgb(red, green, blue))
 }
 
 fn parse_color(value: Value) -> LuaResult<Color> {
@@ -1386,14 +1494,9 @@ fn parse_color(value: Value) -> LuaResult<Color> {
         return Ok(color);
       }
       if let Some(hex) = value.strip_prefix('#')
-        && hex.len() == 6
+        && let Some(color) = parse_hex_color(hex)
       {
-        let red = u8::from_str_radix(&hex[0..2], 16);
-        let green = u8::from_str_radix(&hex[2..4], 16);
-        let blue = u8::from_str_radix(&hex[4..6], 16);
-        if let (Ok(red), Ok(green), Ok(blue)) = (red, green, blue) {
-          return Ok(Color::Rgb(red, green, blue));
-        }
+        return Ok(color);
       }
       Err(mlua::Error::external(format!("invalid color '{value}'")))
     }
@@ -1794,7 +1897,15 @@ fn load_config_with_source_path(
     in_callback: Rc::clone(&in_event_callback),
   };
   register_ui_api(&lua, &ui, &ui_api)?;
-  register_style_api(&lua, &style, &styles, &commands, &config_loading, &in_event_callback)?;
+  register_style_api(
+    &lua,
+    &style,
+    &styles,
+    &commands,
+    &config_loading,
+    &in_event_callback,
+    &warnings,
+  )?;
   register_command(
     &lua,
     &config_api,
@@ -2631,6 +2742,7 @@ fn register_style_api(
   commands: &Rc<RefCell<VecDeque<RuntimeCommand>>>,
   config_loading: &Rc<Cell<bool>>,
   in_callback: &Rc<Cell<bool>>,
+  warnings: &Rc<RefCell<Vec<String>>>,
 ) -> LuaResult<()> {
   style.set(
     "ref",
@@ -2662,14 +2774,23 @@ fn register_style_api(
   }
   {
     let styles = Rc::clone(styles);
+    let commands = Rc::clone(commands);
+    let config_loading = Rc::clone(config_loading);
+    let in_callback = Rc::clone(in_callback);
+    let warnings = Rc::clone(warnings);
     style.set(
       "define_theme",
-      lua.create_function(move |_, (name, definitions): (String, Table)| {
-        let definitions = parse_theme_definitions(&definitions)?;
-        styles
+      lua.create_function(move |_, (name, colors, groups): (String, Table, Table)| {
+        ensure_ui_mutation_context(&config_loading, &in_callback)?;
+        let colors = parse_theme_colors(&colors)?;
+        let groups = parse_theme_groups(&groups)?;
+        let (changed, definition_warnings) = styles
           .borrow_mut()
-          .define_theme(name, definitions)
-          .map_err(mlua::Error::external)
+          .define_theme(name, colors, groups)
+          .map_err(mlua::Error::external)?;
+        warnings.borrow_mut().extend(definition_warnings);
+        finish_ui_mutation(changed, &config_loading, &commands);
+        Ok(())
       })?,
     )?;
   }
@@ -5501,7 +5622,7 @@ mod tests {
           italic = false,
         })
         cmd.style.create("untouched", { fg = "blue" })
-        cmd.style.define_theme("spring", {
+        cmd.style.define_theme("spring", {}, {
           base = { fg = "green", bold = false },
         })
         assert(table.concat(cmd.style.themes(), ",") == "default,spring")
@@ -5576,6 +5697,112 @@ mod tests {
         .add_modifier
         .contains(Modifier::BOLD)
     );
+  }
+
+  #[test]
+  fn themes_merge_fields_and_keep_color_references_live() {
+    let config = load_config(
+      r##"
+        cmd.style.define_theme("ocean", {
+          primary = "#112233",
+          alias = "primary",
+        }, {
+          Test = { fg = "alias", bg = "#222222" },
+        })
+        cmd.style.define_theme("ocean", { accent = "#334455" }, {
+          Test = { fg = "accent" },
+        })
+        cmd.style.apply_theme("ocean")
+      "##,
+    )
+    .expect("merged theme definition");
+    assert!(config.lua.take_warnings().is_empty(), "valid theme must not warn");
+    let style = config.lua.resolve_style("Test");
+    assert_eq!(style.fg, Some(Color::Rgb(51, 68, 85)));
+    assert_eq!(style.bg, Some(Color::Rgb(34, 34, 34)));
+  }
+
+  #[test]
+  fn defining_active_theme_updates_active_groups_immediately() {
+    let config = load_config(
+      r##"
+        cmd.style.define_theme("default", { primary = "#abcdef" }, {
+          Bar = { fg = "primary" },
+        })
+      "##,
+    )
+    .expect("active theme definition");
+    assert!(config.lua.take_warnings().is_empty(), "valid theme must not warn");
+    assert_eq!(config.lua.resolve_style("Bar").fg, Some(Color::Rgb(171, 205, 239)));
+  }
+
+  #[test]
+  fn default_color_changes_update_themes_that_fall_back_to_them() {
+    let config = load_config(
+      r##"
+        cmd.style.define_theme("ocean", {}, {
+          Test = { fg = "muted" },
+          Test2 = { fg = "red" },
+        })
+        cmd.style.apply_theme("ocean")
+        cmd.event.on("TabSelected", function()
+          cmd.style.define_theme("default", { muted = "#ff0000" }, {})
+        end)
+        cmd.event.on("WorkspaceChanged", function()
+          cmd.style.define_theme("default", { red = "#123456" }, {})
+        end)
+      "##,
+    )
+    .expect("theme with default fallback");
+    assert!(config.lua.take_warnings().is_empty(), "valid theme must not warn");
+    assert_eq!(config.lua.resolve_style("Test").fg, Some(Color::Rgb(108, 112, 134)));
+
+    let callbacks = config.lua.event_handlers("TabSelected");
+    let commands = config
+      .lua
+      .invoke_event_handler(&callbacks[0], &AppEvent::default())
+      .expect("redefine default color");
+    assert_eq!(commands, vec![RuntimeCommand::Redraw]);
+    assert_eq!(config.lua.resolve_style("Test").fg, Some(Color::Rgb(255, 0, 0)));
+
+    let callbacks = config.lua.event_handlers("WorkspaceChanged");
+    config
+      .lua
+      .invoke_event_handler(&callbacks[0], &AppEvent::default())
+      .expect("redefine builtin color");
+    assert_eq!(config.lua.resolve_style("Test2").fg, Some(Color::Rgb(18, 52, 86)));
+  }
+
+  #[test]
+  fn invalid_theme_fields_warn_and_fall_back_at_definition_time() {
+    let config = load_config(
+      r##"
+        cmd.style.define_theme("broken", {
+          bad = "#zzzzzz",
+          muted = "missing_color",
+        }, {
+          Bar = { fg = "missing_color", bold = "yes" },
+        })
+        cmd.style.apply_theme("broken")
+      "##,
+    )
+    .expect("invalid theme definitions are recoverable");
+    let warnings = config.lua.take_warnings();
+    for expected in [
+      "theme 'broken' color 'bad'",
+      "theme 'broken' color 'muted'",
+      "theme 'broken' group 'Bar'.fg",
+      "theme 'broken' group 'Bar'.bold",
+    ] {
+      assert!(
+        warnings.iter().any(|warning| warning.contains(expected)),
+        "missing warning for {expected}: {warnings:?}"
+      );
+    }
+    let style = config.lua.resolve_style("Bar");
+    assert_eq!(style.fg, Some(Color::Rgb(205, 214, 244)));
+    assert_eq!(style.bg, Some(Color::Rgb(30, 30, 46)));
+    assert!(!style.add_modifier.contains(Modifier::BOLD));
   }
 
   #[test]
@@ -7247,7 +7474,7 @@ mod tests {
     assert_eq!(buffer.content[newest].style().fg, Some(Color::Green));
     assert_eq!(buffer.content[newest].style().bg, Some(Color::Reset));
     assert_eq!(buffer[(32, 0)].style().bg, Some(Color::Reset));
-    assert_eq!(buffer.content[older].style().fg, Some(Color::Cyan));
+    assert_eq!(buffer.content[older].style().fg, Some(Color::Rgb(137, 180, 250)));
     assert_eq!(
       buffer[(0, 0)].style().bg,
       Some(Color::Reset),

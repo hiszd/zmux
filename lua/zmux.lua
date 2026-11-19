@@ -327,10 +327,12 @@
 
 ---@alias ZmuxDrawerHandle ZmuxUiElementHandle
 
+---@alias ZmuxColorDefinitions table<string, ZmuxColor> Named colors and roles; a string name references another color, and #rrggbb or an integer is a literal.
+
 ---@class ZmuxStyleApi
 ---@field ref fun(name: string): ZmuxStyleGroupReference Create a reference to a group or to the same property in that group.
 ---@field create fun(name: string, definition: ZmuxStyle) Create or update an active group; existing UI references update immediately.
----@field define_theme fun(name: string, definitions: table<string, ZmuxStyle>) Register a theme group patch without applying it.
+---@field define_theme fun(name: string, colors: ZmuxColorDefinitions, groups: table<string, ZmuxStyle>) Create a theme or field-level merge into an existing one; defining the active theme applies it immediately.
 ---@field apply_theme fun(name: string) Atomically apply a registered theme; groups it omits remain unchanged.
 ---@field themes fun(): string[] Return registered theme names in sorted order.
 
