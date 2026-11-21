@@ -211,10 +211,10 @@ pub fn run(
     "client",
     &format!("attached client_id={} session={}", connection.client_id, connection.session.number),
   );
-  let (reader, writer) = connection.stream.split();
+  let stream = Arc::new(connection.stream);
   let (event_sender, receiver) = mpsc::channel();
-  spawn_server_reader(reader, event_sender.clone(), trace.clone())?;
-  let request_sender = spawn_server_writer(writer, event_sender.clone(), trace.clone())?;
+  spawn_server_reader(Arc::clone(&stream), event_sender.clone(), trace.clone())?;
+  let request_sender = spawn_server_writer(stream, event_sender.clone(), trace.clone())?;
   let input_stop = Arc::new(AtomicBool::new(false));
   let input_thread = spawn_input_reader(event_sender, input_stop.clone(), trace.clone())?;
   let result = run_event_loop(
@@ -626,7 +626,7 @@ impl Drop for TerminalModeGuard {
 
 /// State returned by the server handshake.
 struct InitialConnection {
-  /// Connected stream retained for splitting into reader and writer halves.
+  /// Connected stream shared by the server reader and writer threads.
   stream: interprocess::local_socket::prelude::LocalSocketStream,
   /// Client identity assigned by the server.
   client_id: u64,
@@ -1603,13 +1603,14 @@ fn run_event_loop(
 /// main event loop. A read failure is represented as `ServerStopping` so the
 /// loop can shut down through its normal event path.
 fn spawn_server_reader(
-  mut reader: impl io::Read + Send + 'static,
+  stream: Arc<LocalSocketStream>,
   sender: Sender<ClientEvent>,
   trace: Trace,
 ) -> io::Result<()> {
   thread::Builder::new()
     .name("zmux-server-reader".to_owned())
     .spawn(move || {
+      let mut reader = &*stream;
       loop {
         match read_frame::<_, ServerMessage>(&mut reader) {
           Ok(message) => {
@@ -1634,7 +1635,7 @@ fn spawn_server_reader(
 /// event loop; the writer thread reports a failed connection as
 /// `ServerStopping`.
 fn spawn_server_writer(
-  mut writer: impl io::Write + Send + 'static,
+  stream: Arc<LocalSocketStream>,
   sender: Sender<ClientEvent>,
   trace: Trace,
 ) -> io::Result<Sender<ClientMessage>> {
@@ -1642,6 +1643,7 @@ fn spawn_server_writer(
   thread::Builder::new()
     .name("zmux-server-writer".to_owned())
     .spawn(move || {
+      let mut writer = &*stream;
       while let Ok(message) = receiver.recv() {
         if let Err(error) = write_frame(&mut writer, &message) {
           trace.error("client.server_writer", &error);

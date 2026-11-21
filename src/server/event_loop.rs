@@ -207,11 +207,13 @@ fn spawn_connection(
   client_id: u64,
   events: Sender<ServerEvent>,
 ) -> io::Result<()> {
-  let (mut reader, mut writer) = stream.split();
+  let stream = Arc::new(stream);
+  let reader_stream = Arc::clone(&stream);
   let (to_client, outgoing) = mpsc::channel::<ServerMessage>();
   thread::Builder::new()
     .name(format!("zmux-ipc-writer-{client_id}"))
     .spawn(move || {
+      let mut writer = &*stream;
       while let Ok(message) = outgoing.recv() {
         if write_frame(&mut writer, &message).is_err() {
           break;
@@ -222,6 +224,7 @@ fn spawn_connection(
   thread::Builder::new()
     .name(format!("zmux-ipc-reader-{client_id}"))
     .spawn(move || {
+      let mut reader = &*reader_stream;
       let first_message = match read_frame::<_, ClientMessage>(&mut reader) {
         Ok(message) => message,
         Err(_) => return,
