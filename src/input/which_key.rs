@@ -7,7 +7,6 @@ use ratatui::{
   widgets::{
     Block,
     Borders,
-    Clear,
     Paragraph,
     Widget,
   },
@@ -22,7 +21,10 @@ use super::key_notation::{
 };
 use crate::{
   lua::WhichKeyOptions,
-  ui::StyleRegistry,
+  ui::{
+    StyleRegistry,
+    clear_to_background,
+  },
 };
 const HEADER_ROWS: u16 = 1;
 const FOOTER_ROWS: u16 = 1;
@@ -116,7 +118,7 @@ impl WhichKeyPopup {
     let Some(layout) = self.layout(viewport) else {
       return;
     };
-    Clear.render(layout.outer, buffer);
+    clear_to_background(buffer, layout.outer, styles.default_background());
     let block = Block::default()
       .borders(Borders::ALL)
       .title(" Which Key ")

@@ -11,7 +11,6 @@ use ratatui::{
     Block,
     BorderType,
     Borders,
-    Clear,
     Widget,
   },
 };
@@ -21,6 +20,7 @@ use unicode_width::UnicodeWidthStr;
 use super::{
   StyleRegistry,
   StyleSource,
+  clear_to_background,
 };
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -1723,7 +1723,7 @@ impl UiTree {
         .copied()
         .unwrap_or_else(|| block.inner(element_area));
       let key_legend_area = block.inner(element_area);
-      Clear.render(element_area, buffer);
+      clear_to_background(buffer, element_area, styles.default_background());
       if matches!(element.element_type, UiElementType::Toast { .. }) {
         for y in element_area.y..element_area.y.saturating_add(element_area.height) {
           for x in element_area.x..element_area.x.saturating_add(element_area.width) {

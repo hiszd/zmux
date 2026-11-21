@@ -389,7 +389,8 @@ fn draw_pre_attach_ui(
       area.width,
       bottom_height,
     );
-    frame.render_widget(ratatui::widgets::Clear, area);
+    let background = config.lua.style_registry().default_background();
+    ui::clear_to_background(frame.buffer_mut(), area, background);
     config.lua.render_ui_bars(top, bottom, frame.buffer_mut());
     config.lua.render_ui_elements(panel, frame.buffer_mut());
   })?;

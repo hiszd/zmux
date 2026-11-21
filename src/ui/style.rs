@@ -3,10 +3,14 @@ use std::collections::{
   HashSet,
 };
 
-use ratatui::style::{
-  Color,
-  Modifier,
-  Style,
+use ratatui::{
+  buffer::Buffer,
+  layout::Rect,
+  style::{
+    Color,
+    Modifier,
+    Style,
+  },
 };
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -341,6 +345,18 @@ impl StyleRegistry {
     }
   }
 
+  /// Resolves a color name through the active theme, `default`, then builtins.
+  pub(crate) fn resolve_color(&self, name: &str) -> Option<Color> {
+    resolve_named_color(name, &self.active_color_context(), &mut Vec::new()).ok()
+  }
+
+  /// The background for cells that do not set one: the resolved `reset` color.
+  ///
+  /// Falls back to [`Color::Reset`], which leaves the host terminal's background visible.
+  pub(crate) fn default_background(&self) -> Color {
+    self.resolve_color("reset").unwrap_or(Color::Reset)
+  }
+
   pub(crate) fn theme_names(&self) -> Vec<String> {
     let mut names: Vec<_> = self.themes.keys().cloned().collect();
     names.sort();
@@ -364,6 +380,19 @@ fn validate_name(name: &str, kind: &str) -> Result<(), String> {
     Err(format!("{kind} name must not be empty"))
   } else {
     Ok(())
+  }
+}
+
+/// Blanks `area` like [`ratatui::widgets::Clear`], but fills the cells with
+/// `background` instead of the host terminal's default background.
+pub(crate) fn clear_to_background(buffer: &mut Buffer, area: Rect, background: Color) {
+  let area = area.intersection(*buffer.area());
+  for y in area.y..area.bottom() {
+    for x in area.x..area.right() {
+      let cell = &mut buffer[(x, y)];
+      cell.reset();
+      cell.set_bg(background);
+    }
   }
 }
 

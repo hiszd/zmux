@@ -58,7 +58,6 @@ use ratatui::{
   widgets::{
     Block,
     Borders,
-    Clear,
     Paragraph,
     Widget,
     Wrap,
@@ -74,7 +73,10 @@ use crate::{
     UiOptions,
   },
   trace::Trace,
-  ui::StyleRegistry,
+  ui::{
+    StyleRegistry,
+    clear_to_background,
+  },
 };
 
 /// The shape used by the terminal's cursor while a PTY is focused.
@@ -194,7 +196,15 @@ fn cursor_state(
 /// This is intentionally immediate-mode: it does not retain cell state or
 /// perform its own invalidation. The event loop decides whether a frame is
 /// needed, and ratatui compares the completed frame with its previous buffer.
-fn render_screen(buffer: &mut ratatui::buffer::Buffer, area: Rect, screen: &Grid<Cell>) {
+///
+/// Cells that use the terminal's default background, and cells outside the
+/// grid, take `default_background` (the theme's `reset` color).
+fn render_screen(
+  buffer: &mut ratatui::buffer::Buffer,
+  area: Rect,
+  screen: &Grid<Cell>,
+  default_background: Color,
+) {
   for row in 0..area.height {
     for column in 0..area.width {
       let (symbol, style) =
@@ -205,9 +215,9 @@ fn render_screen(buffer: &mut ratatui::buffer::Buffer, area: Rect, screen: &Grid
           } else {
             cell.c.to_string()
           };
-          (symbol, cell_style(cell))
+          (symbol, cell_style(cell, default_background))
         } else {
-          (" ".to_owned(), Style::default())
+          (" ".to_owned(), Style::default().bg(default_background))
         };
       buffer[(area.x + column, area.y + row)]
         .set_symbol(&symbol)
@@ -302,9 +312,11 @@ pub fn draw(frame: &mut Frame<'_>, view: &UiRender<'_>) -> mlua::Result<()> {
   ));
   let screen_started = Instant::now();
   let screen = view.screen;
+  let default_background = view.lua.style_registry().default_background();
   let buffer_started = Instant::now();
   {
     let buffer = frame.buffer_mut();
+    clear_to_background(buffer, area, default_background);
     view
       .lua
       .render_ui_bars(layout.top_anchor, layout.bottom_anchor, buffer);
@@ -337,7 +349,7 @@ pub fn draw(frame: &mut Frame<'_>, view: &UiRender<'_>) -> mlua::Result<()> {
           .resolve_style_source(&view.options.pty.border_style),
       )
       .render(layout.pty, buffer);
-    render_screen(buffer, layout.pane, screen);
+    render_screen(buffer, layout.pane, screen, default_background);
     view.lua.render_ui_elements(layout.panel, buffer);
   }
   let buffer_duration = buffer_started.elapsed();
@@ -390,7 +402,7 @@ fn render_reload_warning(
   let height = 4.min(area.height);
   let popup =
     Rect::new(area.x.saturating_add(area.width.saturating_sub(width)), area.y, width, height);
-  Clear.render(popup, buffer);
+  clear_to_background(buffer, popup, styles.default_background());
   Paragraph::new(warning)
     .wrap(Wrap { trim: true })
     .block(
@@ -435,7 +447,7 @@ fn draw_styled_text(
   }
 }
 
-fn cell_style(cell: &Cell) -> Style {
+fn cell_style(cell: &Cell, default_background: Color) -> Style {
   let mut modifiers = Modifier::empty();
   if cell.flags.contains(Flags::BOLD) {
     modifiers.insert(Modifier::BOLD);
@@ -457,7 +469,7 @@ fn cell_style(cell: &Cell) -> Style {
   }
   Style::default()
     .fg(color(cell.fg))
-    .bg(color(cell.bg))
+    .bg(background_color(cell.bg, default_background))
     .add_modifier(modifiers)
 }
 
@@ -476,26 +488,42 @@ fn color(value: TerminalColor) -> Color {
   }
 }
 
+/// Maps a cell background, substituting the theme's default for the terminal's
+/// default background. Explicit colors are unchanged.
+fn background_color(value: TerminalColor, default_background: Color) -> Color {
+  match value {
+    TerminalColor::Named(NamedColor::Background) => default_background,
+    other => color(other),
+  }
+}
+
 #[allow(dead_code)]
 fn _area(_: Rect) {
 }
 
 #[cfg(test)]
 mod tests {
+  use std::collections::HashMap;
+
   use ratatui::{
     buffer::Buffer,
     layout::Rect,
+    style::Color,
   };
 
   use super::{
     StyleRegistry,
     UiOptions,
+    clear_to_background,
     layout,
     pane_size,
     render_reload_warning,
     render_screen,
   };
-  use crate::terminal_emulator::TerminalEmulator;
+  use crate::{
+    terminal_emulator::TerminalEmulator,
+    ui::ColorDefinition,
+  };
 
   // Developer approved: do not remove.
   #[test]
@@ -560,13 +588,55 @@ mod tests {
     let area = Rect::new(0, 0, 5, 2);
     let mut buffer = Buffer::empty(area);
 
-    render_screen(&mut buffer, area, parser.grid());
+    render_screen(&mut buffer, area, parser.grid(), Color::Reset);
     assert_eq!(buffer[(0, 0)].symbol(), "x");
 
     parser
       .process(b"\x1b[1;1H\x1b[K", &mut std::io::sink())
       .expect("parse output");
-    render_screen(&mut buffer, area, parser.grid());
+    render_screen(&mut buffer, area, parser.grid(), Color::Reset);
     assert_eq!(buffer[(0, 0)].symbol(), " ");
+  }
+
+  #[test]
+  fn default_background_cells_take_the_theme_reset_color() {
+    let themed = Color::Rgb(16, 16, 16);
+    let mut parser = TerminalEmulator::new(1, 2);
+    parser
+      .process(b"x\x1b[44my", &mut std::io::sink())
+      .expect("parse output");
+    let area = Rect::new(0, 0, 3, 1);
+    let mut buffer = Buffer::empty(area);
+
+    render_screen(&mut buffer, area, parser.grid(), themed);
+    assert_eq!(buffer[(0, 0)].style().bg, Some(themed), "default-background cell");
+    assert_ne!(buffer[(1, 0)].style().bg, Some(themed), "explicit background is kept");
+    assert_eq!(buffer[(2, 0)].style().bg, Some(themed), "cells outside the grid");
+  }
+
+  #[test]
+  fn default_background_follows_the_reset_color() {
+    let mut styles = StyleRegistry::default();
+    assert_eq!(styles.default_background(), Color::Reset);
+
+    styles
+      .define_theme(
+        "default".to_owned(),
+        HashMap::from([("reset".to_owned(), Ok(ColorDefinition::Value(Color::Rgb(16, 16, 16))))]),
+        HashMap::new(),
+      )
+      .expect("define default reset color");
+    assert_eq!(styles.default_background(), Color::Rgb(16, 16, 16));
+
+    let area = Rect::new(0, 0, 4, 2);
+    let mut buffer = Buffer::filled(area, ratatui::buffer::Cell::new("x"));
+    clear_to_background(&mut buffer, area, styles.default_background());
+    assert!(buffer.content().iter().all(|cell| cell.symbol() == " "));
+    assert!(
+      buffer
+        .content()
+        .iter()
+        .all(|cell| cell.bg == Color::Rgb(16, 16, 16))
+    );
   }
 }

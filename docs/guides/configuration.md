@@ -57,6 +57,8 @@ Each Client starts with the built-in `default` theme, which contains named color
 
 The default colors include the builtin ANSI names (`reset`, `black`, `red`, `green`, `yellow`, `blue`, `magenta`, `cyan`, `gray`/`grey`, `dark_gray`/`dark_grey`, `white`) and these semantic roles: `primary`, `secondary`, `accent`, `background`, `foreground`, `muted`, `success`, `warning`, `error`, `info`, `highlight`, and `disabled`. Roles and color names share one namespace; users may define more, and builtin names may be overridden.
 
+The `reset` color is the default background. Cells that have no background set, PTY cells that use the terminal's default background, and the areas cleared behind UI elements all use the resolved `reset` color. With the builtin value (`Color::Reset`), those cells show the host terminal's background instead.
+
 ```lua
 cmd.style.create("MyTab", { fg = "white", bg = "blue" })
 cmd.style.create("MyActiveTab", {
