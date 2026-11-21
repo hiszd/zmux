@@ -1,6 +1,6 @@
 # Lua configuration API (version 1)
 
-Version 1 is the stable Lua configuration API. Configs written for earlier development versions are not supported; rewrite them against this reference. Every user config must start with:
+Version 1 is the current Lua configuration API. Configs written for earlier development versions are not supported; rewrite them against this reference. Every user config must start with:
 
 ```lua
 opt.config_version = 1
@@ -15,7 +15,7 @@ opt.config_version = 1
 | **Config load** | Evaluating `zmux.lua` / `config check` | `opt`, `cmd.key`, `cmd.event`, UI constructors, `args`, `launch`; `g` is not yet populated | Declaration only. `cmd.key.bind` is available here; domain commands are not. |
 | **TUI runtime** | Key, event, picker, and focused-UI callbacks after attachment | Full `g` snapshot | Omitted ids resolve to the active Session/Workspace/Tab. Commands queue and apply after the callback. |
 | **PreAttach** | TUI initialized, Client not yet attached | `launch`, `args`, UI, session summaries; no `g` snapshot | `cmd.pre_attach.*` mirrors the domain verbs. Targets are explicit, except Session operations may use the launched Session. Server requests are applied before the handler continues. |
-| **Headless** | `zmux run` script, no TUI and no user config | `cmd.session/workspace/tab/server`, `args`, `g.mode = "headless"` | Explicit parent/target ids are required. Every command is a synchronous Server request; `list` returns a table directly. |
+| **Headless** | `zmux run` script, no TUI and no user config | `cmd.session/workspace/tab/server`, `args`, minimal `g` with `mode = "headless"` and `last_error` | Explicit parent/target ids are required. Every command is a synchronous Server request; `list` returns a table directly. |
 
 `cmd.pre_attach` and headless are separate surfaces because their transport and available state differ. Their verbs and option shapes match TUI runtime wherever the context permits.
 
@@ -126,11 +126,11 @@ cmd.tab.ui.edit()
 }
 ```
 
-Optional fields are omitted when unknown: `name` for unnamed Tabs, `process`/`directory` when not detected, `exit_code` while running. `cmd.session.list()` returns the Sessions currently on the Server; `workspace.list()` and `tab.list()` read the latest Client snapshot, so commands queued in the same callback are reflected after the next server state event.
+Optional fields are omitted when unknown: `name` for unnamed Tabs, `process`/`directory` when not detected, `exit_code` while running. `cmd.session.list()` returns the Sessions currently on the Server in every context. In TUI runtime, `workspace.list()` and `tab.list()` read the latest Client snapshot, so commands queued in the same callback are reflected after the next server state event; in PreAttach and headless they are explicit Server requests.
 
 ## Events
 
-Use `cmd.event.on(names, callback, options)`. Names are UpperCamelCase; scopes are stable ids in `options.session`, `options.workspace`, and `options.tab`.
+Use `cmd.event.on(names, callback, options)`. Names are UpperCamelCase; scopes are stable ids in `options.session`, `options.workspace`, and `options.tab`. For the full list of names, fields, and ordering, see the [events reference](reference/events.md).
 
 Field-change events are granular:
 
@@ -179,10 +179,10 @@ cmd.pre_attach.workspace.create({ name = "review", working_directory = "/tmp/rev
 cmd.pre_attach.tab.create({ workspace = id, name = "shell" })
 ```
 
-Headless has no UI, `opt`, `launch`, or full `g`. PreAttach has UI and `launch` but no attached Client, so it cannot focus/detach a Client or use Client-local history.
+Headless has no UI, `opt`, `launch`, or domain snapshot; its `g` contains only `mode` and `last_error`. PreAttach has UI and `launch` but no attached Client, so it cannot focus/detach a Client or use Client-local history.
 
 ## Version policy
 
 Additive changes do not change the version. Renames, removals, changed signatures, or changed event meaning require a new config API version. Lua-provided defaults may be replaced freely, but Rust must not call undocumented internal hooks.
 
-Typed LuaLS definitions live in [`lua/zmux.lua`](../lua/zmux.lua). Implementation-specific command-context details live in [`docs/architecture/lua-command-contexts.md`](architecture/lua-command-contexts.md).
+Typed LuaLS definitions live in [`lua/zmux.lua`](../lua/zmux.lua). Implementation-specific command-context details live in [`architecture/lua-command-contexts.md`](architecture/lua-command-contexts.md). Return to the [documentation index](README.md).

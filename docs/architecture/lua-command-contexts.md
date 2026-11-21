@@ -1,13 +1,13 @@
 # Lua command contexts
 
-This note is for maintainers. The user-facing contract is [`docs/lua-api.md`](../lua-api.md).
+This note is for maintainers. The user-facing contract is [`docs/lua-api.md`](../lua-api.md). Return to the [documentation index](../README.md).
 
-There are three command surfaces and one declaration phase:
+There are three command surfaces (TUI runtime, PreAttach, and headless) plus a config-load declaration phase:
 
 1. **Config load** evaluates the user chunk and installed Lua defaults. Rust registers the primitive tables in `src/lua/config.rs`; `lua/defaults.lua` installs overridable helpers. No Server commands run here. `cmd.key.bind` is restricted to this phase.
 2. **TUI runtime** runs from key/event/UI callbacks after attachment. Domain mutations are queued in `RuntimeCommand` and applied by `execute_runtime_commands` in `src/client/event_loop.rs` after the callback returns. `g` is rebuilt by `sync_state` before redraw and event dispatch, so implicit target resolution reads the latest Client-known state. `cmd.session.list()` is the exception: it queries the Server through the runtime endpoint so Session pickers never depend on a startup cache.
 3. **PreAttach** runs with an initialized TUI but before attachment. `cmd.pre_attach.*` uses `HeadlessRequest` over a fresh connection per call. Mutation requests are applied synchronously; `RuntimeCommand::PreAttachServer` callbacks may enqueue further requests. The same runtime endpoint is available to Lua for the duration of the Client process so `list` can return immediately.
-4. **Headless** runs a clean Lua script with no config, UI, or `g` snapshot. Since version 1 it connects before evaluating the script and executes each command synchronously; `list` returns a Lua table directly and errors surface at the call site.
+4. **Headless** runs a clean Lua script with no config, UI, or domain snapshot; `g` contains only `mode` and `last_error`. Since version 1 it connects before evaluating the script and executes each command synchronously; `list` returns a Lua table directly and errors surface at the call site.
 
 ## Why the surfaces differ
 

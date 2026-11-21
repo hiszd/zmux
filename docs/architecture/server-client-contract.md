@@ -1,6 +1,6 @@
 # Server/client contract
 
-Status: The domain and lifecycle behavior is agreed. The wire protocol is implemented as a versioned, framed local stream and may evolve with its protocol version.
+Status: The domain and lifecycle behavior is current; the wire protocol is implemented as a versioned, framed local stream and may evolve with its protocol version. Return to the [documentation index](../README.md).
 
 ## Ownership
 
@@ -22,7 +22,7 @@ Status: The domain and lifecycle behavior is agreed. The wire protocol is implem
 - The shared `interprocess` local-socket stream adapter maps to Unix-domain sockets and Windows named pipes. Unix sockets use a private directory under `$XDG_RUNTIME_DIR`; if it is missing or unusable, zmux warns and uses a private per-user directory under the system temporary directory. Named socket instances are independent.
 - Messages are versioned and framed as a four-byte big-endian length followed by a `bincode` payload. Frames are capped at 64 MiB. Each connection carries Client requests, matching replies, and ordered Server updates.
 - The initial handshake supplies the optional Session name, launch directory, and Client usable viewport. No target creates a Session; a target attaches to it.
-- The Server broadcasts authoritative Session snapshots and PTY output. It sends formatted terminal snapshots on attach and state changes; Clients parse the output for their local viewport and render it.
+- The Server broadcasts authoritative Session snapshots and PTY output, including replay/snapshot data for attaching Clients. Clients maintain their terminal view from that data and render it in their local viewport.
 
 ## Shared PTY sizing
 

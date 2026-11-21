@@ -43,8 +43,8 @@
 
 ---@class ZmuxSession
 ---@field id string Stable Session identifier as a decimal string; unlike the name, it does not change on rename.
----@field name string Session name; the same value as `number`.
----@field number string Session name; unnamed Sessions derive it from the launch directory basename.
+---@field name string Session name.
+---@field number string Legacy alias for `name`; unnamed Sessions derive it from the launch directory basename.
 ---@field active_workspace_id string Identifier of the active Workspace, as a decimal string.
 ---@field workspaces ZmuxWorkspace[] Workspaces in creation order.
 ---@field active_workspace ZmuxWorkspace|nil Currently active Workspace.
@@ -445,7 +445,7 @@
 ---@class ZmuxSessionApi
 ---@field ui ZmuxSessionUiApi Lua defaults for Session dialogs and pickers.
 ---@field create fun(options?: ZmuxSessionCreateOptions) Create a Session and switch this Client to it.
----@field list fun(): ZmuxSessionSummary[] Return the Sessions currently known to this Client.
+---@field list fun(): ZmuxSessionSummary[] Return the Sessions currently on the Server.
 ---@field update fun(options: ZmuxSessionUpdateOptions) Rename a Session.
 ---@field remove fun(options?: ZmuxIdOptions) Remove a Session; defaults to the active Session in TUI runtime.
 ---@field focus fun(target: ZmuxSessionFocusOptions) Switch this Client to an existing Session by exactly one of `id` or `name`.
