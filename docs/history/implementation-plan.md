@@ -1,6 +1,8 @@
-# Implementation plan
+# Implementation plan (historical)
 
-Status: The Server/Client migration is complete. The retained, configurable UI feature is being implemented according to [ADR 0003](../adr/0003-retained-client-ui-tree.md); this document records the earlier migration plan.
+> Historical document. This records the completed Server/Client migration plan and uses the pre-rename design, including Session Numbers and `--session N`. The current model is described in [terminology](../reference/terminology.md), [ADR 0004](../adr/0004-named-sessions.md), and the [Lua API](../lua-api.md).
+
+Status: The Server/Client migration described below is complete.
 
 ## Goal and scope
 

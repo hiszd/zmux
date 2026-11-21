@@ -8,6 +8,7 @@ opt.config_version = 1
 -- opt.sequence_timeout_ms = 700
 -- Set true to watch this file and reload client configuration after edits.
 -- opt.live_reload = true
+-- The built-in config uses /usr/bin/fish; uncomment to choose another shell.
 -- opt.default_shell = "/bin/bash"
 
 -- Bars are retained UI Elements. Slices divide each row into tab/status and

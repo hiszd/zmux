@@ -1,4 +1,6 @@
-# Alacritty Terminal Migration Plan
+# Alacritty Terminal Migration Plan (historical)
+
+> Historical document. The migration to `alacritty_terminal` is complete; file paths and future work below describe the earlier repository layout. Current parsing and rendering code lives under `src/terminal_emulator/` and `src/ui/`.
 
 ## Goal
 

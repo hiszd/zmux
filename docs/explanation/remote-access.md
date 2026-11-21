@@ -1,5 +1,7 @@
 # Remote access (deferred)
 
+Return to the [documentation index](../README.md).
+
 The prototype intentionally supports local PTYs only. Remote access is documented here so it does not accidentally shape the local session model prematurely.
 
 A pane owns a backend boundary. The prototype implements a local PTY backend; a future remote backend could provide the same input, output, and resize behavior without changing terminal emulation or Ratatui rendering.

@@ -1,0 +1,37 @@
+# Configuration options
+
+Options are set on `opt` in `zmux/zmux.lua`. `opt.config_version = 1` must be the first executable statement. See the [configuration guide](../guides/configuration.md) for file locations and loading rules.
+
+| Option | Type | Effective default | Purpose |
+|---|---|---|---|
+| `config_version` | integer | required (`1`) | Selects the Lua configuration API version. |
+| `cursor_shape` | `"block"`, `"underline"`, `"bar"` | `"block"` | Cursor shape while the PTY is focused. |
+| `live_reload` | boolean | `false` | Watch the active config file and reload the Client config after edits. |
+| `default_shell` | string | `/usr/bin/fish` in the built-in config | Shell for newly created Sessions. With no explicit setting, zmux uses `$SHELL` (or `cmd.exe` on Windows, `/bin/sh` as a fallback). |
+| `prefix_key` | string | `"<C-Space>"` | Single key that starts a global binding sequence. |
+| `sequence_timeout_ms` | integer | `700` | Milliseconds to wait for the next sequence key; `0` disables automatic timeouts. |
+| `notify.durations.info` | integer | `3000` | Milliseconds an info notification stays visible. |
+| `notify.durations.success` | integer | info duration | Success notification duration. |
+| `notify.durations.warn` | integer | info duration | Warning notification duration. |
+| `notify.durations.err` | integer | info duration | Error notification duration. |
+| `ui.pty.border` | border preset | `"plain"` | Ratatui border around the PTY; `"none"` gives terminal cells the full panel area. |
+| `ui.pty.border_style` | style table or `cmd.style.ref(...)` | `cmd.style.ref("Pty.Border")` | PTY border style. |
+| `ui.which.maxcolumns` | integer | `7` | Maximum which-key columns. |
+| `ui.which.maxheight` | integer or percentage string | code fallback `"55%"`; built-in config sets `"60%"` | Which-key height, clamped to 60% of the terminal height. |
+
+Typed declarations for all options live in [`lua/zmux.lua`](../../lua/zmux.lua).
+
+## Environment variables
+
+| Variable | Purpose |
+|---|---|
+| `ZMUX_CONFIG` | Select an explicit config file instead of the platform default. |
+| `ZMUX_LOG` | Override the normal log file path. |
+| `ZMUX_TRACE` | When set, enable the detailed trace log. |
+| `ZMUX_TRACE_LOG` | Override the trace log path; defaults to `zmux-trace.log` beside the normal log. |
+
+Default normal log locations:
+
+- `$XDG_STATE_HOME/zmux/zmux.log` (or `~/.local/state/zmux/zmux.log`) on Linux and other Unix-like systems.
+- `~/Library/Logs/zmux/zmux.log` on macOS.
+- `%LOCALAPPDATA%/zmux/logs/zmux.log` on Windows.

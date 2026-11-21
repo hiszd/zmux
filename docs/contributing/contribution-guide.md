@@ -1,6 +1,7 @@
 # Codebase Modification & Contribution Guide
 
-Use this guide to find the code paths for common changes in zmux. Paths below are repository-relative.
+Use this guide to find the code paths for common changes in zmux. Paths below are repository-relative. Return to the [documentation index](../README.md).
+
 
 ## 1. Task-Based Change Recipes
 

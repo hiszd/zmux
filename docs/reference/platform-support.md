@@ -1,5 +1,7 @@
 # Platform Support for Process and Host Queries
 
+This document covers process and host queries only; it is not an overall platform support matrix. Return to the [documentation index](../README.md).
+
 zmux reads three pieces of operating-system state through the `SystemInfo` trait in `src/platform.rs`:
 
 | Query | Used for | Linux (implemented) |

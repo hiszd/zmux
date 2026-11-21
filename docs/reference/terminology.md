@@ -1,6 +1,6 @@
-# zmux Interface Model
+# Terminology
 
-This context describes the user-facing model for terminal tabs and configurable interface regions.
+This glossary defines the user-facing model for Sessions, Tabs, and configurable interface regions. It is the source of truth for domain language used across the docs. Return to the [documentation index](../README.md).
 
 ## Language
 

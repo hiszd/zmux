@@ -1,5 +1,7 @@
 # tmux Session Management: Primary-Source Notes
 
+> Historical research notes. The tmux findings remain useful; the zmux mapping originally written here was revised. The current contract is [terminology](../../reference/terminology.md) and [ADR 0004](../../adr/0004-named-sessions.md).
+
 Research date: 2026-10-12
 
 ## Summary
@@ -22,7 +24,7 @@ Sources: [tmux manual — DESCRIPTION](https://man.openbsd.org/tmux.1), [tmux ma
 - Starting tmux without a command creates a session with one window and attaches it to the current terminal.
 - `new-session` creates a session; it is attached by default and detached with `-d`. It can take a session name, initial window name, starting directory, environment entries, and an initial shell command.
 - Names are unique among live sessions on a tmux server. If no explicit name is given, tmux generates one. Session IDs are distinct from names and are unique for the lifetime of that server.
-- `new-session -A` means “attach if the named session already exists, otherwise create it.” `attach-session` requires an existing session.
+- `new-session -A` means “attach if the named session already exists, otherwise create it.” `attach-session` requires the session to exist.
 - Detaching a client does not destroy its session. Destroying a session detaches its clients and unlinks its windows; windows linked to another session can remain alive there.
 - By default, the server exits when there are no sessions (`exit-empty` is on). This is server lifetime behavior, not persistence across a server restart.
 
@@ -46,18 +48,8 @@ Sources: [tmux manual — target-session and CLIENTS AND SESSIONS](https://man.o
 
 Sources: [tmux manual — `window-size`](https://man.openbsd.org/tmux.1#window-size), [`aggressive-resize`](https://man.openbsd.org/tmux.1#aggressive-resize), [`attach-session` client flags](https://man.openbsd.org/tmux.1#attach-session).
 
-## Agreed zmux terminology and mapping
+## zmux mapping (current)
 
-zmux intentionally uses a different level of detail from tmux:
+zmux uses a coarser hierarchy than tmux: a Session contains Workspaces, a Workspace contains Tabs, and a Tab is exactly one PTY-backed terminal. Sessions are named rather than numbered; an unnamed Session derives its name from the launch directory. `zmux new NAME` attaches to an existing Session or creates it, matching the `new-session -A` behavior studied here.
 
-1. A **Session** is the named top-level collection and may contain one or more **Workspaces**.
-2. A **Workspace** contains Tabs and a working directory. Its optional explicit name defaults to the working directory's basename. The Workspace directory is the starting directory for new Tabs and changes only through Workspace UI; a Tab shell changing its own current directory does not change the Workspace directory. If a Workspace uses a derived name, changing its directory in the UI updates that name to the new basename.
-3. A **Tab** is exactly one PTY-backed terminal, rather than a tmux-style window that can contain several panes.
-4. A **Client** is a TUI attached to a Session. Multiple clients receive Rust-owned state updates from the server; active Workspace and Tab selections are shared Session state. Closing an active Tab selects the next Tab in order, or the previous one when the removed Tab was last. Closing an active Workspace applies the same rule to Workspaces.
-5. Sessions are automatically assigned sequential numbers rather than user-supplied names. Launching without a target creates a new Session; specifying an existing Session Number attaches to it. Session Numbers identify Sessions to users; internal Session IDs may remain separate runtime identities.
-6. Detach preserves the server and sessions. Destroying a session closes its tabs and selects another session for all attached clients, or closes clients if none remain. Stopping the server destroys every session. Sessions are ephemeral and do not survive server restart.
-7. Next-session selection uses creation order. Session groups and shared tabs are deferred.
-
-The session working-directory rule follows tmux's general precedent that a session working directory is used when creating new windows, while a running pane can have its own working directory. zmux applies that default at the Workspace level because Workspaces are its tab grouping. Workspace creation/editing will use a directory-selection dialog and an optional name field; creating a Workspace starts one Tab in the selected directory and activates it. The generic Fuzzy Picker remains only a reusable list-selection primitive that returns an item or cancellation through its completion callback.
-
-The adopted zmux client-sizing policy is recorded separately in [ADR 0002](../adr/0002-shared-pty-sizing.md): one shared PTY geometry per Session using the maximum attached-client rows and columns independently, with per-client viewport projection.
+The Workspace working-directory rule follows tmux's precedent that a session working directory is used when creating new windows: a Workspace directory supplies the starting directory for new Tabs, and a shell's `cd` does not change it. Shared PTY sizing is recorded in [ADR 0002](../../adr/0002-shared-pty-sizing.md); session groups and shared Tabs remain deferred. See [Sessions and Workspaces](../../guides/sessions.md) and [terminology](../../reference/terminology.md) for the current model.

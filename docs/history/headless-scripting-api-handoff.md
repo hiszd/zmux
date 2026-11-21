@@ -1,6 +1,6 @@
-# Headless Lua Scripting API — Implementation Handoff
+# Headless Lua Scripting API — Implementation Handoff (historical)
 
-> Historical design document. The implemented version-1 contract is [`docs/lua-api.md`](../lua-api.md); where this note uses older verbs or positional arguments, that reference wins.
+> Historical design document. It describes the original handoff, including qualified ids, positional arguments, and asynchronous `list` callbacks. The implemented version-1 contract is [docs/lua-api.md](../lua-api.md); where this note differs, that reference wins.
 
 ## Destination
 
