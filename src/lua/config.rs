@@ -225,6 +225,10 @@ pub enum RuntimeCommand {
     id: Option<u64>,
     name: String,
   },
+  SendTab {
+    id: u64,
+    text: String,
+  },
   ReloadConfig,
   PreAttachServer {
     request: HeadlessRequest,
@@ -2284,6 +2288,26 @@ fn load_config_with_source_path(
         commands.borrow_mut().push_back(RuntimeCommand::CloseTab {
           id: resolve_command_id(&options, &snapshot, "tab")?,
         });
+        Ok(())
+      })?,
+    )?;
+  }
+  {
+    let commands = Rc::clone(&commands);
+    let in_event_callback = Rc::clone(&in_event_callback);
+    let snapshot = Rc::clone(&snapshot);
+    tab.set(
+      "send",
+      lua.create_function(move |lua, values: Variadic<Value>| {
+        ensure_command_context(&in_event_callback)?;
+        let options = command_options(&lua, values.first())?;
+        let id = resolve_command_id(&options, &snapshot, "tab")?
+          .ok_or_else(|| mlua::Error::external("no active Tab to send text to"))?;
+        let text = option_string(&options, "text")?
+          .ok_or_else(|| mlua::Error::external("cmd.tab.send requires 'text'"))?;
+        commands
+          .borrow_mut()
+          .push_back(RuntimeCommand::SendTab { id, text });
         Ok(())
       })?,
     )?;

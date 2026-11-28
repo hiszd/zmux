@@ -2770,6 +2770,9 @@ fn execute_runtime_commands(
       RuntimeCommand::MoveTab { id, index } => {
         send_tracked_request(context, &mut effects, ClientRequest::MoveTab { id, index })?
       }
+      RuntimeCommand::SendTab { id, text } => {
+        send_tracked_request(context, &mut effects, ClientRequest::SendTab { id, text })?
+      }
       RuntimeCommand::RenameSession { id, name } => {
         send_tracked_request(context, &mut effects, ClientRequest::RenameSession { id, name })?
       }

@@ -486,6 +486,10 @@
 ---@field name? string New custom name; an empty string clears it.
 ---@field index? integer One-based index; an index held by another Tab swaps the two.
 
+---@class ZmuxTabSendOptions
+---@field id? string Tab id; defaults to the active Tab in TUI runtime and is required headlessly.
+---@field text string Raw text written to the Tab's PTY; each `\n` is sent as Enter. Calls that would push unwritten text past 255 characters across all Tabs are rejected.
+
 ---@class ZmuxTabUiApi
 ---@field edit fun() Open the default active Tab editor; replace this function to customize it.
 
@@ -495,6 +499,7 @@
 ---@field list fun(options?: ZmuxListOptions): ZmuxTabSummary[] Return Tabs in the selected Workspace.
 ---@field update fun(options: ZmuxTabUpdateOptions) Rename and/or move a Tab.
 ---@field remove fun(options?: ZmuxIdOptions) Remove a Tab; defaults to the active Tab in TUI runtime.
+---@field send fun(options: ZmuxTabSendOptions) Queue raw text for a Tab's PTY without blocking; returns after queueing, not after the program reads it.
 ---@field next fun() Request focus of the next Tab.
 ---@field previous fun() Request focus of the previous Tab.
 ---@field last fun() Request focus of the Tab focused before the current one in this Workspace.

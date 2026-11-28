@@ -92,6 +92,7 @@ cmd.tab.create({ workspace = "12", name = "build", callback = fn })
 cmd.tab.list({ workspace = "12" })    -- omit table for the active Workspace
 cmd.tab.update({ id = "22", name = "build", index = 2 })
 cmd.tab.remove({ id = "22" })         -- omit table/id for the active Tab
+cmd.tab.send({ id = "22", text = "cargo test\n" })  -- TUI: omit id for the active Tab
 cmd.tab.focus({ id = "22" })          -- or { index = 2 }
 cmd.tab.last()
 cmd.tab.next()
@@ -101,6 +102,8 @@ cmd.tab.ui.edit()
 ```
 
 `cmd.tab.update` replaces the former `rename` and `move`. An index held by another Tab swaps the two. `cmd.workspace.update` replaces the former directory rename and `setcwd`.
+
+`cmd.tab.send` writes raw text to a Tab's PTY, including background Tabs, without blocking the caller. Each `\n` is sent as Enter. Text is written in call order. The Server holds at most 255 characters of unwritten text across all Tabs; a call that would exceed that is rejected whole and nothing from it is queued. Success means the text was queued, not that the program read it. Sending to a Tab whose process has exited produces a warning and queues nothing. Keystrokes and queued text take the same PTY writer lock, so each waits for the other to finish. `cmd.tab.send` is available in TUI runtime and headless, not PreAttach.
 
 `next`, `previous`, and every `ui.*` function are **Lua defaults** in `lua/defaults.lua`. Configs may replace them.
 

@@ -11,7 +11,7 @@ use serde::{
 };
 
 /// Wire protocol version required by connected Clients.
-pub const PROTOCOL_VERSION: u16 = 15;
+pub const PROTOCOL_VERSION: u16 = 16;
 /// Maximum payload size accepted for one framed IPC message.
 pub const MAX_FRAME_BYTES: usize = 64 * 1024 * 1024;
 
@@ -197,6 +197,11 @@ pub enum HeadlessRequest {
     id: Option<String>,
     index: i64,
   },
+  /// Queues raw text for the Tab's PTY; `\n` is delivered as Enter.
+  TabSend {
+    id: Option<String>,
+    text: String,
+  },
   TabLast {
     workspace_id: Option<String>,
   },
@@ -352,6 +357,11 @@ pub enum ClientRequest {
   RenameSession {
     id: Option<u64>,
     name: String,
+  },
+  /// Queues raw text for a Tab's PTY; `\n` is delivered as Enter.
+  SendTab {
+    id: u64,
+    text: String,
   },
   /// Focus the previously focused Tab in the active Workspace.
   LastTab,

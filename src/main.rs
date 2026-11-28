@@ -424,7 +424,7 @@ fn parse_args(mut arguments: impl Iterator<Item = String>) -> Result<CliOptions,
         }
         match argument.as_str() {
           "--help" | "-h" => {
-            print_help();
+            print_run_help();
             std::process::exit(0);
           }
           "--path" => {
@@ -685,6 +685,126 @@ fn print_help() {
     "config init installs LuaLS definitions and libraries in the data directory, plus editor config and a sample config."
   );
   println!("config check validates the effective Lua config without starting the Server.");
+}
+
+const RUN_HELP: &str = r#"zmux run - run Lua against a Server without a TUI.
+
+Usage:
+  zmux run [--socket NAME] [--path DIRECTORY] SCRIPT.lua [SCRIPT_ARGS...]
+  zmux run [--socket NAME] [--path DIRECTORY] --string SOURCE [SCRIPT_ARGS...]
+
+Options before the script source:
+  --socket NAME       Server instance to use. Default: default.
+  --path DIRECTORY    Launch directory for Sessions/Workspaces created by the script.
+  --string SOURCE     Run inline Lua instead of reading a file.
+  -h, --help          Show this help.
+
+A Server is started if one is not already running. No TUI is started and
+zmux.lua is not loaded. The script runs in a clean Lua environment; use the
+globals below and print from Lua for script output.
+
+Arguments after the source are passed to the script, even when they look like
+options:
+
+  zmux run setup.lua project main
+  -- args[1] == "project", args[2] == "main"
+
+SCRIPT.lua is resolved from the process working directory, not from --path.
+--path is the launch directory used when the script creates a Session or a
+Workspace.
+
+Globals:
+  args          1-based table of strings after the source
+  cmd           Server-owned commands listed below
+  g             state table; global is an alias for g
+  g.mode        always "headless"
+  g.last_error  nil until a Lua or Server command error occurs
+
+g.session, g.active_workspace, and g.active_tab start as nil. There is no
+implicit active target. Commands that need a target must receive an explicit
+stable decimal-string id from list or from a create callback.
+
+Unavailable in run scripts: opt, launch, cmd.key, cmd.event, UI constructors,
+config hooks, and TUI-only verbs such as cmd.session.last.
+
+Command grammar:
+  - Each command takes one Lua options table; list commands take their parent
+    id in that table, except cmd.session.list(), which takes none.
+  - session/workspace keys are parent ids, never names.
+  - create commands may take callback = function(id) ... end. The callback runs
+    after the Server accepts the command.
+  - Commands are synchronous Server requests. list returns a plain 1-based
+    table directly; other verbs return no value unless they have a callback.
+
+List results:
+  cmd.session.list()          { id, name, workspace_count, tab_count }
+  cmd.workspace.list{...}     { id, name, working_directory, selected }
+  cmd.tab.list{...}           { id, name?, process?, directory?, exit_code?, selected }
+
+Commands:
+  Session
+    cmd.session.list()
+    cmd.session.create{ name = "review", workspace_name = "main", callback = fn }
+    cmd.session.update{ id = "7", name = "renamed" }
+    cmd.session.remove{ id = "7" }
+    cmd.session.focus{ id = "7" } or cmd.session.focus{ name = "review" }
+
+  Workspace
+    cmd.workspace.list{ session = "7" }
+    cmd.workspace.create{ session = "7", name = "docs",
+                          working_directory = "/work/docs", callback = fn }
+    cmd.workspace.update{ id = "12", name = "notes", working_directory = "/work/notes" }
+    cmd.workspace.remove{ id = "12" }
+    cmd.workspace.focus{ id = "12" }
+    cmd.workspace.last{ session = "7" }
+
+  Tab
+    cmd.tab.list{ workspace = "12" }
+    cmd.tab.create{ workspace = "12", name = "build", callback = fn }
+    cmd.tab.update{ id = "22", name = "build", index = 2 }
+    cmd.tab.remove{ id = "22" }
+    cmd.tab.focus{ id = "22" } or cmd.tab.focus{ index = 2, workspace = "12" }
+    cmd.tab.last{ workspace = "12" }
+    cmd.tab.send{ id = "22", text = "cargo test\n" }
+
+  Server
+    cmd.server.stop()
+
+Names cannot contain ":". Omitted optional update fields stay unchanged;
+name = "" clears a custom name. cmd.session.update requires both id and name.
+
+Example:
+  -- setup.lua
+  local session_id
+
+  cmd.session.create({
+      name = "review",
+      workspace_name = "main",
+      callback = function(id) session_id = id end,
+  })
+
+  local workspace_id
+  cmd.workspace.create({
+      session = session_id,
+      name = "docs",
+      working_directory = "/work/docs",
+      callback = function(id) workspace_id = id end,
+  })
+  cmd.tab.create({ workspace = workspace_id, name = "build" })
+
+  for _, workspace in ipairs(cmd.workspace.list({ session = session_id })) do
+      print(workspace.id, workspace.name, workspace.working_directory)
+  end
+
+Inline example:
+  zmux run --string 'local s = cmd.session.list(); print(#s)'
+
+A failed Lua script or Server command prints "zmux run: <error>" to stderr and
+exits nonzero. See docs/guides/headless-scripting.md for the full guide.
+"#;
+
+fn print_run_help() {
+  print!("{}", RUN_HELP);
 }
 
 /// Prints the warning for a last-focus request that changed nothing; the command still succeeds.

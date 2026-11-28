@@ -199,6 +199,9 @@ fn run_request(
     .borrow_mut()
     .execute(request)
     .map_err(mlua::Error::external)?;
+  if let HeadlessResult::Warning(message) = &result {
+    println!("{message}");
+  }
   if let Some(callback) = callback {
     match result {
       HeadlessResult::Created(id) => callback.call::<()>(id)?,
@@ -507,6 +510,16 @@ fn register_commands(
       })?,
     )?;
   }
+  add_command(lua, tab, "send", executor, |lua, values, _| {
+    let options = options(lua, values)?;
+    Ok((
+      HeadlessRequest::TabSend {
+        id: Some(required_string(&options, "id")?),
+        text: required_string(&options, "text")?,
+      },
+      None,
+    ))
+  })?;
   add_command(lua, tab, "remove", executor, |lua, values, _| {
     let options = options(lua, values)?;
     Ok((

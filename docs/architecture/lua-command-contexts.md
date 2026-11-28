@@ -29,6 +29,12 @@ The grammar stays identical: one options table, `id` for the primary target, `se
 
 Targeted TUI commands required new optional id fields in `ClientRequest`; `PROTOCOL_VERSION` was incremented with the version-1 API reset. `CONFIG_API_VERSION` is independent of `PROTOCOL_VERSION`.
 
+## Tab text delivery
+
+`cmd.tab.send` arrives as `HeadlessRequest::TabSend` or `ClientRequest::SendTab` and calls `Pane::queue_text`. That reserves characters from the Server-wide `PendingText` budget (`MAX_PENDING_TEXT_CHARS`, 255) and sends the text to a per-Pane `zmux-pty-text` thread, started on first use. The thread writes through the same `Mutex`-guarded PTY writer used by keystrokes and emulator replies, holding the lock for each queued text so the two cannot interleave. Each write releases the characters it accepted. The text path closes on process exit (`poll_exit`), Pane drop, or write failure; queued text is then released unwritten.
+
+A text write blocked by a stalled PTY holds the writer lock. Keystrokes and emulator replies take that lock on the Server thread, so they stall the Server loop until the write completes, as a blocked keystroke already could.
+
 ## Granular events
 
 `diff_session_state` in `src/client/event_loop.rs` emits `WorkspaceRenamed` and `WorkspaceDirectoryChanged` by comparing old/new workspace snapshots, alongside the existing `SessionRenamed`, `TabRenamed`, and `TabIndexChanged` events. Event scope masks in `src/lua/config.rs` allow Session/Workspace scoping for the Workspace field events.

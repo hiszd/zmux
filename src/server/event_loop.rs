@@ -70,7 +70,10 @@ use zmux::{
 
 use crate::{
   events::AppEvent,
-  pane::Pane,
+  pane::{
+    Pane,
+    PendingText,
+  },
   trace::Trace,
 };
 
@@ -325,6 +328,8 @@ struct ServerState {
   /// Shared counter for Session, Workspace, and Tab identifiers.
   next_runtime_id: u64,
   pty_events: Sender<AppEvent>,
+  /// Text accepted for Tab PTYs but not yet written, shared by every Session.
+  pending_text: PendingText,
   trace: Trace,
   should_stop: bool,
   has_received_client: bool,
@@ -338,6 +343,7 @@ impl ServerState {
       headless: HashMap::new(),
       next_runtime_id: runtime_id_base(),
       pty_events,
+      pending_text: PendingText::default(),
       trace,
       should_stop: false,
       has_received_client: false,
@@ -682,6 +688,7 @@ impl ServerState {
       ClientRequest::RenameTab { .. } => "rename-tab",
       ClientRequest::MoveTab { .. } => "move-tab",
       ClientRequest::RenameSession { .. } => "rename-session",
+      ClientRequest::SendTab { .. } => "send-tab",
       ClientRequest::LastTab => "last-tab",
       ClientRequest::LastWorkspace => "last-workspace",
       ClientRequest::SwitchLastSession { .. } => "switch-last-session",
@@ -813,6 +820,7 @@ impl ServerState {
         }
         None => self.close_active_workspace(&session_name),
       },
+      ClientRequest::SendTab { id, text } => self.send_tab_request(client_id, id, &text),
       ClientRequest::LastTab => self.last_tab_request(client_id, &session_name),
       ClientRequest::LastWorkspace => self.last_workspace_request(client_id, &session_name),
       ClientRequest::SwitchLastSession { session_id } => {
@@ -2033,6 +2041,95 @@ mod tests {
         break;
       }
     }
+  }
+
+  fn read_request_reply(
+    client: &mut interprocess::local_socket::prelude::LocalSocketStream,
+    request_id: u64,
+  ) -> Result<(), String> {
+    loop {
+      match read_frame::<_, ServerMessage>(client).expect("read request reply") {
+        ServerMessage::Reply { id, result } if id == request_id => return result,
+        _ => {}
+      }
+    }
+  }
+
+  #[test]
+  fn send_tab_text_reaches_the_tab_pty_and_maps_newline_to_enter() {
+    let endpoint = Endpoint::try_new(Some(&format!("send-text-test-{}", std::process::id())))
+      .expect("test endpoint");
+    let server_endpoint = endpoint.clone();
+    let server = thread::spawn(move || run(server_endpoint).expect("server loop"));
+    let (mut client, state, _) = connect_test_client(&endpoint, None, Viewport {
+      rows: 24,
+      columns: 80,
+    });
+    let tab_id = state.workspaces[0].tabs[0].id;
+
+    write_frame(&mut client, &ClientMessage::Request {
+      id: 1,
+      request: ClientRequest::SendTab {
+        id: tab_id,
+        text: "printf '__ZMUX_%s__\\n' SEND\n".to_owned(),
+      },
+    })
+    .expect("send Tab text through the Server");
+    assert_eq!(read_request_reply(&mut client, 1), Ok(()));
+    read_until_terminal_output(&mut client, tab_id, "__ZMUX_SEND__");
+
+    write_frame(&mut client, &ClientMessage::Request {
+      id: 2,
+      request: ClientRequest::StopServer,
+    })
+    .expect("stop Server");
+    assert_server_stopping(&mut client);
+    drop(client);
+    server.join().expect("Server stops cleanly");
+  }
+
+  #[test]
+  fn send_tab_text_rejects_overlong_text_and_unknown_tabs() {
+    let endpoint = Endpoint::try_new(Some(&format!("send-limit-test-{}", std::process::id())))
+      .expect("test endpoint");
+    let server_endpoint = endpoint.clone();
+    let server = thread::spawn(move || run(server_endpoint).expect("server loop"));
+    let (mut client, state, _) = connect_test_client(&endpoint, None, Viewport {
+      rows: 24,
+      columns: 80,
+    });
+    let tab_id = state.workspaces[0].tabs[0].id;
+
+    write_frame(&mut client, &ClientMessage::Request {
+      id: 1,
+      request: ClientRequest::SendTab {
+        id: tab_id,
+        text: "a".repeat(256),
+      },
+    })
+    .expect("send overlong text");
+    let overlong = read_request_reply(&mut client, 1);
+    assert!(matches!(overlong, Err(ref error) if error.contains("exceeds 255 characters")));
+
+    write_frame(&mut client, &ClientMessage::Request {
+      id: 2,
+      request: ClientRequest::SendTab {
+        id: u64::MAX,
+        text: "a".to_owned(),
+      },
+    })
+    .expect("send text to unknown Tab");
+    let unknown = read_request_reply(&mut client, 2);
+    assert!(matches!(unknown, Err(ref error) if error.contains("does not exist")));
+
+    write_frame(&mut client, &ClientMessage::Request {
+      id: 3,
+      request: ClientRequest::StopServer,
+    })
+    .expect("stop Server");
+    assert_server_stopping(&mut client);
+    drop(client);
+    server.join().expect("Server stops cleanly");
   }
 
   #[test]
@@ -3384,6 +3481,7 @@ impl ServerState {
       HeadlessRequest::TabLast { workspace_id } => self.headless_tab_last(workspace_id),
       HeadlessRequest::TabRemove { id } => self.headless_tab_remove(id),
       HeadlessRequest::TabMove { id, index } => self.headless_tab_move(id, index),
+      HeadlessRequest::TabSend { id, text } => self.headless_tab_send(id, text),
     })();
     sender.send(ServerMessage::HeadlessReply {
       id: request_id,
@@ -3807,6 +3905,41 @@ impl ServerState {
       self.broadcast_state(&session_id)?;
     }
     Ok(HeadlessResult::Accepted)
+  }
+
+  /// Queues text for a Tab's PTY. Returns a warning instead of queueing when the Tab's process has exited.
+  fn send_text_to_tab(&mut self, id: u64, text: &str) -> Result<Option<String>, String> {
+    let (session_id, _, tab_id) = self
+      .tab_location(id)
+      .ok_or_else(|| format!("Tab {id} does not exist"))?;
+    let pending = self.pending_text.clone();
+    let tab = self
+      .session_mut(&session_id)
+      .and_then(|session| session.tabs.get_mut(&tab_id))
+      .ok_or_else(|| format!("Tab {id} does not exist"))?;
+    if tab.exit_code.is_some() {
+      return Ok(Some("The Tab's process has exited; text was not sent".to_owned()));
+    }
+    tab.pane.queue_text(text, &pending)?;
+    Ok(None)
+  }
+
+  fn send_tab_request(&mut self, client_id: u64, id: u64, text: &str) -> Result<(), String> {
+    let warning = self.send_text_to_tab(id, text)?;
+    self.send_warning(client_id, warning)
+  }
+
+  pub(super) fn headless_tab_send(
+    &mut self,
+    id: Option<String>,
+    text: String,
+  ) -> Result<HeadlessResult, String> {
+    let id = Self::parse_runtime_target(id, "Tab")?;
+    Ok(
+      self
+        .send_text_to_tab(id, &text)?
+        .map_or(HeadlessResult::Accepted, HeadlessResult::Warning),
+    )
   }
 
   pub(super) fn headless_tab_remove(
