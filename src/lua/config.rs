@@ -4550,6 +4550,167 @@ mod tests {
   }
 
   #[test]
+  fn path_pickers_toggle_hidden_entries_with_ctrl_h_and_reset_on_reopen() {
+    use crossterm::event::{
+      KeyCode,
+      KeyModifiers,
+    };
+
+    let directory = std::env::temp_dir().join(format!(
+      "zmux-config-path-toggle-test-{}-{}",
+      std::process::id(),
+      std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .expect("system clock after epoch")
+        .as_nanos(),
+    ));
+    let hidden_directory = directory.join(".hidden-directory");
+    let visible_directory = directory.join("visible-directory");
+    let hidden_file = directory.join(".hidden-file");
+    let plain_file = directory.join("helper.txt");
+    std::fs::create_dir_all(&hidden_directory).expect("create hidden picker directory");
+    std::fs::create_dir_all(&visible_directory).expect("create visible picker directory");
+    std::fs::write(&hidden_file, "hidden").expect("create hidden picker file");
+    std::fs::write(&plain_file, "plain").expect("create plain picker file");
+    let source = format!(
+      r#"
+        selected_hidden_dir = nil
+        selected_hidden_file = nil
+        selected_after_reset = nil
+        selected_plain_h = nil
+        cmd.key.bind("phd", function()
+          cmd.ui.pick.dir([=[{}]=], function(path) selected_hidden_dir = path end)
+        end)
+        cmd.key.bind("phf", function()
+          cmd.ui.pick.file([=[{}]=], function(path) selected_hidden_file = path end)
+        end)
+        cmd.key.bind("prs", function()
+          cmd.ui.pick.dir([=[{}]=], function(path) selected_after_reset = path end)
+        end)
+        cmd.key.bind("pph", function()
+          cmd.ui.pick.file([=[{}]=], function(path) selected_plain_h = path end)
+        end)
+      "#,
+      directory.display(),
+      directory.display(),
+      directory.display(),
+      directory.display(),
+    );
+    let config = load_config(&source).expect("hidden picker bindings");
+    let open = |config: &AppConfig, sequence: &str| {
+      let binding = config
+        .keymap
+        .binding_for(&parse_key_notation(sequence).expect("picker key"))
+        .expect("picker binding");
+      config
+        .lua
+        .invoke_key_callback(&binding)
+        .expect("open picker");
+    };
+    let type_text = |config: &AppConfig, value: &str| {
+      for character in value.chars() {
+        invoke_focused_key(config, KeyCode::Char(character), KeyModifiers::NONE);
+      }
+    };
+
+    open(&config, "phd");
+    type_text(&config, "hidden-directory");
+    invoke_focused_key(&config, KeyCode::Enter, KeyModifiers::NONE);
+    assert!(
+      config
+        .lua
+        .lua
+        .globals()
+        .get::<Option<String>>("selected_hidden_dir")
+        .expect("hidden directory selection")
+        .is_none(),
+      "hidden directories must not be selectable before the toggle"
+    );
+    invoke_focused_key(&config, KeyCode::Char('h'), KeyModifiers::CONTROL);
+    invoke_focused_key(&config, KeyCode::Enter, KeyModifiers::NONE);
+    invoke_focused_key(&config, KeyCode::Enter, KeyModifiers::NONE);
+    assert_eq!(
+      config
+        .lua
+        .lua
+        .globals()
+        .get::<String>("selected_hidden_dir")
+        .expect("selected hidden directory"),
+      hidden_directory.to_string_lossy(),
+      "toggled hidden directory should be navigable and selectable"
+    );
+
+    open(&config, "prs");
+    type_text(&config, "hidden-directory");
+    invoke_focused_key(&config, KeyCode::Enter, KeyModifiers::NONE);
+    assert!(
+      config
+        .lua
+        .lua
+        .globals()
+        .get::<Option<String>>("selected_after_reset")
+        .expect("selection after reopen")
+        .is_none(),
+      "hidden mode must reset when a new picker opens"
+    );
+    invoke_focused_key(&config, KeyCode::Char('h'), KeyModifiers::CONTROL);
+    invoke_focused_key(&config, KeyCode::Enter, KeyModifiers::NONE);
+    invoke_focused_key(&config, KeyCode::Enter, KeyModifiers::NONE);
+    assert_eq!(
+      config
+        .lua
+        .lua
+        .globals()
+        .get::<String>("selected_after_reset")
+        .expect("selection after toggling again"),
+      hidden_directory.to_string_lossy(),
+      "hidden mode should be available again after a fresh toggle"
+    );
+
+    open(&config, "phf");
+    type_text(&config, ".hidden-file");
+    invoke_focused_key(&config, KeyCode::Enter, KeyModifiers::NONE);
+    assert!(
+      config
+        .lua
+        .lua
+        .globals()
+        .get::<Option<String>>("selected_hidden_file")
+        .expect("hidden file selection")
+        .is_none(),
+      "hidden files must not be selectable before the toggle"
+    );
+    invoke_focused_key(&config, KeyCode::Char('h'), KeyModifiers::CONTROL);
+    invoke_focused_key(&config, KeyCode::Enter, KeyModifiers::NONE);
+    assert_eq!(
+      config
+        .lua
+        .lua
+        .globals()
+        .get::<String>("selected_hidden_file")
+        .expect("selected hidden file"),
+      hidden_file.to_string_lossy(),
+      "toggled hidden file should be selectable in the file picker"
+    );
+
+    open(&config, "pph");
+    type_text(&config, "helper");
+    invoke_focused_key(&config, KeyCode::Enter, KeyModifiers::NONE);
+    assert_eq!(
+      config
+        .lua
+        .lua
+        .globals()
+        .get::<String>("selected_plain_h")
+        .expect("selection with plain h in query"),
+      plain_file.to_string_lossy(),
+      "plain h must remain available for fuzzy queries"
+    );
+
+    std::fs::remove_dir_all(directory).expect("remove hidden picker directory");
+  }
+
+  #[test]
   fn fs_read_dir_requires_an_absolute_path_and_returns_sorted_entries() {
     let directory = std::env::temp_dir().join(format!(
       "zmux-config-read-dir-test-{}-{}",

@@ -162,6 +162,10 @@ Only fields that actually changed emit events. A swap emits one `TabIndexChanged
 
 `cmd.ui.input(options, callback)` opens a single-line text Modal. `options` accepts `title`, `prompt`, `value`, `placeholder`, and `keys`. `keys` uses the same entry shape as Modal `keys`; those entries are appended after the built-in `<CR>`, `<Esc>`, and `<BS>` bindings. Entries with `desc` appear in the Modal's bottom legend; entries without one stay active but are hidden. A later entry with the same normalized key overrides the earlier binding, emits a warning, and keeps the earlier legend position. Enter calls back with the text, including an empty string; Escape calls back with `nil` unless overridden.
 
+### Path pickers
+
+`cmd.ui.pick.file(start_path, callback, options?)` and `cmd.ui.pick.dir(start_path, callback, options?)` navigate from an absolute directory and call back with the selected path or `nil` on Escape. Press `<C-h>` to toggle hidden entries: the directory picker shows hidden directories, while the file picker shows hidden files and directories. `options.show_hidden` sets the initial state for that invocation only; hidden mode is off again the next time a path picker opens. The fuzzy query is preserved across toggles.
+
 ## Headless and PreAttach
 
 The same grammar applies with explicit targets:

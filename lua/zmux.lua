@@ -336,10 +336,13 @@
 ---@field apply_theme fun(name: string) Atomically apply a registered theme; groups it omits remain unchanged.
 ---@field themes fun(): string[] Return registered theme names in sorted order.
 
+---@class ZmuxPickPathOptions
+---@field show_hidden? boolean Start with hidden entries visible; defaults to false and resets for every picker invocation.
+
 ---@class ZmuxUiPickApi
 ---@field item fun(items: ZmuxPickerItem[], callback: fun(item: any|nil)) Open a generic fuzzy picker and call back with the chosen item or nil on Escape.
----@field file fun(start_path: string, callback: fun(path: string|nil)) Open a file picker from an absolute directory and call back with the selected path or nil on Escape.
----@field dir fun(start_path: string, callback: fun(path: string|nil)) Open a directory picker from an absolute directory and call back with the selected path or nil on Escape.
+---@field file fun(start_path: string, callback: fun(path: string|nil), options?: ZmuxPickPathOptions) Open a file picker from an absolute directory and call back with the selected path or nil on Escape; `<C-h>` toggles hidden entries.
+---@field dir fun(start_path: string, callback: fun(path: string|nil), options?: ZmuxPickPathOptions) Open a directory picker from an absolute directory and call back with the selected path or nil on Escape; `<C-h>` toggles hidden entries.
 
 ---@class ZmuxUiApi Constructors are available during config loading and mutation-safe callbacks.
 ---@field pick ZmuxUiPickApi Built-in item, file, and directory picker functions; each can be replaced independently.

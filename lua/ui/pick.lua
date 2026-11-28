@@ -59,7 +59,7 @@ local function matching_indices(entries, query)
 	return indices
 end
 
-local function update_picker(entries, selected, first_visible, query, row_nodes, query_text, footer, empty_text)
+local function update_picker(entries, selected, first_visible, query, row_nodes, query_text, footer, empty_text, footer_extra)
 	local visible = matching_indices(entries, query)
 	if #visible == 0 then
 		selected = 0
@@ -90,7 +90,12 @@ local function update_picker(entries, selected, first_visible, query, row_nodes,
 		row_nodes[1].set("text", empty_text)
 		row_nodes[1].set("style", style.ref("Modal.Item"))
 	end
-	footer.set("text", string.format("%d/%d  Up/Down: move  Enter: select  Esc: cancel", #visible, #entries))
+	footer.set("text", string.format(
+		"%d/%d  Up/Down: move  Enter: select  Esc: cancel%s",
+		#visible,
+		#entries,
+		footer_extra or ""
+	))
 	return visible, selected, first_visible
 end
 
@@ -192,7 +197,7 @@ function pick.item(items, callback, opts)
 	picker_element.show()
 end
 
-local function path_entries(kind, directory)
+local function path_entries(kind, directory, show_hidden)
 	local entries = {}
 	if kind == "dir" then
 		entries[#entries + 1] = {
@@ -211,7 +216,10 @@ local function path_entries(kind, directory)
 		}
 	end
 
-	local children = cmd.fs.read_dir(directory, { dirs_only = kind == "dir" })
+	local children = cmd.fs.read_dir(directory, {
+		dirs_only = kind == "dir",
+		show_hidden = show_hidden,
+	})
 	table.sort(children, function(left, right)
 		local left_lower = left.name:lower()
 		local right_lower = right.name:lower()
@@ -238,12 +246,17 @@ local function path_entries(kind, directory)
 	return entries
 end
 
-local function show_path_picker(kind, start_path, callback)
+-- Command keys must not consume printable characters used by the fuzzy query.
+local HIDDEN_KEY = "<C-h>"
+
+local function show_path_picker(kind, start_path, callback, opts)
 	assert(type(start_path) == "string", "picker start path must be a string")
 	assert(type(callback) == "function", "picker callback must be a function")
 
+	opts = opts or {}
+	local show_hidden = opts.show_hidden == true
 	local directory = start_path
-	local ok, entries = pcall(path_entries, kind, directory)
+	local ok, entries = pcall(path_entries, kind, directory, show_hidden)
 	if not ok then
 		ui.notify(tostring(entries), { level = "err" })
 		return
@@ -287,12 +300,13 @@ local function show_path_picker(kind, start_path, callback)
 			row_nodes,
 			query_text,
 			footer,
-			"No matching entries"
+			"No matching entries",
+			string.format("  %s: hidden %s", HIDDEN_KEY, show_hidden and "on" or "off")
 		)
 	end
 
 	local function navigate(path)
-		local loaded, next_entries = pcall(path_entries, kind, path)
+		local loaded, next_entries = pcall(path_entries, kind, path, show_hidden)
 		if not loaded then
 			ui.notify(tostring(next_entries), { level = "err" })
 			return
@@ -300,6 +314,20 @@ local function show_path_picker(kind, start_path, callback)
 		directory = path
 		entries = next_entries
 		query = ""
+		selected = 1
+		first_visible = 1
+		update()
+	end
+
+	local function toggle_hidden()
+		show_hidden = not show_hidden
+		local loaded, next_entries = pcall(path_entries, kind, directory, show_hidden)
+		if not loaded then
+			show_hidden = not show_hidden
+			ui.notify(tostring(next_entries), { level = "err" })
+			return
+		end
+		entries = next_entries
 		selected = 1
 		first_visible = 1
 		update()
@@ -321,6 +349,8 @@ local function show_path_picker(kind, start_path, callback)
 				elseif entry and entry.navigate then
 					navigate(entry.path)
 				end
+			elseif key.key == HIDDEN_KEY then
+				toggle_hidden()
 			elseif key.key == "<Up>" then
 				if #visible > 0 then
 					selected = ((selected - 2) % #visible) + 1
@@ -350,12 +380,12 @@ local function show_path_picker(kind, start_path, callback)
 	picker_element.show()
 end
 
-function pick.file(start_path, callback)
-	show_path_picker("file", start_path, callback)
+function pick.file(start_path, callback, opts)
+	show_path_picker("file", start_path, callback, opts)
 end
 
-function pick.dir(start_path, callback)
-	show_path_picker("dir", start_path, callback)
+function pick.dir(start_path, callback, opts)
+	show_path_picker("dir", start_path, callback, opts)
 end
 
 return pick
