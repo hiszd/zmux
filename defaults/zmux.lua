@@ -93,6 +93,12 @@ local function update_tabs()
 		if not node then
 			node = ui.text({ text = "" })
 			tab_nodes[tab.id] = node
+			local tab_id = tab.id
+			node.set("on_mouse", function(_, event)
+				if event.kind == "press" and event.button == "left" then
+					cmd.tab.focus({ id = tab_id })
+				end
+			end)
 		end
 		table.insert(tab_items, node)
 		active_tabs[tab.id] = true

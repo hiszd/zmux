@@ -271,6 +271,14 @@ pub(crate) struct UiElement {
   remove_on_expire: bool,
 }
 
+/// A UI element or node under the pointer, with its on-screen rectangle.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct UiHit {
+  /// Element or node identifier; both share one id space.
+  pub id: u64,
+  pub area: Rect,
+}
+
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub(crate) struct IntrinsicSize {
   pub width: u16,
@@ -1680,6 +1688,62 @@ impl UiTree {
         }
       }
       self.render_node(content_id, area, style, styles, buffer, false);
+    }
+  }
+
+  /// Returns the deepest UI node under a pointer cell, or its element when no
+  /// node covers the cell. Elements are searched topmost first, matching draw
+  /// order. Rectangles come from the most recent layout pass.
+  pub(crate) fn hit_test(&self, column: u16, row: u16) -> Option<UiHit> {
+    let contains = |rect: Rect| {
+      column >= rect.x
+        && column < rect.x.saturating_add(rect.width)
+        && row >= rect.y
+        && row < rect.y.saturating_add(rect.height)
+    };
+    for element in self.elements.iter().rev() {
+      if !element.visible {
+        continue;
+      }
+      let Some(element_area) = self.element_rects.get(&element.id).copied() else {
+        continue;
+      };
+      if element_area.is_empty() || !contains(element_area) {
+        continue;
+      }
+      let mut hit = UiHit {
+        id: element.id,
+        area: element_area,
+      };
+      let mut next = Some(element.content_id);
+      while let Some(id) = next.take() {
+        let Some(area) = self.node_rects.get(&id).copied() else {
+          break;
+        };
+        if !contains(area) {
+          break;
+        }
+        hit = UiHit { id, area };
+        next = self.child_node_ids(id).into_iter().find(|child| {
+          self
+            .node_rects
+            .get(child)
+            .is_some_and(|rect| contains(*rect))
+        });
+      }
+      return Some(hit);
+    }
+    None
+  }
+
+  fn child_node_ids(&self, id: u64) -> Vec<u64> {
+    match self.nodes.get(&id).map(|node| &node.kind) {
+      Some(UiNodeKind::Layout { children, .. }) => {
+        children.iter().map(|child| child.node_id).collect()
+      }
+      Some(UiNodeKind::Slices { items, .. }) => items.iter().map(|item| item.node_id).collect(),
+      Some(UiNodeKind::Align { child_id, .. }) => vec![*child_id],
+      Some(UiNodeKind::Text { .. }) | None => Vec::new(),
     }
   }
 

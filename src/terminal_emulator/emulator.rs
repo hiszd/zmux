@@ -46,6 +46,51 @@ impl EventListener for EventProxy {
 
 type ClipboardFormatter = Arc<dyn Fn(&str) -> String + Sync + Send + 'static>;
 
+/// The kind of pointer activity a PTY application must have requested.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum MouseActivity {
+  /// Button presses, releases, and wheel notches (`?1000h` and above).
+  Button,
+  /// Motion while a button is held (`?1002h` and above).
+  Drag,
+  /// Motion with no button held (`?1003h`).
+  Motion,
+}
+
+/// A linear text selection in pane-local, 0-based `(row, column)` cells.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct TerminalSelection {
+  pub anchor: (u16, u16),
+  pub focus: (u16, u16),
+}
+
+impl TerminalSelection {
+  /// Returns the selection endpoints in reading order, both inclusive.
+  pub fn ordered(&self) -> ((u16, u16), (u16, u16)) {
+    if self.anchor <= self.focus {
+      (self.anchor, self.focus)
+    } else {
+      (self.focus, self.anchor)
+    }
+  }
+
+  pub fn contains(&self, row: u16, column: u16) -> bool {
+    let (start, end) = self.ordered();
+    (row, column) >= start && (row, column) <= end
+  }
+}
+
+/// One mouse report, using 0-based pane-local cell coordinates.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct MouseReport {
+  pub activity: MouseActivity,
+  /// Button code with modifier and motion bits already applied.
+  pub code: u8,
+  pub release: bool,
+  pub column: u16,
+  pub row: u16,
+}
+
 #[derive(Default)]
 pub struct EmulatorEvents {
   pub title: Option<String>,
@@ -132,6 +177,20 @@ impl TerminalEmulator {
 
   pub fn snapshot_replay(&self) -> Vec<u8> {
     let mut bytes = b"\x1b[2J\x1b[H".to_vec();
+    // Re-enable mouse modes so a newly attached client forwards pointer events
+    // exactly as the application requested.
+    let mode = self.term.mode();
+    let mouse_modes = [
+      (alacritty_terminal::term::TermMode::MOUSE_REPORT_CLICK, "\x1b[?1000h"),
+      (alacritty_terminal::term::TermMode::MOUSE_DRAG, "\x1b[?1002h"),
+      (alacritty_terminal::term::TermMode::MOUSE_MOTION, "\x1b[?1003h"),
+      (alacritty_terminal::term::TermMode::SGR_MOUSE, "\x1b[?1006h"),
+    ];
+    for (flag, sequence) in mouse_modes {
+      if mode.contains(flag) {
+        bytes.extend_from_slice(sequence.as_bytes());
+      }
+    }
     for row in 0..self.term.screen_lines() {
       for column in 0..self.term.columns() {
         let cell = &self.term.grid()[alacritty_terminal::index::Line(row as i32)]
@@ -160,6 +219,64 @@ impl TerminalEmulator {
       .contains(alacritty_terminal::term::TermMode::SHOW_CURSOR)
   }
 
+  /// Encodes a mouse report in SGR form when the application enabled mouse
+  /// reporting for this activity. Returns `None` when the mode is off.
+  pub fn encode_mouse(&self, report: MouseReport) -> Option<Vec<u8>> {
+    let mode = self.term.mode();
+    let enabled = match report.activity {
+      MouseActivity::Button => mode.intersects(
+        alacritty_terminal::term::TermMode::MOUSE_REPORT_CLICK
+          | alacritty_terminal::term::TermMode::MOUSE_DRAG
+          | alacritty_terminal::term::TermMode::MOUSE_MOTION,
+      ),
+      MouseActivity::Drag => mode.intersects(
+        alacritty_terminal::term::TermMode::MOUSE_DRAG
+          | alacritty_terminal::term::TermMode::MOUSE_MOTION,
+      ),
+      MouseActivity::Motion => mode.contains(alacritty_terminal::term::TermMode::MOUSE_MOTION),
+    };
+    if !enabled {
+      return None;
+    }
+    let final_byte = if report.release { 'm' } else { 'M' };
+    let column = u32::from(report.column).saturating_add(1);
+    let row = u32::from(report.row).saturating_add(1);
+    Some(format!("\x1b[<{};{column};{row}{final_byte}", report.code).into_bytes())
+  }
+
+  /// Returns the text under a selection, one line per screen row.
+  pub fn selected_text(&self, selection: TerminalSelection) -> String {
+    let (start, end) = selection.ordered();
+    let columns = self.term.columns();
+    let last_row = (end.0 as usize).min(self.term.screen_lines().saturating_sub(1));
+    let mut lines = Vec::new();
+    for row in start.0 as usize..=last_row {
+      let first = if row == start.0 as usize {
+        start.1 as usize
+      } else {
+        0
+      };
+      let last = if row == end.0 as usize {
+        end.1 as usize
+      } else {
+        columns
+      };
+      let mut line = String::new();
+      for column in first..columns.min(last.saturating_add(1)) {
+        let cell = &self.term.grid()[alacritty_terminal::index::Line(row as i32)]
+          [alacritty_terminal::index::Column(column)];
+        if !cell
+          .flags
+          .contains(alacritty_terminal::term::cell::Flags::WIDE_CHAR_SPACER)
+        {
+          line.push(cell.c);
+        }
+      }
+      lines.push(line.trim_end().to_owned());
+    }
+    lines.join("\n")
+  }
+
   pub fn encode_paste(&self, text: &str) -> Vec<u8> {
     if self
       .term
@@ -179,7 +296,12 @@ impl TerminalEmulator {
 
 #[cfg(test)]
 mod tests {
-  use super::TerminalEmulator;
+  use super::{
+    MouseActivity,
+    MouseReport,
+    TerminalEmulator,
+    TerminalSelection,
+  };
 
   // Developer approved: do not remove.
   #[test]
@@ -250,6 +372,77 @@ mod tests {
       .process(b"\x1b[?2004l", &mut Vec::new())
       .expect("disable bracketed paste mode");
     assert_eq!(terminal.encode_paste("hello"), b"hello");
+  }
+
+  #[test]
+  fn mouse_reports_are_encoded_only_for_the_activity_the_application_requested() {
+    let report = |activity| MouseReport {
+      activity,
+      code: 64,
+      release: false,
+      column: 4,
+      row: 2,
+    };
+    let mut terminal = TerminalEmulator::new(24, 80);
+    assert_eq!(terminal.encode_mouse(report(MouseActivity::Button)), None);
+
+    terminal
+      .process(b"\x1b[?1000h\x1b[?1006h", &mut Vec::new())
+      .expect("enable button reporting");
+    assert_eq!(
+      terminal.encode_mouse(report(MouseActivity::Button)),
+      Some(b"\x1b[<64;5;3M".to_vec())
+    );
+    assert_eq!(terminal.encode_mouse(report(MouseActivity::Drag)), None);
+    assert_eq!(terminal.encode_mouse(report(MouseActivity::Motion)), None);
+
+    terminal
+      .process(b"\x1b[?1003h", &mut Vec::new())
+      .expect("enable motion reporting");
+    assert!(terminal.encode_mouse(report(MouseActivity::Drag)).is_some());
+    assert!(
+      terminal
+        .encode_mouse(report(MouseActivity::Motion))
+        .is_some()
+    );
+  }
+
+  #[test]
+  fn selected_text_spans_rows_in_either_direction() {
+    let mut terminal = TerminalEmulator::new(4, 12);
+    terminal
+      .process(b"hello world\r\nsecond", &mut Vec::new())
+      .expect("write two rows");
+    let forward = TerminalSelection {
+      anchor: (0, 6),
+      focus: (1, 5),
+    };
+    let backward = TerminalSelection {
+      anchor: (1, 5),
+      focus: (0, 6),
+    };
+    assert_eq!(terminal.selected_text(forward), "world\nsecond");
+    assert_eq!(terminal.selected_text(backward), "world\nsecond");
+  }
+
+  #[test]
+  fn snapshot_replay_restores_mouse_modes_for_new_clients() {
+    let report = MouseReport {
+      activity: MouseActivity::Button,
+      code: 0,
+      release: false,
+      column: 0,
+      row: 0,
+    };
+    let mut source = TerminalEmulator::new(4, 12);
+    source
+      .process(b"\x1b[?1000h\x1b[?1006h", &mut Vec::new())
+      .expect("enable mouse reporting");
+    let mut replica = TerminalEmulator::new(4, 12);
+    replica
+      .process(&source.snapshot_replay(), &mut Vec::new())
+      .expect("replay snapshot");
+    assert_eq!(replica.encode_mouse(report), Some(b"\x1b[<0;1;1M".to_vec()));
   }
 
   #[test]

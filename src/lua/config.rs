@@ -72,6 +72,7 @@ use crate::{
     UiElementProperty,
     UiElementType,
     UiElementValue,
+    UiHit,
     UiKeyLegendEntry,
     UiLifecycleState,
     UiSize,
@@ -591,6 +592,24 @@ impl CreatedCallbacks {
   fn take(&self, token: u64) -> Option<Function> { self.pending.borrow_mut().remove(&token) }
 }
 
+/// Mouse event passed to an element or node `on_mouse` callback.
+///
+/// `row` and `column` are 0-based and relative to the hit element's area.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct UiMouseEvent {
+  /// One of `press`, `release`, `drag`, `move`, or `scroll`.
+  pub kind: &'static str,
+  /// `left`, `middle`, or `right` for button events.
+  pub button: Option<&'static str>,
+  /// `up`, `down`, `left`, or `right` for scroll events.
+  pub direction: Option<&'static str>,
+  pub shift: bool,
+  pub alt: bool,
+  pub ctrl: bool,
+  pub row: u16,
+  pub column: u16,
+}
+
 pub struct LuaConfig {
   lua: Lua,
   options: Table,
@@ -953,6 +972,37 @@ impl LuaConfig {
     text: &str,
   ) -> LuaResult<Vec<RuntimeCommand>> {
     self.invoke_callback(callback, (handle, text))
+  }
+
+  /// Runs the `on_mouse` callback stored on an element or node handle.
+  pub fn invoke_ui_mouse_callback(
+    &self,
+    id: u64,
+    event: UiMouseEvent,
+  ) -> LuaResult<Vec<RuntimeCommand>> {
+    let Some(handle) = self.ui_handles.get::<Option<Table>>(id)? else {
+      return Ok(Vec::new());
+    };
+    let Some(callback) = handle.get::<Option<Function>>("__zmux_ui_on_mouse")? else {
+      return Ok(Vec::new());
+    };
+    let modifiers = self.lua.create_table()?;
+    modifiers.set("shift", event.shift)?;
+    modifiers.set("alt", event.alt)?;
+    modifiers.set("ctrl", event.ctrl)?;
+    let value = self.lua.create_table()?;
+    value.set("kind", event.kind)?;
+    value.set("button", event.button)?;
+    value.set("direction", event.direction)?;
+    value.set("modifiers", modifiers)?;
+    value.set("row", event.row)?;
+    value.set("column", event.column)?;
+    self.invoke_callback(&callback, (handle, value))
+  }
+
+  /// Returns the topmost UI element or node under a cell, from the last layout.
+  pub fn ui_hit_test(&self, column: u16, row: u16) -> Option<UiHit> {
+    self.ui_tree.borrow().hit_test(column, row)
   }
 
   pub fn request_config_reload(&self) { self.reload_requested.set(true); }
@@ -3189,6 +3239,37 @@ fn create_node_destroy(lua: &Lua, context: &UiApiContext, id: u64) -> LuaResult<
   })
 }
 
+/// Lets `set("on_mouse", callback)` store the callback on a node handle.
+///
+/// Also makes the node reachable by id so hit-testing can find its handle.
+fn install_node_mouse_callback(
+  lua: &Lua,
+  context: &UiApiContext,
+  id: u64,
+  handle: &Table,
+) -> LuaResult<()> {
+  context.handles.set(id, handle.clone())?;
+  let set: Function = handle.get("set")?;
+  let handles = context.handles.clone();
+  let wrapped = lua.create_function(move |_, (property, value): (String, Value)| {
+    if property != "on_mouse" {
+      return set.call::<()>((property, value));
+    }
+    let callback = match value {
+      Value::Nil => None,
+      Value::Function(callback) => Some(callback),
+      _ => return Err(mlua::Error::external("UI callback must be a function or nil")),
+    };
+    let handle = handles
+      .get::<Option<Table>>(id)?
+      .ok_or_else(|| mlua::Error::external("UI node handle is no longer reachable"))?;
+    handle.set("__zmux_ui_on_mouse", callback)?;
+    Ok(())
+  })?;
+  handle.set("set", wrapped)?;
+  Ok(())
+}
+
 /// Adds `destroy` to a node's handle and registers its `events` subscriptions.
 fn register_ui_node_events(
   lua: &Lua,
@@ -3198,6 +3279,7 @@ fn register_ui_node_events(
   set: &Function,
   events: Value,
 ) -> LuaResult<()> {
+  install_node_mouse_callback(lua, context, id, handle)?;
   let destroy = create_node_destroy(lua, context, id)?;
   handle.set("destroy", destroy.clone())?;
   let registrations = parse_ui_node_events(events, &context.snapshot.borrow())?;
@@ -3561,6 +3643,7 @@ fn create_ui_element_handle(lua: &Lua, context: &UiApiContext, options: Table) -
   let on_blur = options.get::<Option<Function>>("on_blur")?;
   let on_show = options.get::<Option<Function>>("on_show")?;
   let on_hide = options.get::<Option<Function>>("on_hide")?;
+  let on_mouse = options.get::<Option<Function>>("on_mouse")?;
   let is_non_focusable =
     matches!(element_type, UiElementType::Toast { .. } | UiElementType::Bar { .. });
   if is_non_focusable && (!keys.bindings.is_empty() || on_key.is_some() || on_paste.is_some()) {
@@ -3595,6 +3678,7 @@ fn create_ui_element_handle(lua: &Lua, context: &UiApiContext, options: Table) -
   handle.set("__zmux_ui_on_blur", on_blur)?;
   handle.set("__zmux_ui_on_show", on_show)?;
   handle.set("__zmux_ui_on_hide", on_hide)?;
+  handle.set("__zmux_ui_on_mouse", on_mouse)?;
   context.handles.set(element_id, handle.clone())?;
   track_ui_handle(
     lua,
@@ -3650,7 +3734,7 @@ fn make_ui_element_handle(
       }
       if matches!(
         property.as_str(),
-        "on_key" | "on_paste" | "on_focus" | "on_blur" | "on_show" | "on_hide"
+        "on_key" | "on_paste" | "on_focus" | "on_blur" | "on_show" | "on_hide" | "on_mouse"
       ) {
         if is_non_focusable && matches!(property.as_str(), "on_key" | "on_paste") {
           return Err(mlua::Error::external(
@@ -3674,6 +3758,7 @@ fn make_ui_element_handle(
           "on_blur" => "__zmux_ui_on_blur",
           "on_show" => "__zmux_ui_on_show",
           "on_hide" => "__zmux_ui_on_hide",
+          "on_mouse" => "__zmux_ui_on_mouse",
           _ => unreachable!(),
         };
         let handle = handles
@@ -8594,6 +8679,87 @@ mod tests {
       .collect::<String>();
     assert!(rendered.contains("Replacement"));
     assert_eq!(buffer[(0, 0)].style().bg, Some(Color::Red));
+  }
+
+  #[test]
+  fn node_on_mouse_receives_the_topmost_hit_and_queues_its_commands() {
+    use ratatui::{
+      buffer::Buffer,
+      layout::Rect,
+    };
+
+    let config = load_config(
+      r#"
+        local ui = cmd.ui
+        local first = ui.text({ text = "A" })
+        local second = ui.text({ text = "B" })
+        first.set("on_mouse", function(_, event)
+          if event.kind == "press" and event.button == "left" then
+            cmd.tab.focus({ index = 2 })
+          end
+        end)
+        cmd.ui.create({
+          type = "bar",
+          position = "top",
+          content = ui.slices({
+            slices = 2,
+            items = {
+              { index = 1, width = 1, content = first },
+              { index = 2, width = 1, content = second },
+            },
+          }),
+          visible = true,
+        })
+      "#,
+    )
+    .expect("node mouse configuration");
+    let area = Rect::new(0, 0, 2, 1);
+    let mut buffer = Buffer::empty(area);
+    config
+      .lua
+      .render_ui_bars(area, Rect::new(0, 1, 2, 0), &mut buffer);
+
+    let press = UiMouseEvent {
+      kind: "press",
+      button: Some("left"),
+      direction: None,
+      shift: false,
+      alt: false,
+      ctrl: false,
+      row: 0,
+      column: 0,
+    };
+    let first = config.lua.ui_hit_test(0, 0).expect("first node is hit");
+    assert_eq!(
+      config
+        .lua
+        .invoke_ui_mouse_callback(first.id, press)
+        .expect("press callback"),
+      vec![RuntimeCommand::SelectTab(2)]
+    );
+    let motion = UiMouseEvent {
+      kind: "move",
+      button: None,
+      ..press
+    };
+    assert!(
+      config
+        .lua
+        .invoke_ui_mouse_callback(first.id, motion)
+        .expect("motion callback")
+        .is_empty()
+    );
+
+    let second = config.lua.ui_hit_test(1, 0).expect("second node is hit");
+    assert_ne!(second.id, first.id);
+    assert!(
+      config
+        .lua
+        .invoke_ui_mouse_callback(second.id, press)
+        .expect("node without a callback")
+        .is_empty()
+    );
+    assert_eq!(config.lua.ui_hit_test(5, 5), None);
   }
 
   #[test]

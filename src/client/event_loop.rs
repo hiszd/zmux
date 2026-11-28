@@ -71,11 +71,16 @@ use crossterm::{
   event::{
     self,
     DisableBracketedPaste,
+    DisableMouseCapture,
     EnableBracketedPaste,
+    EnableMouseCapture,
     Event,
     KeyCode,
     KeyEventKind,
     KeyboardEnhancementFlags,
+    MouseButton,
+    MouseEvent,
+    MouseEventKind,
     PopKeyboardEnhancementFlags,
     PushKeyboardEnhancementFlags,
   },
@@ -137,7 +142,12 @@ use crate::{
     RuntimeCommand,
     TabSnapshot,
   },
-  terminal_emulator::TerminalEmulator,
+  terminal_emulator::{
+    MouseActivity,
+    MouseReport,
+    TerminalEmulator,
+    TerminalSelection,
+  },
   trace::Trace,
   ui,
 };
@@ -595,6 +605,7 @@ impl TerminalModeGuard {
       stdout,
       EnterAlternateScreen,
       EnableBracketedPaste,
+      EnableMouseCapture,
       cursor_shape.terminal_style(),
       PushKeyboardEnhancementFlags(
         KeyboardEnhancementFlags::DISAMBIGUATE_ESCAPE_CODES
@@ -616,6 +627,7 @@ impl Drop for TerminalModeGuard {
       stdout,
       PopKeyboardEnhancementFlags,
       DisableBracketedPaste,
+      DisableMouseCapture,
       SetCursorStyle::DefaultUserShape,
       LeaveAlternateScreen,
       Show
@@ -738,6 +750,10 @@ struct ClientSession {
   key_warning: Option<(String, Instant)>,
   which_key_scroll: usize,
   which_key_options: crate::lua::WhichKeyOptions,
+  /// Client-side text selection in the active tab's pane, if one exists.
+  selection: Option<TerminalSelection>,
+  /// Pane-local cell where the current button press started.
+  pointer_anchor: Option<(u16, u16)>,
   pending_shutdown: Option<(KeyCode, Vec<RuntimeCommand>)>,
   /// Session focused before the current one, by stable identifier; may be stale.
   previous_session_id: Option<u64>,
@@ -761,6 +777,8 @@ impl ClientSession {
       last_error: None,
       key_warning: None,
       which_key_scroll: 0,
+      selection: None,
+      pointer_anchor: None,
       which_key_options: crate::lua::WhichKeyOptions::default(),
       pending_shutdown: None,
       previous_session_id: None,
@@ -798,6 +816,15 @@ impl ClientSession {
 
   /// Updates server state and applies any terminal snapshots included with it.
   fn set_snapshot(&mut self, snapshot: SessionSnapshot, terminals: Vec<TerminalSnapshot>) {
+    let next_active_tab = snapshot
+      .workspaces
+      .iter()
+      .find(|workspace| workspace.id == snapshot.active_workspace_id)
+      .map(|workspace| workspace.active_tab_id);
+    if next_active_tab != self.active_tab().map(|tab| tab.id) {
+      self.selection = None;
+      self.pointer_anchor = None;
+    }
     let live_tabs: HashSet<_> = snapshot
       .workspaces
       .iter()
@@ -1303,6 +1330,7 @@ fn run_event_loop(
         cursor_visible: config.lua.focused_ui().is_none()
           && active_terminal.emulator.cursor_visible(),
         leader_mode: dispatcher.is_leader(),
+        selection: session.selection,
         which_key: WhichKeyPopup {
           prefix: dispatcher.sequence().to_vec(),
           completions: if key_warning.is_some() {
@@ -1754,6 +1782,9 @@ fn handle_server_message(message: ServerMessage, session: &mut ClientSession) ->
     }
     ServerMessage::TerminalOutput { tab_id, bytes } => {
       let active = session.active_tab().is_some_and(|tab| tab.id == tab_id);
+      if active {
+        session.selection = None;
+      }
       let inputs = session.process_output(tab_id, &bytes);
       Effects {
         redraw: active,
@@ -2181,6 +2212,234 @@ fn execute_pending_ui_lifecycle_callbacks(
 /// Modals take precedence. Outside global leader mode, a focused UI Element's
 /// direct binding gets first chance; unmatched keys fall through to the global
 /// dispatcher, but are never forwarded to the PTY while UI focus is held.
+/// Routes one mouse event: the which-key popup, then the topmost UI element or
+/// node under the pointer, then selection or PTY input for the focused tab.
+fn handle_mouse_event(
+  mouse: MouseEvent,
+  context: &mut ClientContext<'_>,
+) -> Result<Effects, Box<dyn std::error::Error>> {
+  let outer = Rect::new(0, 0, context.outer_size.0, context.outer_size.1);
+  let is_press = matches!(mouse.kind, MouseEventKind::Down(_));
+  if context.dispatcher.is_leader() {
+    let popup = WhichKeyPopup {
+      prefix: context.dispatcher.sequence().to_vec(),
+      completions: context.dispatcher.completions(),
+      scroll_offset: context.session.which_key_scroll,
+      options: context.session.which_key_options,
+    };
+    let inside = popup
+      .layout(outer)
+      .is_some_and(|layout| rect_contains(layout.outer, mouse.column, mouse.row));
+    if is_press && !inside {
+      context.dispatcher.cancel_leader();
+      return Ok(Effects {
+        redraw: true,
+        events: vec![UiEvent {
+          name: "LeaderModeChanged".to_owned(),
+          active: Some(false),
+          ..UiEvent::default()
+        }],
+        ..Effects::default()
+      });
+    }
+    return Ok(Effects::default());
+  }
+
+  let mut redraw = false;
+  if is_press && context.session.selection.take().is_some() {
+    redraw = true;
+  }
+  if let Some(hit) = context.lua.ui_hit_test(mouse.column, mouse.row) {
+    context.session.pointer_anchor = None;
+    let event = ui_mouse_event(mouse, hit.area);
+    return match context.lua.invoke_ui_mouse_callback(hit.id, event) {
+      Ok(commands) => execute_runtime_commands(commands, context),
+      Err(error) => Ok(report_recoverable_error(context, "UI mouse callback", &error)),
+    };
+  }
+  if context.lua.focused_ui_captures_input() {
+    context.session.pointer_anchor = None;
+    return Ok(Effects::default());
+  }
+
+  let options = traced_lua(context.trace, "lua.sync_options mouse", context.lua.sync_options())?;
+  let pane = ui::layout(outer, &options).pane;
+  let report = pty_mouse_report(mouse, pane);
+  match mouse.kind {
+    MouseEventKind::Down(_) => {
+      context.session.pointer_anchor = report.map(|_| clamped_pane_cell(mouse, pane));
+      if let Some(report) = report {
+        forward_mouse_report(context, report)?;
+      }
+    }
+    MouseEventKind::Drag(_) => {
+      let forwarded = match report {
+        Some(report) => forward_mouse_report(context, report)?,
+        None => false,
+      };
+      if !forwarded && let Some(anchor) = context.session.pointer_anchor {
+        context.session.selection = Some(TerminalSelection {
+          anchor,
+          focus: clamped_pane_cell(mouse, pane),
+        });
+        redraw = true;
+      }
+    }
+    MouseEventKind::Up(_) => {
+      if let Some(report) = report {
+        forward_mouse_report(context, report)?;
+      }
+      context.session.pointer_anchor = None;
+      if let Some(selection) = context.session.selection
+        && let Some(terminal) = context.session.active_terminal()
+      {
+        let text = terminal.emulator.selected_text(selection);
+        if !text.is_empty()
+          && let Err(error) = SystemClipboard.write(&text)
+        {
+          return Ok(report_recoverable_error(context, "selection copy", &error));
+        }
+      }
+    }
+    _ => {
+      if let Some(report) = report {
+        forward_mouse_report(context, report)?;
+      }
+    }
+  }
+  Ok(Effects {
+    redraw,
+    ..Effects::default()
+  })
+}
+
+/// Sends a PTY mouse report if the focused tab's application requested it.
+///
+/// Returns whether the report was sent.
+fn forward_mouse_report(
+  context: &mut ClientContext<'_>,
+  report: MouseReport,
+) -> Result<bool, Box<dyn std::error::Error>> {
+  let bytes = context
+    .session
+    .active_terminal()
+    .and_then(|terminal| terminal.emulator.encode_mouse(report));
+  let Some(bytes) = bytes else {
+    return Ok(false);
+  };
+  send_request(context.sender, context.next_request_id, ClientRequest::Input(bytes))?;
+  Ok(true)
+}
+
+/// Returns the pane-local `(row, column)` for a pointer position, clamped into the pane.
+fn clamped_pane_cell(mouse: MouseEvent, pane: Rect) -> (u16, u16) {
+  let row = mouse.row.clamp(
+    pane.y,
+    pane
+      .y
+      .saturating_add(pane.height.saturating_sub(1))
+      .max(pane.y),
+  );
+  let column = mouse.column.clamp(
+    pane.x,
+    pane
+      .x
+      .saturating_add(pane.width.saturating_sub(1))
+      .max(pane.x),
+  );
+  (row - pane.y, column - pane.x)
+}
+
+fn rect_contains(rect: Rect, column: u16, row: u16) -> bool {
+  column >= rect.x
+    && column < rect.x.saturating_add(rect.width)
+    && row >= rect.y
+    && row < rect.y.saturating_add(rect.height)
+}
+
+/// Builds the Lua payload for an element or node `on_mouse` callback.
+fn ui_mouse_event(mouse: MouseEvent, area: Rect) -> lua::UiMouseEvent {
+  let (kind, button, direction) = match mouse.kind {
+    MouseEventKind::Down(button) => ("press", Some(button_name(button)), None),
+    MouseEventKind::Up(button) => ("release", Some(button_name(button)), None),
+    MouseEventKind::Drag(button) => ("drag", Some(button_name(button)), None),
+    MouseEventKind::Moved => ("move", None, None),
+    MouseEventKind::ScrollUp => ("scroll", None, Some("up")),
+    MouseEventKind::ScrollDown => ("scroll", None, Some("down")),
+    MouseEventKind::ScrollLeft => ("scroll", None, Some("left")),
+    MouseEventKind::ScrollRight => ("scroll", None, Some("right")),
+  };
+  let modifiers = mouse.modifiers;
+  lua::UiMouseEvent {
+    kind,
+    button,
+    direction,
+    shift: modifiers.contains(crossterm::event::KeyModifiers::SHIFT),
+    alt: modifiers.contains(crossterm::event::KeyModifiers::ALT),
+    ctrl: modifiers.contains(crossterm::event::KeyModifiers::CONTROL),
+    row: mouse.row.saturating_sub(area.y),
+    column: mouse.column.saturating_sub(area.x),
+  }
+}
+
+fn button_name(button: MouseButton) -> &'static str {
+  match button {
+    MouseButton::Left => "left",
+    MouseButton::Middle => "middle",
+    MouseButton::Right => "right",
+  }
+}
+
+/// Converts a crossterm mouse event into a PTY report for the tab content `pane`.
+///
+/// Returns `None` when the pointer is outside the pane. Coordinates are
+/// pane-local and 0-based; the emulator adds the 1-based SGR offset.
+fn pty_mouse_report(event: MouseEvent, pane: Rect) -> Option<MouseReport> {
+  let inside = event.column >= pane.x
+    && event.column < pane.x.saturating_add(pane.width)
+    && event.row >= pane.y
+    && event.row < pane.y.saturating_add(pane.height);
+  if !inside {
+    return None;
+  }
+  let shift = event
+    .modifiers
+    .contains(crossterm::event::KeyModifiers::SHIFT);
+  let alt = event
+    .modifiers
+    .contains(crossterm::event::KeyModifiers::ALT);
+  let ctrl = event
+    .modifiers
+    .contains(crossterm::event::KeyModifiers::CONTROL);
+  let modifier_bits =
+    if shift { 4 } else { 0 } | if alt { 8 } else { 0 } | if ctrl { 16 } else { 0 };
+  let (activity, base_code, release) = match event.kind {
+    MouseEventKind::Down(button) => (MouseActivity::Button, button_code(button), false),
+    MouseEventKind::Up(button) => (MouseActivity::Button, button_code(button), true),
+    MouseEventKind::Drag(button) => (MouseActivity::Drag, button_code(button) + 32, false),
+    MouseEventKind::Moved => (MouseActivity::Motion, 3 + 32, false),
+    MouseEventKind::ScrollUp => (MouseActivity::Button, 64, false),
+    MouseEventKind::ScrollDown => (MouseActivity::Button, 65, false),
+    MouseEventKind::ScrollLeft => (MouseActivity::Button, 66, false),
+    MouseEventKind::ScrollRight => (MouseActivity::Button, 67, false),
+  };
+  Some(MouseReport {
+    activity,
+    code: base_code | modifier_bits,
+    release,
+    column: event.column - pane.x,
+    row: event.row - pane.y,
+  })
+}
+
+fn button_code(button: MouseButton) -> u8 {
+  match button {
+    MouseButton::Left => 0,
+    MouseButton::Middle => 1,
+    MouseButton::Right => 2,
+  }
+}
+
 fn handle_input(
   event: Event,
   context: &mut ClientContext<'_>,
@@ -2427,6 +2686,7 @@ fn handle_input(
       send_request(context.sender, context.next_request_id, ClientRequest::Input(bytes))?;
       Ok(Effects::default())
     }
+    Event::Mouse(mouse) => handle_mouse_event(mouse, context),
     Event::Resize(width, height) => {
       *context.outer_size = (width, height);
       let options =
@@ -4117,6 +4377,118 @@ mod tests {
     )
     .expect("stop test Server");
     server.join().expect("Server stops cleanly");
+  }
+
+  #[test]
+  fn wheel_is_forwarded_to_pty_only_when_the_app_enabled_mouse_reporting() {
+    use crossterm::event::{
+      Event,
+      KeyModifiers,
+      MouseButton,
+      MouseEvent,
+      MouseEventKind,
+    };
+    use ratatui::layout::Rect;
+
+    let config = lua::load_config("").expect("default config");
+    let viewport = Viewport {
+      rows: 24,
+      columns: 80,
+    };
+    let snapshot = SessionSnapshot {
+      id: 1,
+      number: "1".to_owned(),
+      workspaces: vec![WorkspaceSnapshot {
+        id: 1,
+        name: "main".to_owned(),
+        explicit_name: None,
+        working_directory: std::path::PathBuf::from("."),
+        tabs: vec![TabSnapshot {
+          id: 1,
+          name: "1".to_owned(),
+          index: 1,
+          process: Some("shell".to_owned()),
+          directory: None,
+          exit_code: None,
+        }],
+        active_tab_id: 1,
+        previous_tab_id: None,
+      }],
+      active_workspace_id: 1,
+      previous_workspace_id: None,
+    };
+    let terminal = TerminalSnapshot {
+      tab_id: 1,
+      rows: 24,
+      columns: 80,
+      // Enable button reporting with SGR encoding, as a full-screen app would.
+      bytes: b"\x1b[?1000h\x1b[?1006h".to_vec(),
+      exit_code: None,
+    };
+    let mut session = ClientSession::new(snapshot, vec![terminal], viewport);
+    let mut outer_size = (80, 24);
+    let mut viewport = viewport;
+    let mut dispatcher =
+      KeyDispatcher::new(config.prefix_key, config.sequence_timeout, config.keymap.clone());
+    let (sender, receiver) = std::sync::mpsc::channel();
+    let mut next_request_id = 1;
+    let trace = crate::trace::Trace::from_environment();
+    let mut context = ClientContext {
+      session: &mut session,
+      outer_size: &mut outer_size,
+      viewport: &mut viewport,
+      dispatcher: &mut dispatcher,
+      sender: &sender,
+      next_request_id: &mut next_request_id,
+      lua: &config.lua,
+      trace: &trace,
+    };
+    config
+      .lua
+      .sync_state(&context.session.snapshot_for_lua(false, 80, 24))
+      .expect("sync initial state");
+
+    let options = config.lua.sync_options().expect("ui options");
+    let pane = crate::ui::layout(Rect::new(0, 0, 80, 24), &options).pane;
+    let wheel_up = |column: u16, row: u16| {
+      Event::Mouse(MouseEvent {
+        kind: MouseEventKind::ScrollUp,
+        column,
+        row,
+        modifiers: KeyModifiers::NONE,
+      })
+    };
+
+    handle_input(wheel_up(pane.x + 4, pane.y + 2), &mut context).expect("forward wheel");
+    assert!(matches!(
+      receiver.try_recv(),
+      Ok(ClientMessage::Request {
+        request: ClientRequest::Input(bytes),
+        ..
+      }) if bytes == b"\x1b[<64;5;3M"
+    ));
+
+    handle_input(
+      Event::Mouse(MouseEvent {
+        kind: MouseEventKind::Down(MouseButton::Left),
+        column: pane.x + 4,
+        row: pane.y + 2,
+        modifiers: KeyModifiers::NONE,
+      }),
+      &mut context,
+    )
+    .expect("forward press");
+    assert!(matches!(
+      receiver.try_recv(),
+      Ok(ClientMessage::Request {
+        request: ClientRequest::Input(bytes),
+        ..
+      }) if bytes == b"\x1b[<0;5;3M"
+    ));
+
+    handle_input(wheel_up(pane.x + pane.width, pane.y), &mut context)
+      .expect("ignore pointer outside the pane");
+    assert!(receiver.try_recv().is_err());
   }
 
   #[test]

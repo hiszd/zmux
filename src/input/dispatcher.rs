@@ -222,6 +222,9 @@ impl KeyDispatcher {
 
   fn finish_binding(&mut self) { self.cancel(); }
 
+  /// Leaves leader mode and discards any partial key sequence.
+  pub fn cancel_leader(&mut self) { self.cancel(); }
+
   fn cancel(&mut self) {
     self.sequence.clear();
     self.pending_callback = None;

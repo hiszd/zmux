@@ -72,6 +72,7 @@ use crate::{
     LuaConfig,
     UiOptions,
   },
+  terminal_emulator::TerminalSelection,
   trace::Trace,
   ui::{
     StyleRegistry,
@@ -139,6 +140,8 @@ pub struct UiRender<'a> {
   pub screen: &'a Grid<Cell>,
   /// Whether the terminal cursor is visible.
   pub cursor_visible: bool,
+  /// Client-side text selection to highlight inside the PTY pane.
+  pub selection: Option<TerminalSelection>,
   /// Whether the leader key mode indicator is active.
   pub leader_mode: bool,
   /// Which-key popup shown while leader input is active.
@@ -189,6 +192,22 @@ fn cursor_state(
   let visible =
     cursor_visible && point.line.0 >= 0 && point.line.0 < height as i32 && column < width;
   Some((visible, row, column))
+}
+
+/// Reverses the cells covered by a text selection inside the pane.
+fn highlight_selection(
+  buffer: &mut ratatui::buffer::Buffer,
+  area: Rect,
+  selection: TerminalSelection,
+) {
+  for row in 0..area.height {
+    for column in 0..area.width {
+      if selection.contains(row, column) {
+        buffer[(area.x + column, area.y + row)]
+          .set_style(Style::default().add_modifier(Modifier::REVERSED));
+      }
+    }
+  }
 }
 
 /// Renders every cell in the current Alacritty grid into the PTY pane.
@@ -350,6 +369,9 @@ pub fn draw(frame: &mut Frame<'_>, view: &UiRender<'_>) -> mlua::Result<()> {
       )
       .render(layout.pty, buffer);
     render_screen(buffer, layout.pane, screen, default_background);
+    if let Some(selection) = view.selection {
+      highlight_selection(buffer, layout.pane, selection);
+    }
     view.lua.render_ui_elements(layout.panel, buffer);
   }
   let buffer_duration = buffer_started.elapsed();

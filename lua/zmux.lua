@@ -146,7 +146,7 @@
 ---@alias ZmuxToastPosition "top_right"|"top_center"|"bottom_right"|"bottom_center"
 ---@alias ZmuxBarPosition "top"|"bottom"
 ---@alias ZmuxHorizontalAlignment "left"|"center"|"right"
----@alias ZmuxUiElementProperty "side"|"width"|"height"|"x"|"y"|"position"|"duration"|"title"|"border"|"border_style"|"style"|"visible"|"content"|"keys"|"on_key"|"on_paste"|"on_focus"|"on_blur"|"on_show"|"on_hide"
+---@alias ZmuxUiElementProperty "side"|"width"|"height"|"x"|"y"|"position"|"duration"|"title"|"border"|"border_style"|"style"|"visible"|"content"|"keys"|"on_key"|"on_paste"|"on_mouse"|"on_focus"|"on_blur"|"on_show"|"on_hide"
 ---@alias ZmuxStyleSource ZmuxStyle|ZmuxStyleGroupReference
 ---@alias ZmuxUiElementLifecycleCallback fun(element: ZmuxUiElementHandle) Called after the Element's state changes.
 ---@alias ZmuxUiElementPropertyValue ZmuxDrawerSide|ZmuxElementSize|integer|string|boolean|ZmuxDrawerBorder|ZmuxStyleSource|ZmuxUiNodeHandle|ZmuxUiKeyBinding[]|fun(element: ZmuxUiElementHandle, key: ZmuxUiKey)|fun(element: ZmuxUiElementHandle, text: string)|ZmuxUiElementLifecycleCallback
