@@ -594,7 +594,7 @@ impl CreatedCallbacks {
 
 /// Mouse event passed to an element or node `on_mouse` callback.
 ///
-/// `row` and `column` are 0-based and relative to the hit element's area.
+/// `row` and `column` are 0-based and relative to the receiving node or element.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct UiMouseEvent {
   /// One of `press`, `release`, `drag`, `move`, or `scroll`.
@@ -8693,8 +8693,9 @@ mod tests {
         local ui = cmd.ui
         local first = ui.text({ text = "A" })
         local second = ui.text({ text = "B" })
-        first.set("on_mouse", function(_, event)
+        first.set("on_mouse", function(node, event)
           if event.kind == "press" and event.button == "left" then
+            node.set("text", "P")
             cmd.tab.focus({ index = 2 })
           end
         end)
@@ -8735,7 +8736,7 @@ mod tests {
         .lua
         .invoke_ui_mouse_callback(first.id, press)
         .expect("press callback"),
-      vec![RuntimeCommand::SelectTab(2)]
+      vec![RuntimeCommand::Redraw, RuntimeCommand::SelectTab(2)]
     );
     let motion = UiMouseEvent {
       kind: "move",

@@ -149,7 +149,8 @@
 ---@alias ZmuxUiElementProperty "side"|"width"|"height"|"x"|"y"|"position"|"duration"|"title"|"border"|"border_style"|"style"|"visible"|"content"|"keys"|"on_key"|"on_paste"|"on_mouse"|"on_focus"|"on_blur"|"on_show"|"on_hide"
 ---@alias ZmuxStyleSource ZmuxStyle|ZmuxStyleGroupReference
 ---@alias ZmuxUiElementLifecycleCallback fun(element: ZmuxUiElementHandle) Called after the Element's state changes.
----@alias ZmuxUiElementPropertyValue ZmuxDrawerSide|ZmuxElementSize|integer|string|boolean|ZmuxDrawerBorder|ZmuxStyleSource|ZmuxUiNodeHandle|ZmuxUiKeyBinding[]|fun(element: ZmuxUiElementHandle, key: ZmuxUiKey)|fun(element: ZmuxUiElementHandle, text: string)|ZmuxUiElementLifecycleCallback
+---@alias ZmuxUiMouseCallback fun(target: ZmuxUiElementHandle|ZmuxUiNodeHandle, event: ZmuxUiMouseEvent) Called with the Element or node handle that received the pointer event.
+---@alias ZmuxUiElementPropertyValue ZmuxDrawerSide|ZmuxElementSize|integer|string|boolean|ZmuxDrawerBorder|ZmuxStyleSource|ZmuxUiNodeHandle|ZmuxUiKeyBinding[]|fun(element: ZmuxUiElementHandle, key: ZmuxUiKey)|fun(element: ZmuxUiElementHandle, text: string)|ZmuxUiMouseCallback|ZmuxUiElementLifecycleCallback
 ---@alias ZmuxDrawerProperty ZmuxUiElementProperty
 ---@alias ZmuxDrawerPropertyValue ZmuxUiElementPropertyValue
 ---@alias ZmuxTextProperty "text"|"style"
@@ -162,6 +163,19 @@
 ---@field action fun(element: ZmuxUiElementHandle, key: ZmuxUiKey) Callback invoked when the key is pressed.
 ---@field desc? string Optional description; Modal elements display described bindings in a bottom legend.
 
+---@class ZmuxUiMouseEvent
+---@field kind "press"|"release"|"drag"|"move"|"scroll" Pointer activity. Drag events reach UI targets even when the application does not request drag reporting.
+---@field button? "left"|"middle"|"right" Mouse button for press, release, and drag events.
+---@field direction? "up"|"down"|"left"|"right" Wheel direction for scroll events.
+---@field modifiers ZmuxUiMouseModifiers Modifier keys held during the event.
+---@field row integer Zero-based row relative to the receiving node or Element area.
+---@field column integer Zero-based column relative to the receiving node or Element area.
+
+---@class ZmuxUiMouseModifiers
+---@field shift boolean Whether Shift was held.
+---@field alt boolean Whether Alt was held.
+---@field ctrl boolean Whether Control was held.
+
 ---@class ZmuxUiKey
 ---@field key string Neovim-notation key that triggered the binding, including modifiers.
 ---@field text? string Printable character produced by the key, with Shift applied; nil for modified command keys.
@@ -171,7 +185,7 @@
 ---@field is_repeat boolean Whether this is a repeated key event.
 
 ---@class ZmuxUiNodeHandle Lua keeps detached nodes alive while this handle is reachable; a parent Layout or Element owns attached nodes.
----@field set fun(property: ZmuxTextProperty|ZmuxLayoutProperty|ZmuxSlicesProperty|ZmuxAlignProperty, value: string|ZmuxStyleSource|ZmuxLayoutChild[]|ZmuxSlicesItems|integer|ZmuxUiNodeHandle|ZmuxHorizontalAlignment) Set a typed property; mutations automatically schedule a redraw.
+---@field set fun(property: ZmuxTextProperty|ZmuxLayoutProperty|ZmuxSlicesProperty|ZmuxAlignProperty|"on_mouse", value: string|ZmuxStyleSource|ZmuxLayoutChild[]|ZmuxSlicesItems|integer|ZmuxUiNodeHandle|ZmuxHorizontalAlignment|ZmuxUiMouseCallback|nil) Set a typed property or clear a mouse callback; mutations automatically schedule a redraw.
 ---@field destroy fun() Remove this node from its parent Layout or Slices and free it. Refused for an Align's content and an Element's content; the handle is invalid afterwards.
 
 ---@alias ZmuxUiNodeEventCallback fun(node: ZmuxUiNodeHandle, event: ZmuxEvent)
@@ -192,12 +206,12 @@
 ---@field events? ZmuxUiNodeEvents Event handlers called as callback(text_handle, event).
 
 ---@class ZmuxTextHandle: ZmuxUiNodeHandle
----@field set fun(property: ZmuxTextProperty, value: string|ZmuxStyleSource) Set text or its style.
+---@field set fun(property: ZmuxTextProperty|"on_mouse", value: string|ZmuxStyleSource|ZmuxUiMouseCallback|nil) Set text, its style, or its mouse callback.
 
 ---@alias ZmuxLayoutChild ZmuxUiNodeHandle|{content: ZmuxUiNodeHandle, size?: ZmuxUiSize}
 
 ---@class ZmuxLayoutHandle: ZmuxUiNodeHandle
----@field set fun(property: ZmuxLayoutProperty, value: ZmuxLayoutChild[]) Replace this Layout's children.
+---@field set fun(property: ZmuxLayoutProperty|"on_mouse", value: ZmuxLayoutChild[]|ZmuxUiMouseCallback|nil) Replace this Layout's children or set its mouse callback.
 
 ---@class ZmuxSlicesItem
 ---@field index integer One-based first slice occupied by this item.
@@ -212,7 +226,7 @@
 ---@field events? ZmuxUiNodeEvents Event handlers called as callback(slices_handle, event).
 
 ---@class ZmuxSlicesHandle: ZmuxUiNodeHandle
----@field set fun(property: ZmuxSlicesProperty, value: ZmuxSlicesItems|integer) Replace the slice count or its items.
+---@field set fun(property: ZmuxSlicesProperty|"on_mouse", value: ZmuxSlicesItems|integer|ZmuxUiMouseCallback|nil) Replace the slice count or its items, or set its mouse callback.
 
 ---@class ZmuxAlignOptions
 ---@field content ZmuxUiNodeHandle Child tree positioned within the full allocated area.
@@ -222,7 +236,7 @@
 ---@field events? ZmuxUiNodeEvents Event handlers called as callback(align_handle, event).
 
 ---@class ZmuxAlignHandle: ZmuxUiNodeHandle
----@field set fun(property: ZmuxAlignProperty, value: ZmuxUiNodeHandle|ZmuxHorizontalAlignment|ZmuxStyleSource|boolean) Set the child tree, alignment, style, or fill behavior.
+---@field set fun(property: ZmuxAlignProperty|"on_mouse", value: ZmuxUiNodeHandle|ZmuxHorizontalAlignment|ZmuxStyleSource|boolean|ZmuxUiMouseCallback|nil) Set the child tree, alignment, style, fill behavior, or mouse callback.
 
 ---@class ZmuxBarOptions
 ---@field type "bar"
@@ -232,6 +246,7 @@
 ---@field visible? boolean Initial visibility. Defaults to false.
 ---@field on_show? ZmuxUiElementLifecycleCallback Called when this Bar becomes visible.
 ---@field on_hide? ZmuxUiElementLifecycleCallback Called when this Bar becomes hidden.
+---@field on_mouse? ZmuxUiMouseCallback Receives mouse events on this Bar's cells that no content node covers.
 
 ---@class ZmuxDrawerOptions
 ---@field type? "drawer" Element type; defaults to "drawer".
@@ -248,6 +263,7 @@
 ---@field on_blur? ZmuxUiElementLifecycleCallback Called when this Drawer loses keyboard focus.
 ---@field on_show? ZmuxUiElementLifecycleCallback Called when this Drawer becomes visible.
 ---@field on_hide? ZmuxUiElementLifecycleCallback Called when this Drawer becomes hidden.
+---@field on_mouse? ZmuxUiMouseCallback Receives mouse events on this Drawer's border and on cells its content nodes do not cover.
 ---@field visible? boolean Initial visibility. Defaults to false.
 
 ---@class ZmuxModalOptions
@@ -265,6 +281,7 @@
 ---@field on_blur? ZmuxUiElementLifecycleCallback Called when this Modal loses keyboard focus.
 ---@field on_show? ZmuxUiElementLifecycleCallback Called when this Modal becomes visible.
 ---@field on_hide? ZmuxUiElementLifecycleCallback Called when this Modal becomes hidden.
+---@field on_mouse? ZmuxUiMouseCallback Receives mouse events on this Modal's border and on cells its content nodes do not cover.
 ---@field visible? boolean Initial visibility. Defaults to false.
 
 ---@class ZmuxPopoverOptions
@@ -284,6 +301,7 @@
 ---@field on_blur? ZmuxUiElementLifecycleCallback Called when this Popover loses keyboard focus.
 ---@field on_show? ZmuxUiElementLifecycleCallback Called when this Popover becomes visible.
 ---@field on_hide? ZmuxUiElementLifecycleCallback Called when this Popover becomes hidden.
+---@field on_mouse? ZmuxUiMouseCallback Receives mouse events on this Popover's border and on cells its content nodes do not cover.
 ---@field visible? boolean Initial visibility. Defaults to false.
 
 ---@class ZmuxBottomPanelOptions
@@ -300,6 +318,7 @@
 ---@field on_blur? ZmuxUiElementLifecycleCallback Called when this Bottom Panel loses keyboard focus.
 ---@field on_show? ZmuxUiElementLifecycleCallback Called when this Bottom Panel becomes visible.
 ---@field on_hide? ZmuxUiElementLifecycleCallback Called when this Bottom Panel becomes hidden.
+---@field on_mouse? ZmuxUiMouseCallback Receives mouse events on this Bottom Panel's border and on cells its content nodes do not cover.
 ---@field visible? boolean Initial visibility. Defaults to false.
 
 ---@class ZmuxToastOptions
@@ -314,6 +333,7 @@
 ---@field visible? boolean Initial visibility. Defaults to false.
 ---@field on_show? ZmuxUiElementLifecycleCallback Called when this Toast becomes visible.
 ---@field on_hide? ZmuxUiElementLifecycleCallback Called when this Toast becomes hidden or expires.
+---@field on_mouse? ZmuxUiMouseCallback Receives mouse events on this Toast's border and on cells its content nodes do not cover.
 
 ---@alias ZmuxUiElementOptions ZmuxBarOptions|ZmuxDrawerOptions|ZmuxModalOptions|ZmuxPopoverOptions|ZmuxBottomPanelOptions|ZmuxToastOptions
 

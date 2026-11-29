@@ -161,6 +161,41 @@ Modal elements show a bottom key legend when at least one binding has a `desc`; 
 
 Elements may also define `on_focus(element)`, `on_blur(element)`, `on_show(element)`, and `on_hide(element)` lifecycle callbacks, either in `cmd.ui.create` options or with `element.set("on_focus", callback)` (set a callback to `nil` to clear it). They run after the current Lua callback finishes and receive the Element handle. Hooks fire only on state transitions: initial `visible = true` counts as shown, showing a Modal or Popover fires `on_show` before `on_focus`, and hiding a focused Element fires `on_blur` before `on_hide`. When hiding a Modal or Popover restores focus to another Element, that Element receives `on_focus`. Bars and Toasts support `on_show` and `on_hide`, but cannot receive focus callbacks. Toast expiry fires `on_hide`.
 
+## Mouse events
+
+Every Element and node receives pointer events, and each event goes to exactly one target: the deepest Text, Layout, Slices, or Align node under the pointer, or the Element itself where no node covers the cell. Events that reach a target never pass to anything underneath it. A target without an `on_mouse` callback consumes the event and does nothing, and the PTY never sees it. An Element's own `on_mouse` therefore runs only on cells its content nodes do not cover, such as borders and gaps in a Layout.
+
+Set the callback in `cmd.ui.create` options for an Element, or with `node.set("on_mouse", callback)` for any node (set `nil` to clear it). The callback receives `(target, event)`, where `target` is the handle that received the event and `event` has these fields:
+
+- `kind`: `"press"`, `"release"`, `"drag"`, `"move"`, or `"scroll"`.
+- `button`: `"left"`, `"middle"`, or `"right"` for press, release, and drag events.
+- `direction`: `"up"`, `"down"`, `"left"`, or `"right"` for scroll events.
+- `modifiers`: `shift`, `alt`, and `ctrl` booleans.
+- `row` and `column`: zero-based coordinates relative to the receiving node or Element area.
+
+Mouse callbacks queue runtime commands the same way key callbacks do.
+
+```lua
+local count = 0
+local counter = cmd.ui.text({ text = "0" })
+counter.set("on_mouse", function(node, event)
+    if event.kind == "scroll" then
+        count = count + (event.direction == "up" and 1 or -1)
+        node.set("text", tostring(count))
+    end
+end)
+```
+
+Events that no UI target claims go to the focused tab, and only when it is not captured by a focused Modal or Popover:
+
+- Press, release, scroll, and motion are sent to the PTY as SGR mouse reports, but only while the application has enabled the matching mouse mode (`?1000`, `?1002`, `?1003`). Otherwise they are dropped. Motion is sent only with `?1003`.
+- Drag is sent to the PTY when the application has enabled drag reporting (`?1002` or `?1003`). Otherwise it selects text in the pane. The selection is highlighted and copied to the system clipboard on release.
+- Any click clears the selection. So does new output for the active tab and switching tabs.
+
+Zmux captures the mouse, so the terminal's own selection needs the terminal's Shift override. While Leader mode is active, a click outside the which-key popup closes it, and a click inside it does nothing. Both consume the click.
+
+The default top Bar switches to a tab when its label receives a left press.
+
 ## Custom Drawer example
 
 The built-in Workspace Drawer has been removed; this minimal example creates a custom informational drawer:
