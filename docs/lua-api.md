@@ -59,6 +59,7 @@ cmd.session.last()                     -- TUI only; previous Session is Client-l
 cmd.session.ui.create()
 cmd.session.ui.edit()
 cmd.session.ui.pick()
+cmd.session.ui.pick(nil, { query = "work" }) -- prefill the fuzzy Session picker
 ```
 
 Omitting `name` derives the Session name from `working_directory` (or the active Workspace directory), with a numeric suffix when that name is already used.
@@ -165,9 +166,11 @@ Only fields that actually changed emit events. A swap emits one `TabIndexChanged
 
 `cmd.ui.input(options, callback)` opens a single-line text Modal. `options` accepts `title`, `prompt`, `value`, `placeholder`, and `keys`. `keys` uses the same entry shape as Modal `keys`; those entries are appended after the built-in `<CR>`, `<Esc>`, and `<BS>` bindings. Entries with `desc` appear in the Modal's bottom legend; entries without one stay active but are hidden. A later entry with the same normalized key overrides the earlier binding, emits a warning, and keeps the earlier legend position. Enter calls back with the text, including an empty string; Escape calls back with `nil` unless overridden.
 
-### Path pickers
+### Pickers
 
-`cmd.ui.pick.file(start_path, callback, options?)` and `cmd.ui.pick.dir(start_path, callback, options?)` navigate from an absolute directory and call back with the selected path or `nil` on Escape. Press `<C-h>` to toggle hidden entries: the directory picker shows hidden directories, while the file picker shows hidden files and directories. `options.show_hidden` sets the initial state for that invocation only; hidden mode is off again the next time a path picker opens. The fuzzy query is preserved across toggles.
+`cmd.ui.pick.item(items, callback, options?)` opens a generic fuzzy picker over item labels. `options.title` defaults to `"Choose"`; `options.query` prefills the editable query once when the picker opens.
+
+`cmd.ui.pick.file(start_path, callback, options?)` and `cmd.ui.pick.dir(start_path, callback, options?)` navigate from an absolute directory and call back with the selected path or `nil` on Escape. Press `<C-h>` to toggle hidden entries: the directory picker shows hidden directories, while the file picker shows hidden files and directories. `options.show_hidden` sets the initial state for that invocation only; hidden mode is off again the next time a path picker opens. `options.query` prefills the fuzzy query for the current directory, and navigating into a directory resets it. The fuzzy query is preserved across toggles.
 
 ## Headless and PreAttach
 
@@ -186,7 +189,7 @@ cmd.pre_attach.workspace.create({ name = "review", working_directory = "/tmp/rev
 cmd.pre_attach.tab.create({ workspace = id, name = "shell" })
 ```
 
-Headless has no UI, `opt`, `launch`, or domain snapshot; its `g` contains only `mode` and `last_error`. PreAttach has UI and `launch` but no attached Client, so it cannot focus/detach a Client or use Client-local history.
+Headless has no UI, `opt`, `launch`, or domain snapshot; its `g` contains only `mode` and `last_error`. PreAttach has UI and `launch` but no attached Client, so it cannot focus/detach a Client or use Client-local history. `launch.picker_query` holds the query passed to `list --attach`, and the built-in Session picker reads the same value after hooks run.
 
 ## Version policy
 

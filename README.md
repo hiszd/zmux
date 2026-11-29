@@ -34,10 +34,11 @@ zmux new
 zmux new project
 zmux attach project
 zmux list
+zmux list --attach work
 zmux workspace list project
 ```
 
-`new NAME` attaches to an existing Session or creates it if missing. Add `--strict` to fail when the Session already exists. `--path DIR` chooses the initial Workspace directory. `--socket NAME` selects an independent Server instance:
+`new NAME` attaches to an existing Session or creates it if missing. Add `--strict` to fail when the Session already exists. `--path DIR` chooses the initial Workspace directory. `list --attach [QUERY]` opens the Session picker with `QUERY` prefilled; the last `--attach` value wins. `--socket NAME` selects an independent Server instance:
 
 ```sh
 zmux new review --path /work/review

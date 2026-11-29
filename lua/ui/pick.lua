@@ -103,6 +103,8 @@ function pick.item(items, callback, opts)
 	assert(type(items) == "table", "picker items must be an array")
 	assert(type(callback) == "function", "picker callback must be a function")
 	local title = opts and opts.title or "Choose"
+	local initial_query = opts and opts.query
+	local query = type(initial_query) == "string" and initial_query or ""
 
 	local entries = {}
 	for _, item in ipairs(items) do
@@ -114,7 +116,6 @@ function pick.item(items, callback, opts)
 		return
 	end
 
-	local query = ""
 	local selected = 1
 	local visible = matching_indices(entries, query)
 	local first_visible = 1
@@ -255,6 +256,8 @@ local function show_path_picker(kind, start_path, callback, opts)
 
 	opts = opts or {}
 	local show_hidden = opts.show_hidden == true
+	local initial_query = opts.query
+	local query = type(initial_query) == "string" and initial_query or ""
 	local directory = start_path
 	local ok, entries = pcall(path_entries, kind, directory, show_hidden)
 	if not ok then
@@ -262,7 +265,6 @@ local function show_path_picker(kind, start_path, callback, opts)
 		return
 	end
 
-	local query = ""
 	local selected = 1
 	local visible = matching_indices(entries, query)
 	local first_visible = 1

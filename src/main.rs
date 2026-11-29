@@ -58,6 +58,7 @@ enum Command {
   Attach(String),
   List {
     attach: bool,
+    query: Option<String>,
   },
   WorkspaceList(String),
   WorkspaceLast(String),
@@ -276,6 +277,7 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
       create_if_missing: true,
       fail_if_exists: strict,
       require_session: false,
+      picker_query: None,
       working_directory: path.unwrap_or(std::env::current_dir()?),
     }),
     Command::Attach(session_name) => launch_client(&endpoint, &arguments, lua::LaunchState {
@@ -284,14 +286,19 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
       create_if_missing: false,
       fail_if_exists: false,
       require_session: true,
+      picker_query: None,
       working_directory: std::env::current_dir()?,
     }),
-    Command::List { attach: true } => launch_client(&endpoint, &arguments, lua::LaunchState {
+    Command::List {
+      attach: true,
+      query,
+    } => launch_client(&endpoint, &arguments, lua::LaunchState {
       command: "list".to_owned(),
       session_name: None,
       create_if_missing: false,
       fail_if_exists: false,
       require_session: true,
+      picker_query: query,
       working_directory: std::env::current_dir()?,
     }),
     Command::WorkspaceList(session_name) => {
@@ -339,7 +346,8 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
   }
 }
 
-fn parse_args(mut arguments: impl Iterator<Item = String>) -> Result<CliOptions, io::Error> {
+fn parse_args(arguments: impl Iterator<Item = String>) -> Result<CliOptions, io::Error> {
+  let mut arguments = arguments.peekable();
   let Some(command) = arguments.next() else {
     return Err(io::Error::new(
       io::ErrorKind::InvalidInput,
@@ -523,9 +531,30 @@ fn parse_args(mut arguments: impl Iterator<Item = String>) -> Result<CliOptions,
     }
     "list" => {
       let mut attach = false;
+      let mut query = None;
       while let Some(argument) = arguments.next() {
+        if let Some(value) = argument
+          .strip_prefix("--attach=")
+          .or_else(|| argument.strip_prefix("-a="))
+        {
+          attach = true;
+          query = sanitize_picker_query(value);
+          continue;
+        }
         match argument.as_str() {
-          "--attach" | "-a" => attach = true,
+          "--attach" | "-a" => {
+            attach = true;
+            query = None;
+            if let Some(next) = arguments.peek() {
+              if !is_list_option(next) {
+                let value = arguments.next().expect("peeked query is present");
+                if value.starts_with('-') {
+                  return Err(invalid_argument(&value));
+                }
+                query = sanitize_picker_query(&value);
+              }
+            }
+          }
           "--socket" => {
             socket_instance = arguments.next().ok_or_else(|| {
               io::Error::new(io::ErrorKind::InvalidInput, "--socket requires a name")
@@ -535,10 +564,13 @@ fn parse_args(mut arguments: impl Iterator<Item = String>) -> Result<CliOptions,
             print_help();
             std::process::exit(0);
           }
+          other if attach => {
+            let _ = other;
+          }
           other => return Err(invalid_argument(other)),
         }
       }
-      Command::List { attach }
+      Command::List { attach, query }
     }
     "workspace" => {
       let subcommand = arguments
@@ -643,6 +675,20 @@ fn reject_command_arguments(
   Ok(())
 }
 
+fn is_list_option(argument: &str) -> bool {
+  matches!(argument, "--attach" | "-a" | "--socket" | "--help" | "-h")
+    || argument.starts_with("--attach=")
+    || argument.starts_with("-a=")
+}
+
+fn sanitize_picker_query(value: &str) -> Option<String> {
+  let query: String = value
+    .chars()
+    .filter(|character| !character.is_control())
+    .collect();
+  (!query.is_empty()).then_some(query)
+}
+
 fn parse_session_name(value: &str) -> Result<String, io::Error> {
   if value.is_empty() || value.chars().any(char::is_control) {
     return Err(io::Error::new(
@@ -661,7 +707,8 @@ fn print_help() {
   println!("Usage:");
   println!("  zmux new [SESSION] [--strict] [--path PATH] [--socket NAME]");
   println!("  zmux attach SESSION [--socket NAME]");
-  println!("  zmux list [--attach | -a] [--socket NAME]");
+  println!("  zmux list [--attach [QUERY] | -a [QUERY]] [--socket NAME]");
+  println!("             use --attach=QUERY or -a=QUERY when QUERY starts with '-'");
   println!("  zmux workspace list SESSION [--socket NAME]");
   println!("  zmux kill SESSION [--socket NAME]");
   println!("  zmux server stop [--socket NAME]");
@@ -675,6 +722,7 @@ fn print_help() {
   println!();
   println!("new attaches to SESSION or creates it if missing; --strict fails if SESSION exists.");
   println!("attach requires SESSION to already exist.");
+  println!("list --attach prefills the Session picker with QUERY; the last flag wins.");
   println!(
     "tab last WORKSPACE focuses the previously focused Tab in a Workspace (session:workspace)."
   );
@@ -1898,6 +1946,102 @@ mod tests {
     );
     assert!(parse_args(["attach", "project"].map(str::to_owned).into_iter()).is_ok());
     assert!(parse_args(["new", "--socket"].map(str::to_owned).into_iter()).is_err());
+  }
+
+  #[test]
+  fn list_attach_accepts_an_optional_initial_query() {
+    let bare = parse_args(["list", "-a"].map(str::to_owned).into_iter())
+      .expect("list attach without a query");
+    assert!(matches!(bare.command, Command::List {
+      attach: true,
+      query: None
+    }));
+
+    for spelling in [["list", "--attach", "work"].as_slice(), ["list", "-a", "work"].as_slice()] {
+      let options = parse_args(spelling.iter().map(|argument| (*argument).to_owned()))
+        .expect("list attach with a separated query");
+      assert!(
+        matches!(&options.command, Command::List { attach: true, query: Some(query) } if query == "work")
+      );
+    }
+
+    let escaped = parse_args(
+      ["list", "--attach=-dash", "--socket", "named"]
+        .map(str::to_owned)
+        .into_iter(),
+    )
+    .expect("escaped leading-dash query");
+    assert!(
+      matches!(&escaped.command, Command::List { attach: true, query: Some(query) } if query == "-dash")
+    );
+    assert_eq!(escaped.socket_instance, "named");
+  }
+
+  #[test]
+  fn list_attach_strips_control_characters_and_the_last_flag_wins() {
+    let stripped = parse_args(["list", "-a", "wo\nrk"].map(str::to_owned).into_iter())
+      .expect("list attach with a control character");
+    assert!(
+      matches!(&stripped.command, Command::List { attach: true, query: Some(query) } if query == "work")
+    );
+
+    let last = parse_args(
+      ["list", "-a", "first", "--attach=second"]
+        .map(str::to_owned)
+        .into_iter(),
+    )
+    .expect("last list attach query wins");
+    assert!(
+      matches!(&last.command, Command::List { attach: true, query: Some(query) } if query == "second")
+    );
+
+    let cleared = parse_args(["list", "-a", "first", "-a"].map(str::to_owned).into_iter())
+      .expect("later bare attach clears the query");
+    assert!(matches!(cleared.command, Command::List {
+      attach: true,
+      query: None
+    }));
+
+    let empty = parse_args(["list", "--attach=\n"].map(str::to_owned).into_iter())
+      .expect("empty stripped query");
+    assert!(matches!(empty.command, Command::List {
+      attach: true,
+      query: None
+    }));
+  }
+
+  #[test]
+  fn list_attach_rejects_unescaped_leading_dashes_and_ignores_extra_values() {
+    assert!(
+      parse_args(["list", "-a", "-dash"].map(str::to_owned).into_iter()).is_err(),
+      "leading dashes require the attached form"
+    );
+    assert!(
+      parse_args(["list", "work"].map(str::to_owned).into_iter()).is_err(),
+      "plain list must still reject a query"
+    );
+
+    let socket = parse_args(
+      ["list", "-a", "--socket", "named"]
+        .map(str::to_owned)
+        .into_iter(),
+    )
+    .expect("socket option after bare attach");
+    assert!(matches!(&socket.command, Command::List {
+      attach: true,
+      query: None
+    }));
+    assert_eq!(socket.socket_instance, "named");
+
+    let extra = parse_args(
+      ["list", "-a", "work", "ignored"]
+        .map(str::to_owned)
+        .into_iter(),
+    )
+    .expect("extra value after attach");
+    assert!(
+      matches!(&extra.command, Command::List { attach: true, query: Some(query) } if query == "work")
+    );
   }
 
   // Developer approved: do not remove.

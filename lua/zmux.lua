@@ -356,11 +356,16 @@
 ---@field apply_theme fun(name: string) Atomically apply a registered theme; groups it omits remain unchanged.
 ---@field themes fun(): string[] Return registered theme names in sorted order.
 
+---@class ZmuxPickItemOptions
+---@field title? string Picker title; defaults to "Choose".
+---@field query? string Initial fuzzy query; defaults to an empty query.
+
 ---@class ZmuxPickPathOptions
 ---@field show_hidden? boolean Start with hidden entries visible; defaults to false and resets for every picker invocation.
+---@field query? string Initial fuzzy query for the current directory; defaults to an empty query.
 
 ---@class ZmuxUiPickApi
----@field item fun(items: ZmuxPickerItem[], callback: fun(item: any|nil)) Open a generic fuzzy picker and call back with the chosen item or nil on Escape.
+---@field item fun(items: ZmuxPickerItem[], callback: fun(item: any|nil), options?: ZmuxPickItemOptions) Open a generic fuzzy picker and call back with the chosen item or nil on Escape.
 ---@field file fun(start_path: string, callback: fun(path: string|nil), options?: ZmuxPickPathOptions) Open a file picker from an absolute directory and call back with the selected path or nil on Escape; `<C-h>` toggles hidden entries.
 ---@field dir fun(start_path: string, callback: fun(path: string|nil), options?: ZmuxPickPathOptions) Open a directory picker from an absolute directory and call back with the selected path or nil on Escape; `<C-h>` toggles hidden entries.
 
@@ -460,10 +465,13 @@
 ---@class ZmuxIdOptions
 ---@field id? string Target id; defaults to the active entity in TUI runtime.
 
+---@class ZmuxSessionPickOptions
+---@field query? string Initial fuzzy query; defaults to an empty query.
+
 ---@class ZmuxSessionUiApi
 ---@field create fun() Open the default Session creation dialog; replace this function to customize it.
 ---@field edit fun() Open the default active Session editor; replace this function to customize it.
----@field pick fun(callback?: fun(id: string|nil)) Open the default Session picker; without a callback it focuses the chosen Session.
+---@field pick fun(callback?: fun(id: string|nil), options?: ZmuxSessionPickOptions) Open the default Session picker; without a callback it focuses the chosen Session.
 
 ---@class ZmuxSessionApi
 ---@field ui ZmuxSessionUiApi Lua defaults for Session dialogs and pickers.
@@ -556,6 +564,7 @@
 ---@field create_if_missing boolean Whether a missing named Session should be created.
 ---@field fail_if_exists boolean Whether startup should fail when the named Session already exists.
 ---@field require_session boolean Whether startup requires an existing selected Session.
+---@field picker_query? string Initial fuzzy query from `list --attach`; visible to PreAttach hooks.
 ---@field working_directory string Working directory used when creating a Session.
 
 ---@class ZmuxCommandApi

@@ -116,6 +116,7 @@ pub struct LaunchState {
   pub create_if_missing: bool,
   pub fail_if_exists: bool,
   pub require_session: bool,
+  pub picker_query: Option<String>,
   pub working_directory: PathBuf,
 }
 
@@ -1018,6 +1019,7 @@ impl LuaConfig {
       create_if_missing: self.launch.get("create_if_missing")?,
       fail_if_exists: self.launch.get("fail_if_exists")?,
       require_session: self.launch.get("require_session")?,
+      picker_query: self.launch.get("picker_query")?,
       working_directory: PathBuf::from(self.launch.get::<String>("working_directory")?),
     })
   }
@@ -1138,19 +1140,28 @@ impl LuaConfig {
     *self.server_endpoint.borrow_mut() = endpoint;
   }
 
-  /// Opens the Lua Session picker. Without a callback, the Lua default focuses
-  /// the chosen Session.
-  pub fn open_session_picker(&self, callback: Option<Function>) -> LuaResult<Vec<RuntimeCommand>> {
+  /// Opens the Lua Session picker with an optional initial fuzzy query.
+  /// Without a callback, the Lua default focuses the chosen Session.
+  pub fn open_session_picker(
+    &self,
+    callback: Option<Function>,
+    query: Option<&str>,
+  ) -> LuaResult<Vec<RuntimeCommand>> {
     let command: Table = self.lua.globals().get("cmd")?;
     let session: Table = command.get("session")?;
     let ui: Table = session.get("ui")?;
     let session_pick: Function = ui.get("pick")?;
-    self.invoke_callback(&session_pick, (callback,))
+    let options = self.lua.create_table()?;
+    options.set("query", query)?;
+    self.invoke_callback(&session_pick, (callback, options))
   }
 
   /// Opens the Session picker and records the chosen name, or nil on Escape,
   /// so the caller can await it.
-  pub fn start_session_picker(&self) -> LuaResult<(StringPickerCompletion, Vec<RuntimeCommand>)> {
+  pub fn start_session_picker(
+    &self,
+    query: Option<&str>,
+  ) -> LuaResult<(StringPickerCompletion, Vec<RuntimeCommand>)> {
     let completed = Rc::new(Cell::new(false));
     let selected = Rc::new(RefCell::new(None));
     let completed_callback = Rc::clone(&completed);
@@ -1160,7 +1171,7 @@ impl LuaConfig {
       completed_callback.set(true);
       Ok(())
     })?;
-    let commands = self.open_session_picker(Some(callback))?;
+    let commands = self.open_session_picker(Some(callback), query)?;
     Ok((
       StringPickerCompletion {
         completed,
@@ -1841,6 +1852,7 @@ fn load_config_with_source_path(
   launch.set("create_if_missing", initial_launch.create_if_missing)?;
   launch.set("fail_if_exists", initial_launch.fail_if_exists)?;
   launch.set("require_session", initial_launch.require_session)?;
+  launch.set("picker_query", initial_launch.picker_query)?;
   launch.set("working_directory", initial_launch.working_directory.to_string_lossy().as_ref())?;
   lua.globals().set("launch", launch.clone())?;
 
@@ -4820,6 +4832,75 @@ mod tests {
   }
 
   #[test]
+  fn path_picker_uses_the_initial_query() {
+    use crossterm::event::{
+      KeyCode,
+      KeyModifiers,
+    };
+
+    let directory = std::env::temp_dir().join(format!(
+      "zmux-config-initial-query-test-{}-{}",
+      std::process::id(),
+      std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .expect("system clock after epoch")
+        .as_nanos(),
+    ));
+    std::fs::create_dir_all(&directory).expect("create picker directory");
+    let target = directory.join("target-file.txt");
+    let other = directory.join("other-file.txt");
+    std::fs::write(&target, "target").expect("write target file");
+    std::fs::write(&other, "other").expect("write other file");
+    let source = format!(
+      r#"
+        selected = nil
+        cmd.event.on("TabSelected", function()
+          cmd.ui.pick.file([=[{}]=], function(path) selected = path end, {{ query = "target" }})
+        end)
+      "#,
+      directory.display(),
+    );
+    let config = load_config(&source).expect("initial query path picker config");
+    let callback = config.lua.event_handlers("TabSelected").remove(0);
+    config
+      .lua
+      .invoke_event_handler(&callback, &AppEvent::default())
+      .expect("open path picker");
+
+    let area = ratatui::layout::Rect::new(0, 0, 80, 12);
+    let mut buffer = ratatui::buffer::Buffer::empty(area);
+    config.lua.render_ui_elements(area, &mut buffer);
+    let contents = buffer
+      .content
+      .iter()
+      .map(|cell| cell.symbol())
+      .collect::<String>();
+    assert!(contents.contains("> target"), "query should be prefilled: {contents}");
+    assert!(!contents.contains("other-file.txt"), "initial query should filter entries");
+
+    let (_, key_callback, handle) = config.lua.focused_ui_on_key().expect("picker key callback");
+    config
+      .lua
+      .invoke_ui_key_callback(
+        &key_callback,
+        handle,
+        crossterm::event::KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE),
+      )
+      .expect("select target file");
+    assert_eq!(
+      config
+        .lua
+        .lua
+        .globals()
+        .get::<String>("selected")
+        .expect("selected path"),
+      target.to_string_lossy()
+    );
+
+    std::fs::remove_dir_all(directory).expect("remove initial query picker directory");
+  }
+
+  #[test]
   fn fs_read_dir_requires_an_absolute_path_and_returns_sorted_entries() {
     let directory = std::env::temp_dir().join(format!(
       "zmux-config-read-dir-test-{}-{}",
@@ -5107,6 +5188,7 @@ mod tests {
       create_if_missing: false,
       fail_if_exists: false,
       require_session: true,
+      picker_query: None,
       working_directory: "/work".into(),
     };
     let config = load_config_with_context(
@@ -5164,6 +5246,68 @@ mod tests {
   }
 
   #[test]
+  fn launch_picker_query_is_visible_to_pre_attach_hooks() {
+    let config = load_config_with_context(
+      r#"
+        cmd.event.on("PreAttach", function()
+          assert(launch.picker_query == "wo")
+          launch.picker_query = "work"
+        end)
+      "#,
+      &["list".to_owned(), "--attach".to_owned(), "wo".to_owned()],
+      LaunchState {
+        command: "list".to_owned(),
+        session_name: None,
+        create_if_missing: false,
+        fail_if_exists: false,
+        require_session: true,
+        picker_query: Some("wo".to_owned()),
+        working_directory: "/work".into(),
+      },
+    )
+    .expect("launch query config");
+    let callback = config.lua.event_handlers("PreAttach").remove(0);
+    config
+      .lua
+      .invoke_event_handler(&callback, &AppEvent {
+        name: "PreAttach".to_owned(),
+        ..AppEvent::default()
+      })
+      .expect("run PreAttach hook");
+    let launch = config.lua.launch_state().expect("launch state");
+    assert_eq!(launch.picker_query.as_deref(), Some("work"));
+  }
+
+  #[test]
+  fn session_picker_receives_the_initial_query() {
+    let config = load_config(
+      r#"
+        observed_query = "unset"
+        cmd.session.ui.pick = function(callback, options)
+          observed_query = options and options.query
+          callback("7")
+        end
+      "#,
+    )
+    .expect("session picker override config");
+    let (completion, _) = config
+      .lua
+      .start_session_picker(Some("work"))
+      .expect("start Session picker with query");
+    assert!(completion.is_complete());
+    assert_eq!(completion.selected(), Some("7".to_owned()));
+    assert_eq!(
+      config
+        .lua
+        .lua
+        .globals()
+        .get::<String>("observed_query")
+        .expect("picker query"),
+      "work"
+    );
+  }
+
+  #[test]
   fn pre_attach_server_mutations_are_queued_in_order_for_the_target_session() {
     let config = load_config_with_context(
       r#"
@@ -5180,6 +5324,7 @@ mod tests {
         create_if_missing: false,
         fail_if_exists: false,
         require_session: true,
+        picker_query: None,
         working_directory: "/work".into(),
       },
     )
@@ -6353,6 +6498,55 @@ mod tests {
     ));
   }
 
+  #[test]
+  fn item_picker_uses_the_initial_query() {
+    use crossterm::event::{
+      KeyCode,
+      KeyModifiers,
+    };
+
+    let config = load_config(
+      r#"
+        selected = "unset"
+        cmd.event.on("TabSelected", function()
+          cmd.ui.pick.item({"alpha", "beta", "gamma"}, function(item)
+            selected = item
+          end, { query = "be" })
+        end)
+      "#,
+    )
+    .expect("initial query picker config");
+    let callback = config.lua.event_handlers("TabSelected").remove(0);
+    config
+      .lua
+      .invoke_event_handler(&callback, &AppEvent::default())
+      .expect("open picker");
+
+    let area = ratatui::layout::Rect::new(0, 0, 60, 12);
+    let mut buffer = ratatui::buffer::Buffer::empty(area);
+    config.lua.render_ui_elements(area, &mut buffer);
+    let contents = buffer
+      .content
+      .iter()
+      .map(|cell| cell.symbol())
+      .collect::<String>();
+    assert!(contents.contains("> be"), "query should be prefilled: {contents}");
+    assert!(contents.contains("beta"), "matching item should be visible: {contents}");
+    assert!(!contents.contains("alpha"), "non-matching item should be hidden: {contents}");
+    assert!(!contents.contains("gamma"), "non-matching item should be hidden: {contents}");
+
+    invoke_focused_key(&config, KeyCode::Enter, KeyModifiers::NONE);
+    assert_eq!(
+      config
+        .lua
+        .lua
+        .globals()
+        .get::<String>("selected")
+        .expect("selected item"),
+      "beta"
+    );
+  }
+
   // Developer approved: do not remove.
   #[test]
   fn user_config_can_overload_the_embedded_picker_default() {
@@ -6603,7 +6797,7 @@ mod tests {
     assert_eq!(
       config
         .lua
-        .open_session_picker(None)
+        .open_session_picker(None, None)
         .expect("invoke custom Session picker"),
       vec![RuntimeCommand::SwitchSessionById(2)]
     );
@@ -6686,7 +6880,7 @@ mod tests {
     config.lua.set_server_endpoint(Some(endpoint.clone()));
     config
       .lua
-      .open_session_picker(None)
+      .open_session_picker(None, None)
       .expect("open Session picker");
     let labels = config
       .lua

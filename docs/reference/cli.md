@@ -5,7 +5,7 @@
 ```text
 zmux new [SESSION] [--strict] [--path PATH] [--socket NAME]
 zmux attach SESSION [--socket NAME]
-zmux list [--attach | -a] [--socket NAME]
+zmux list [--attach [QUERY] | -a [QUERY]] [--socket NAME]
 zmux workspace list SESSION [--socket NAME]
 zmux workspace last SESSION [--socket NAME]
 zmux tab last WORKSPACE [--socket NAME]
@@ -22,7 +22,7 @@ zmux run [--socket NAME] [--path DIRECTORY] [SCRIPT.lua | --string SOURCE] [SCRI
 
 `new` attaches to `SESSION` if it exists, or creates it if missing. `--strict` fails when `SESSION` already exists. Without `SESSION`, zmux creates a Session named after the launch directory, with a numeric suffix when that name is already in use. `--path PATH` sets the initial Workspace directory.
 
-`attach SESSION` requires an existing Session. `list` prints Sessions with their Client, Workspace, and Tab counts. `list --attach` starts a Client without creating a Session, so a `PreAttach` hook can choose one. `kill SESSION` ends one Session and moves its Clients to another Session, or closes them if none remain.
+`attach SESSION` requires an existing Session. `list` prints Sessions with their Client, Workspace, and Tab counts. `list --attach [QUERY]` (or `-a [QUERY]`) starts a Client without creating a Session and prefills the Session picker with `QUERY`; a `PreAttach` hook can also choose one. Use `--attach=QUERY` or `-a=QUERY` when `QUERY` starts with `-`. Repeated flags use the last value. `kill SESSION` ends one Session and moves its Clients to another Session, or closes them if none remain.
 
 `server status` prints whether the named Server is running and its Session count. `server stop` stops the Server and destroys all Sessions. `--socket NAME` selects an independent Server instance; unnamed instances use `default`.
 

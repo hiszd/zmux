@@ -189,7 +189,8 @@ end
 
 -- Opens the Session picker over summaries from `cmd.session.list()`, which is a
 -- snapshot. Without a callback, the chosen Session is focused by stable id.
-function session_ui.pick(callback)
+-- `opts.query` prefills the fuzzy input when it is a string.
+function session_ui.pick(callback, opts)
 	local items = {}
 	for _, session in ipairs(cmd.session.list()) do
 		items[#items + 1] = { label = session.name, value = session.id }
@@ -199,7 +200,10 @@ function session_ui.pick(callback)
 			cmd.session.focus({ id = id })
 		end
 	end
-	cmd.ui.pick.item(items, callback, { title = "Choose Session" })
+	cmd.ui.pick.item(items, callback, {
+		title = "Choose Session",
+		query = opts and opts.query,
+	})
 end
 
 function session_ui.create()

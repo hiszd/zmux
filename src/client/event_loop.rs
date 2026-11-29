@@ -337,7 +337,15 @@ fn run_pre_attach_ui(
 
   let mut launch = config.lua.launch_state()?;
   if launch.require_session && launch.session_name.is_none() {
-    pick_session_before_attach(endpoint, terminal, config, &mut dispatcher, &mut deferred)?;
+    let picker_query = launch.picker_query.clone();
+    pick_session_before_attach(
+      endpoint,
+      terminal,
+      config,
+      &mut dispatcher,
+      &mut deferred,
+      picker_query.as_deref(),
+    )?;
     launch = config.lua.launch_state()?;
   }
   Ok((launch, deferred))
@@ -349,13 +357,14 @@ fn pick_session_before_attach(
   config: &lua::AppConfig,
   dispatcher: &mut KeyDispatcher,
   deferred: &mut Vec<RuntimeCommand>,
+  query: Option<&str>,
 ) -> Result<(), Box<dyn std::error::Error>> {
   let sessions = list_sessions(endpoint, config)?;
   if sessions.is_empty() {
     return Ok(());
   }
   config.lua.set_session_summaries(&sessions);
-  let (completion, commands) = config.lua.start_session_picker()?;
+  let (completion, commands) = config.lua.start_session_picker(query)?;
   process_pre_attach_commands(endpoint, config, commands, deferred)?;
   run_pre_attach_input_until(endpoint, terminal, config, dispatcher, deferred, || {
     completion.is_complete()
@@ -3691,6 +3700,7 @@ mod tests {
         create_if_missing: false,
         fail_if_exists: false,
         require_session: true,
+        picker_query: None,
         working_directory: "/work".into(),
       },
     )
@@ -3733,6 +3743,7 @@ mod tests {
         create_if_missing: true,
         fail_if_exists: false,
         require_session: false,
+        picker_query: None,
         working_directory: "/work".into(),
       },
     )
@@ -4334,6 +4345,7 @@ mod tests {
         create_if_missing: false,
         fail_if_exists: false,
         require_session: true,
+        picker_query: None,
         working_directory: std::env::current_dir().expect("current directory"),
       },
     )
