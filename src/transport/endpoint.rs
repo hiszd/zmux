@@ -59,7 +59,12 @@ impl Endpoint {
     #[cfg(windows)]
     {
       let domain = std::env::var("USERDOMAIN").unwrap_or_default();
-      let user = std::env::var("USERNAME").unwrap_or_else(|_| "unknown".to_owned());
+      // `USERNAME` is effectively always set on Windows; fall back to the
+      // machine name so two users on different machines sharing no domain
+      // can never collide on the same pipe name.
+      let user = std::env::var("USERNAME")
+        .or_else(|_| std::env::var("COMPUTERNAME"))
+        .unwrap_or_else(|_| "unknown".to_owned());
       let domain = pipe_component(&domain);
       let user = pipe_component(&user);
       let pipe_name = format!("zmux-{domain}-{user}-{instance}");
@@ -271,6 +276,18 @@ mod tests {
     assert_eq!(metadata.mode() & 0o777, 0o700);
 
     std::fs::remove_dir(path).expect("remove private runtime directory");
+  }
+
+  #[cfg(windows)]
+  #[test]
+  fn independent_server_instances_have_distinct_pipe_names() {
+    let default = Endpoint::try_new(None).expect("default endpoint");
+    let named = Endpoint::try_new(Some("project-1")).expect("named endpoint");
+
+    assert_ne!(default.pipe_name, named.pipe_name);
+    assert_eq!(default.instance(), "default");
+    assert_eq!(named.instance(), "project-1");
+    assert!(default.pipe_name.starts_with("zmux-"));
   }
 
   // Developer approved: do not remove.

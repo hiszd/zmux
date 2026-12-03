@@ -7,6 +7,7 @@ mod lua;
 mod pane;
 mod platform;
 mod server;
+mod shell;
 mod terminal_emulator;
 mod trace;
 mod ui;
@@ -949,8 +950,10 @@ fn ensure_server(endpoint: &Endpoint) -> Result<(), Box<dyn std::error::Error>> 
   }
   let _child = command.spawn()?;
 
+  // Cold starts (notably a Windows server under ConPTY-less detach) can
+  // take noticeably longer than the old 2.5s budget; poll for up to ~10s.
   let mut last_error = None;
-  for _ in 0..100 {
+  for attempt in 0..200 {
     match transport::connect(endpoint) {
       Ok(stream) => {
         drop(stream);
@@ -958,7 +961,7 @@ fn ensure_server(endpoint: &Endpoint) -> Result<(), Box<dyn std::error::Error>> 
       }
       Err(error) => last_error = Some(error),
     }
-    thread::sleep(Duration::from_millis(25));
+    thread::sleep(Duration::from_millis(if attempt < 40 { 25 } else { 100 }));
   }
   Err(
     last_error
@@ -1002,20 +1005,10 @@ fn prepare_client_session(
     return Ok(false);
   }
   let (columns, rows) = crossterm::terminal::size()?;
-  let shell = config.default_shell.clone().unwrap_or_else(|| {
-    #[cfg(windows)]
-    {
-      std::env::var_os("COMSPEC")
-        .map(PathBuf::from)
-        .unwrap_or_else(|| PathBuf::from("cmd.exe"))
-    }
-    #[cfg(not(windows))]
-    {
-      std::env::var_os("SHELL")
-        .map(PathBuf::from)
-        .unwrap_or_else(|| PathBuf::from("/bin/sh"))
-    }
-  });
+  let shell = config
+    .default_shell
+    .clone()
+    .unwrap_or_else(shell::fallback_shell);
   let mut stream = transport::connect(endpoint)?;
   write_frame(
     &mut stream,
@@ -1025,7 +1018,7 @@ fn prepare_client_session(
       fail_if_exists: launch.fail_if_exists,
       working_directory: launch.working_directory.clone(),
       shell,
-      environment: std::env::vars().collect(),
+      environment: std::env::vars_os().collect(),
       viewport: Viewport { rows, columns },
     }),
   )?;

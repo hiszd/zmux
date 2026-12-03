@@ -17,7 +17,7 @@ Sessions survive Client detachment, and Lua owns bars, dialogs, key bindings, th
 
 - Rust 1.88 or newer to build from source. LuaJIT is vendored; no system Lua installation is needed.
 - A local Unix-like socket or Windows named pipe, depending on the platform.
-- The built-in configuration uses `/usr/bin/fish`. Set `opt.default_shell` in your config if you use a different shell; without an explicit setting, zmux falls back to `$SHELL` (or `cmd.exe` on Windows).
+- The built-in configuration uses `/usr/bin/fish` on Unix. Set `opt.default_shell` in your config if you use a different shell; without an explicit setting, zmux falls back to `$SHELL` on Unix (`/bin/sh` as last resort) and on Windows prefers `pwsh`, then `powershell`, then `cmd.exe`.
 
 ## Install and quick start
 

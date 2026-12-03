@@ -599,7 +599,7 @@
 ---@field notify? ZmuxNotificationOptions Notification defaults, including per-level dismissal durations.
 ---@field cursor_shape? "block"|"underline"|"bar"
 ---@field live_reload? boolean Watch the active Client's config file for changes; defaults to false.
----@field default_shell? string Shell executable for newly created sessions. Defaults to $SHELL.
+---@field default_shell? string Shell executable for newly created sessions. Defaults to $SHELL on Unix; on Windows zmux prefers pwsh, then powershell, then cmd.exe.
 ---@field prefix_key? string Prefix key in neovim notation. Defaults to <C-Space>.
 ---@field sequence_timeout_ms? integer Timeout in milliseconds between sequence keys. Defaults to 700; zero disables timeout.
 ---@field ui? ZmuxUIOptions

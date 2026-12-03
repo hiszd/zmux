@@ -6,8 +6,12 @@ opt.config_version = 1
 opt.cursor_shape = "block"
 -- Watch this config file for changes while attached; disabled by default.
 opt.live_reload = false
--- Shell executable for newly created sessions. If omitted, $SHELL is used.
-opt.default_shell = "/usr/bin/fish"
+-- Shell executable for newly created sessions. If omitted, $SHELL is used
+-- on Unix; on Windows zmux prefers pwsh, then powershell, then cmd.exe.
+-- This default is only set on Unix so the platform fallback owns Windows.
+if package.config:sub(1, 1) ~= "\\" then
+	opt.default_shell = "/usr/bin/fish"
+end
 -- The key that starts a key-binding sequence, in Neovim key notation.
 opt.prefix_key = "<C-Space>"
 -- Time in milliseconds to wait for the next key in a sequence. Set to zero to

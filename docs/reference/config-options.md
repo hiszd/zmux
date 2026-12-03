@@ -7,7 +7,7 @@ Options are set on `opt` in `zmux/zmux.lua`. `opt.config_version = 1` must be th
 | `config_version` | integer | required (`1`) | Selects the Lua configuration API version. |
 | `cursor_shape` | `"block"`, `"underline"`, `"bar"` | `"block"` | Cursor shape while the PTY is focused. |
 | `live_reload` | boolean | `false` | Watch the active config file and reload the Client config after edits. |
-| `default_shell` | string | `/usr/bin/fish` in the built-in config | Shell for newly created Sessions. With no explicit setting, zmux uses `$SHELL` (or `cmd.exe` on Windows, `/bin/sh` as a fallback). |
+| `default_shell` | string | `/usr/bin/fish` in the built-in config (Unix only) | Shell for newly created Sessions. With no explicit setting, zmux uses `$SHELL` on Unix (`/bin/sh` fallback); on Windows it prefers `pwsh`, then `powershell`, then `cmd.exe`. |
 | `prefix_key` | string | `"<C-Space>"` | Single key that starts a global binding sequence. |
 | `sequence_timeout_ms` | integer | `700` | Milliseconds to wait for the next sequence key; `0` disables automatic timeouts. |
 | `notify.durations.info` | integer | `3000` | Milliseconds an info notification stays visible. |

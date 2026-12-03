@@ -91,7 +91,7 @@ struct ServerTab {
 #[derive(Clone)]
 struct ShellConfig {
   executable: std::path::PathBuf,
-  environment: Vec<(String, String)>,
+  environment: Vec<(std::ffi::OsString, std::ffi::OsString)>,
 }
 
 struct ServerSession {
@@ -593,7 +593,7 @@ impl ServerState {
     name: String,
     working_directory: &std::path::Path,
     shell: &std::path::Path,
-    environment: &[(String, String)],
+    environment: &[(std::ffi::OsString, std::ffi::OsString)],
     size: Viewport,
     workspace_name: Option<String>,
   ) -> Result<String, Box<dyn std::error::Error>> {
@@ -1902,7 +1902,7 @@ mod tests {
         create_if_missing: false,
         fail_if_exists: false,
         shell: "/bin/sh".into(),
-        environment: vec![("SHELL".to_owned(), "/bin/sh".to_owned())],
+        environment: vec![(std::ffi::OsString::from("SHELL"), std::ffi::OsString::from("/bin/sh"))],
         working_directory: std::env::current_dir().expect("current directory"),
         viewport,
       }),
@@ -2730,7 +2730,7 @@ mod tests {
       fail_if_exists: false,
       working_directory: std::env::current_dir().expect("current directory"),
       shell: "/bin/sh".into(),
-      environment: vec![("SHELL".to_owned(), "/bin/sh".to_owned())],
+      environment: vec![(std::ffi::OsString::from("SHELL"), std::ffi::OsString::from("/bin/sh"))],
       viewport: Viewport {
         rows: 24,
         columns: 80,
@@ -2754,7 +2754,7 @@ mod tests {
         create_if_missing: false,
         fail_if_exists: false,
         shell: "/bin/sh".into(),
-        environment: vec![("SHELL".to_owned(), "/bin/sh".to_owned())],
+        environment: vec![(std::ffi::OsString::from("SHELL"), std::ffi::OsString::from("/bin/sh"))],
         working_directory: std::env::current_dir().expect("current directory"),
         viewport: Viewport {
           rows: 24,
@@ -2787,7 +2787,7 @@ mod tests {
         fail_if_exists: true,
         working_directory: std::env::current_dir().expect("current directory"),
         shell: "/bin/sh".into(),
-        environment: vec![("SHELL".to_owned(), "/bin/sh".to_owned())],
+        environment: vec![(std::ffi::OsString::from("SHELL"), std::ffi::OsString::from("/bin/sh"))],
         viewport: Viewport {
           rows: 24,
           columns: 80,
@@ -2825,7 +2825,7 @@ mod tests {
         create_if_missing: false,
         fail_if_exists: false,
         shell: "/bin/sh".into(),
-        environment: vec![("SHELL".to_owned(), "/bin/sh".to_owned())],
+        environment: vec![(std::ffi::OsString::from("SHELL"), std::ffi::OsString::from("/bin/sh"))],
         working_directory: std::env::current_dir().expect("current directory"),
         viewport: Viewport {
           rows: 24,
@@ -2861,7 +2861,7 @@ mod tests {
         create_if_missing: false,
         fail_if_exists: false,
         shell: "/bin/sh".into(),
-        environment: vec![("SHELL".to_owned(), "/bin/sh".to_owned())],
+        environment: vec![(std::ffi::OsString::from("SHELL"), std::ffi::OsString::from("/bin/sh"))],
         working_directory: std::env::current_dir().expect("current directory"),
         viewport: Viewport {
           rows: 24,
@@ -3014,7 +3014,7 @@ mod tests {
         create_if_missing: false,
         fail_if_exists: false,
         shell: "/bin/sh".into(),
-        environment: vec![("SHELL".to_owned(), "/bin/sh".to_owned())],
+        environment: vec![(std::ffi::OsString::from("SHELL"), std::ffi::OsString::from("/bin/sh"))],
         working_directory: directory.clone(),
         viewport: Viewport {
           rows: 24,
@@ -3068,7 +3068,7 @@ mod tests {
         create_if_missing: false,
         fail_if_exists: false,
         shell: "/bin/sh".into(),
-        environment: vec![("SHELL".to_owned(), "/bin/sh".to_owned())],
+        environment: vec![(std::ffi::OsString::from("SHELL"), std::ffi::OsString::from("/bin/sh"))],
         working_directory: working_directory.clone(),
         viewport: Viewport {
           rows: 24,
@@ -3140,7 +3140,7 @@ mod tests {
         protocol_version: zmux::protocol::PROTOCOL_VERSION,
         working_directory: directory.clone(),
         shell: "/bin/sh".into(),
-        environment: vec![("SHELL".to_owned(), "/bin/sh".to_owned())],
+        environment: vec![(std::ffi::OsString::from("SHELL"), std::ffi::OsString::from("/bin/sh"))],
       }),
     )
     .expect("send headless hello");
@@ -3286,7 +3286,7 @@ mod tests {
         protocol_version: zmux::protocol::PROTOCOL_VERSION,
         working_directory: directory.clone(),
         shell: "/bin/sh".into(),
-        environment: vec![("SHELL".to_owned(), "/bin/sh".to_owned())],
+        environment: vec![(std::ffi::OsString::from("SHELL"), std::ffi::OsString::from("/bin/sh"))],
       }),
     )
     .expect("send headless hello");

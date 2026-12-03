@@ -39,6 +39,7 @@ use crate::{
     Current,
     SystemInfo,
   },
+  shell,
   terminal_emulator::{
     EmulatorEvents,
     TerminalEmulator,
@@ -94,7 +95,7 @@ impl Pane {
     tab_id: u64,
     working_directory: &Path,
     shell: &Path,
-    environment: &[(String, String)],
+    environment: &[(std::ffi::OsString, std::ffi::OsString)],
     events: Sender<AppEvent>,
     trace: Trace,
   ) -> Result<Self, Box<dyn std::error::Error>> {
@@ -109,6 +110,8 @@ impl Pane {
       pair
         .slave
         .spawn_command(shell_command_builder(shell, working_directory, environment))?;
+    #[cfg(windows)]
+    assign_to_kill_on_close_job(&child);
     let mut reader = pair.master.try_clone_reader()?;
     let writer: SharedWriter = Arc::new(Mutex::new(pair.master.take_writer()?));
     let reader_trace = trace.clone();
@@ -180,13 +183,29 @@ impl Pane {
   /// using the terminal: normally the shell while idle and an interactive
   /// program such as `nvim` while it is running.
   pub fn foreground_process_name(&self) -> Option<String> {
-    Current::process_name(self.master.process_group_leader()?)
+    Current::process_name(self.foreground_pid()?)
   }
 
   /// Returns the working directory of the PTY's foreground process group, when
   /// the host platform exposes it.
   pub fn foreground_directory(&self) -> Option<PathBuf> {
-    Current::process_directory(self.master.process_group_leader()?)
+    Current::process_directory(self.foreground_pid()?)
+  }
+
+  /// Process whose name and directory describe this Tab.
+  ///
+  /// Unix PTYs expose a foreground process group; Windows/ConPTY has no
+  /// equivalent, so the shell child process itself stands in (the Windows
+  /// `SystemInfo` implementation walks down to its foreground descendant).
+  fn foreground_pid(&self) -> Option<u32> {
+    #[cfg(not(windows))]
+    {
+      self.master.process_group_leader().map(|pid| pid as u32)
+    }
+    #[cfg(windows)]
+    {
+      self.child.process_id()
+    }
   }
 
   pub fn send(&mut self, bytes: &[u8]) -> std::io::Result<()> {
@@ -249,17 +268,66 @@ impl Pane {
 fn shell_command_builder(
   shell: &Path,
   working_directory: &Path,
-  environment: &[(String, String)],
+  environment: &[(std::ffi::OsString, std::ffi::OsString)],
 ) -> CommandBuilder {
   let mut command = CommandBuilder::new(shell);
   for (key, value) in environment {
     command.env(key, value);
   }
   command.env(NESTED_CLIENT_ENV, "1");
-  #[cfg(not(windows))]
-  command.arg("-il");
+  for argument in shell::shell_arguments(shell) {
+    command.arg(argument);
+  }
   command.cwd(working_directory);
   command
+}
+
+/// Assigns the shell child to a Job Object that kills its whole process
+/// tree when the last handle closes, so dropping a Pane cannot orphan
+/// grandchildren (e.g. `nvim` inside `pwsh`). Best-effort: failure to
+/// create or assign the job must never prevent the shell from starting.
+#[cfg(windows)]
+fn assign_to_kill_on_close_job(child: &Box<dyn Child + Send>) {
+  use windows_sys::Win32::{
+    Foundation::HANDLE,
+    System::JobObjects::{
+      AssignProcessToJobObject,
+      CreateJobObjectW,
+      JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE,
+      JOBOBJECT_BASIC_LIMIT_INFORMATION,
+      JOBOBJECT_EXTENDED_LIMIT_INFORMATION,
+      JobObjectExtendedLimitInformation,
+      SetInformationJobObject,
+    },
+  };
+  // SAFETY: All pointers are null or point to zeroed, correctly typed
+  // structs; the handle comes from the child's own process handle.
+  unsafe {
+    let Some(raw) = child.as_raw_handle() else {
+      return;
+    };
+    let job: HANDLE = CreateJobObjectW(std::ptr::null(), std::ptr::null());
+    if job.is_null() {
+      return;
+    }
+    let mut limits = JOBOBJECT_EXTENDED_LIMIT_INFORMATION {
+      BasicLimitInformation: JOBOBJECT_BASIC_LIMIT_INFORMATION {
+        LimitFlags: JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE,
+        ..std::mem::zeroed()
+      },
+      ..std::mem::zeroed()
+    };
+    SetInformationJobObject(
+      job,
+      JobObjectExtendedLimitInformation,
+      &raw mut limits as *const _ as *const _,
+      std::mem::size_of::<JOBOBJECT_EXTENDED_LIMIT_INFORMATION>() as u32,
+    );
+    AssignProcessToJobObject(job, raw as HANDLE);
+    // The job handle is intentionally leaked: closing it (via
+    // JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE) when the Pane drops is what
+    // terminates the tree. The OS reclaims it with the process.
+  }
 }
 
 fn lock_writer(writer: &SharedWriter) -> MutexGuard<'_, Box<dyn Write + Send>> {
@@ -356,7 +424,7 @@ mod tests {
     let command = shell_command_builder(
       Path::new("/usr/bin/fish"),
       Path::new("/workspace/project"),
-      &[("SHELL".to_owned(), "/usr/bin/fish".to_owned())],
+      &[(std::ffi::OsString::from("SHELL"), std::ffi::OsString::from("/usr/bin/fish"))],
     );
 
     assert_eq!(command.get_argv()[0], OsStr::new("/usr/bin/fish"));
@@ -374,8 +442,8 @@ mod tests {
   fn shell_command_builder_sets_requested_working_directory() {
     let directory = Path::new("/workspace/project");
     let command = shell_command_builder(Path::new("/bin/sh"), directory, &[(
-      "SHELL".to_owned(),
-      "/bin/sh".to_owned(),
+      std::ffi::OsString::from("SHELL"),
+      std::ffi::OsString::from("/bin/sh"),
     )]);
 
     assert_eq!(command.get_cwd().map(|cwd| cwd.as_os_str()), Some(directory.as_os_str()));

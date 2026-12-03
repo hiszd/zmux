@@ -2342,4 +2342,5 @@ dependencies = [
  "unicode-segmentation",
  "unicode-width",
  "widestring",
+ "windows-sys 0.59.0",
 ]

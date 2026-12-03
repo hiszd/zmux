@@ -66,10 +66,8 @@ pub fn send_request(
     &ClientMessage::HeadlessHello(HeadlessHello {
       protocol_version: PROTOCOL_VERSION,
       working_directory: std::env::current_dir()?,
-      shell: std::env::var_os("SHELL")
-        .map(PathBuf::from)
-        .unwrap_or_else(|| PathBuf::from("/bin/sh")),
-      environment: std::env::vars().collect(),
+      shell: crate::shell::fallback_shell(),
+      environment: std::env::vars_os().collect(),
     }),
   )?;
   write_frame(&mut stream, &ClientMessage::HeadlessRequest { id: 1, request })?;
@@ -597,10 +595,8 @@ pub fn run(
     &ClientMessage::HeadlessHello(HeadlessHello {
       protocol_version: PROTOCOL_VERSION,
       working_directory,
-      shell: std::env::var_os("SHELL")
-        .map(PathBuf::from)
-        .unwrap_or_else(|| PathBuf::from("/bin/sh")),
-      environment: std::env::vars().collect(),
+      shell: crate::shell::fallback_shell(),
+      environment: std::env::vars_os().collect(),
     }),
   )?;
   let executor = Rc::new(RefCell::new(Executor {

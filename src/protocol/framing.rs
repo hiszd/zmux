@@ -11,7 +11,7 @@ use serde::{
 };
 
 /// Wire protocol version required by connected Clients.
-pub const PROTOCOL_VERSION: u16 = 16;
+pub const PROTOCOL_VERSION: u16 = 17;
 /// Maximum payload size accepted for one framed IPC message.
 pub const MAX_FRAME_BYTES: usize = 64 * 1024 * 1024;
 
@@ -38,7 +38,7 @@ pub struct ClientHello {
   /// Shell executable used for newly created Tabs.
   pub shell: std::path::PathBuf,
   /// Environment variables supplied to newly created shells.
-  pub environment: Vec<(String, String)>,
+  pub environment: Vec<(std::ffi::OsString, std::ffi::OsString)>,
   /// Initial working directory for a newly created Session.
   pub working_directory: std::path::PathBuf,
   /// Initial PTY dimensions requested by the Client.
@@ -131,7 +131,7 @@ pub struct HeadlessHello {
   /// Shell executable used for newly created Tabs.
   pub shell: std::path::PathBuf,
   /// Environment variables supplied to newly created shells.
-  pub environment: Vec<(String, String)>,
+  pub environment: Vec<(std::ffi::OsString, std::ffi::OsString)>,
 }
 
 /// Server operation requested by a headless Lua client.
@@ -278,7 +278,7 @@ pub enum AdminRequest {
     fail_if_exists: bool,
     working_directory: std::path::PathBuf,
     shell: std::path::PathBuf,
-    environment: Vec<(String, String)>,
+    environment: Vec<(std::ffi::OsString, std::ffi::OsString)>,
     viewport: Viewport,
   },
 }
@@ -531,7 +531,7 @@ mod tests {
       create_if_missing: false,
       fail_if_exists: false,
       shell: "/bin/sh".into(),
-      environment: vec![("SHELL".to_owned(), "/bin/sh".to_owned())],
+      environment: vec![(std::ffi::OsString::from("SHELL"), std::ffi::OsString::from("/bin/sh"))],
       working_directory: "/work/project".into(),
       viewport: Viewport {
         rows: 40,
@@ -581,7 +581,7 @@ mod tests {
       create_if_missing: false,
       fail_if_exists: false,
       shell: "/bin/sh".into(),
-      environment: vec![("SHELL".to_owned(), "/bin/sh".to_owned())],
+      environment: vec![(std::ffi::OsString::from("SHELL"), std::ffi::OsString::from("/bin/sh"))],
       working_directory: "/work/project".into(),
       viewport: Viewport {
         rows: 40,

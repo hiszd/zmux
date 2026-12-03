@@ -6,11 +6,11 @@ zmux reads three pieces of operating-system state through the `SystemInfo` trait
 
 | Query | Used for | Linux (implemented) |
 |---|---|---|
-| `process_name(pgid)` | Tab `process`, `TerminalInfoChanged` | `/proc/<pgid>/comm` |
-| `process_directory(pgid)` | Tab `directory`, `TerminalInfoChanged` | `readlink /proc/<pgid>/cwd` |
+| `process_name(pid)` | Tab `process`, `TerminalInfoChanged` | `/proc/<pid>/comm` |
+| `process_directory(pid)` | Tab `directory`, `TerminalInfoChanged` | `readlink /proc/<pid>/cwd` |
 | `host_name()` | Global `machine` | `/proc/sys/kernel/hostname` |
 
-`<pgid>` is the PTY's foreground process group, from `MasterPty::process_group_leader()` in `portable-pty`. `Pane::foreground_process_name` and `Pane::foreground_directory` in `src/pane/process.rs` call the trait; no other code should call OS APIs for these values.
+On Unix, `<pid>` is the PTY's foreground process group leader, from `MasterPty::process_group_leader()` in `portable-pty`. On Windows there is no foreground process group, so `<pid>` is the shell child's PID (`Child::process_id()`) and the Windows implementation descends to the shell's most recently started child process as the foreground proxy. `Pane::foreground_process_name` and `Pane::foreground_directory` in `src/pane/process.rs` call the trait; no other code should call OS APIs for these values.
 
 Every query returns `None` when unavailable. Lua then sees `nil`, and the code that builds Lua values must keep working.
 
@@ -20,7 +20,7 @@ Every query returns `None` when unavailable. Lua then sees `nil`, and the code t
 |---|---|
 | Linux | Implemented through `/proc`. |
 | macOS | Not implemented. Every query returns `None`. |
-| Windows | Not implemented. Every query returns `None`. |
+| Windows | Implemented through Win32 APIs (`CreateToolhelp32Snapshot`, `QueryFullProcessImageNameW`, PEB read via `NtQueryInformationProcess`, `GetComputerNameExW`). |
 | Other Unix (BSD) | Not implemented. Every query returns `None`. |
 
 The process and directory features are not complete on a platform until its implementation is in place.
@@ -35,13 +35,14 @@ The process and directory features are not complete on a platform until its impl
 - **Host name:** `gethostname`, or `sysctl kern.hostname`.
 - **Tests:** a test that the directory matches `std::env::current_dir()` for the test process, gated on the platform, as in `src/platform.rs`.
 
-### Windows
+### Windows (implemented)
 
-- **Foreground process group:** Windows has no POSIX process groups, and ConPTY does not expose a foreground job the way a Unix PTY does. Decide which process is "the Tab's program" first; this is the main open design question. Options include the shell's direct child, or the most recently created child of the shell.
-- **Process name:** the image name, for example `QueryFullProcessImageNameW`.
-- **Working directory:** read the target process's current directory. This needs `NtQueryInformationProcess` and a read of the remote PEB, or an equivalent supported API.
-- **Host name:** `GetComputerNameExW`.
-- **Path formatting:** check that directories are returned as native Windows paths and that Lua receives them consistently with other platforms.
+- **Foreground process:** Windows has no POSIX process groups and ConPTY exposes no foreground job, so the design decision was: the shell child is the root, and the most recently started direct child of the shell stands in for "the Tab's program" (falling back to the shell itself when it has no children). `Pane::foreground_pid` supplies the shell PID; `windows::foreground_descendant` refines it.
+- **Process name:** the image stem from `QueryFullProcessImageNameW` (e.g. `nvim` for `nvim.exe`).
+- **Working directory:** `NtQueryInformationProcess` (`ProcessBasicInformation`) gives the PEB address; the current directory is read from `PEB.ProcessParameters.CurrentDirectoryPath` with `ReadProcessMemory` (64-bit offsets; 32-bit returns `None`). There is no supported Win32 API for this.
+- **Host name:** `GetComputerNameExW(ComputerNameNetBIOS)`.
+- **Path formatting:** directories are native Windows paths; Lua receives them via `to_string_lossy`, so non-UTF-8 paths can be lossy (shared limitation with other platforms).
+- **Child cleanup:** shell children are assigned to a Job Object with `JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE`, so dropping a Tab reaps its whole process tree.
 
 ### Other Unix (BSD)
 

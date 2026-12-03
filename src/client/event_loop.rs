@@ -566,7 +566,7 @@ fn run_pre_attach_server_request(
       protocol_version: zmux::protocol::PROTOCOL_VERSION,
       working_directory: launch.working_directory,
       shell: current_shell(config.default_shell.as_deref()),
-      environment: std::env::vars().collect(),
+      environment: std::env::vars_os().collect(),
     }),
   )?;
   write_frame(&mut stream, &ClientMessage::HeadlessRequest { id: 1, request })?;
@@ -663,21 +663,7 @@ struct InitialConnection {
 /// directory, and PTY viewport. It then waits for both acceptance and the
 /// initial session state before returning.
 fn current_shell(configured_shell: Option<&Path>) -> PathBuf {
-  if let Some(shell) = configured_shell {
-    return shell.to_owned();
-  }
-  #[cfg(windows)]
-  {
-    std::env::var_os("COMSPEC")
-      .map(PathBuf::from)
-      .unwrap_or_else(|| PathBuf::from("cmd.exe"))
-  }
-  #[cfg(not(windows))]
-  {
-    std::env::var_os("SHELL")
-      .map(PathBuf::from)
-      .unwrap_or_else(|| PathBuf::from("sh"))
-  }
+  configured_shell.map_or_else(crate::shell::fallback_shell, Path::to_path_buf)
 }
 
 fn connect(
@@ -698,7 +684,7 @@ fn connect(
       create_if_missing,
       fail_if_exists,
       shell: current_shell(configured_shell),
-      environment: std::env::vars().collect(),
+      environment: std::env::vars_os().collect(),
       working_directory,
       viewport,
     }),
