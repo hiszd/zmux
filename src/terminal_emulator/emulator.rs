@@ -182,7 +182,18 @@ impl TerminalEmulator {
     let mut events = EmulatorEvents::default();
     for event in self.events.events.borrow_mut().drain(..) {
       match event {
-        Event::PtyWrite(text) => writer.write_all(text.as_bytes())?,
+        Event::PtyWrite(text) => {
+          // Alacritty answers DA1 with the fixed "?6c" (VT410). When OSC 52
+          // forwarding is offered, append parameter 52, the DA1 convention
+          // Neovim (and other applications) use to detect OSC 52 support
+          // without an XTGETTCAP fallback query.
+          let text = if self.osc52_advertised && text == "\x1b[?6c" {
+            "\x1b[?6;52c".to_owned()
+          } else {
+            text
+          };
+          writer.write_all(text.as_bytes())?;
+        }
         Event::Title(title) => {
           self.title = Some(title.clone());
           events.title = Some(title);
@@ -214,7 +225,8 @@ impl TerminalEmulator {
     Ok(events)
   }
 
-  /// Sets whether OSC 52 clipboard forwarding is advertised to applications.
+  /// Sets whether OSC 52 clipboard forwarding is advertised to applications
+  /// (DA1 parameter 52, XTGETTCAP `Ms`, and XTVERSION identity).
   pub fn set_osc52_advertised(&mut self, advertised: bool) { self.osc52_advertised = advertised; }
 
   /// Answers XTGETTCAP and XTVERSION queries, which Alacritty does not
@@ -555,6 +567,23 @@ mod tests {
       .process(&source.snapshot_replay(), &mut Vec::new())
       .expect("replay snapshot");
     assert_eq!(replica.encode_mouse(report), Some(b"\x1b[<0;1;1M".to_vec()));
+  }
+
+  #[test]
+  fn da1_advertises_osc52_only_when_offered() {
+    let mut terminal = TerminalEmulator::new(24, 80);
+    let mut response = Vec::new();
+    terminal
+      .process(b"\x1b[c", &mut response)
+      .expect("process query");
+    assert_eq!(response.as_slice(), b"\x1b[?6c");
+
+    terminal.set_osc52_advertised(true);
+    let mut response = Vec::new();
+    terminal
+      .process(b"\x1b[c", &mut response)
+      .expect("process query");
+    assert_eq!(response.as_slice(), b"\x1b[?6;52c");
   }
 
   #[test]

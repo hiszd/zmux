@@ -684,9 +684,11 @@ struct InitialConnection {
 fn pty_environment(osc52_forwarding: bool) -> Vec<(std::ffi::OsString, std::ffi::OsString)> {
   let mut environment: Vec<(std::ffi::OsString, std::ffi::OsString)> =
     std::env::vars_os().collect();
+  // Never inherit the marker from a parent zmux (or other) session: it must
+  // reflect only this Client's own `opt.set_clipboard`.
+  environment.retain(|(key, _)| key != zmux::protocol::OSC52_FORWARDING_ENV);
   if osc52_forwarding {
-    environment
-      .retain(|(key, _)| key != zmux::protocol::OSC52_FORWARDING_ENV && key != "TERM_PROGRAM");
+    environment.retain(|(key, _)| key != "TERM_PROGRAM");
     environment.push((
       std::ffi::OsString::from(zmux::protocol::OSC52_FORWARDING_ENV),
       std::ffi::OsString::from("1"),
