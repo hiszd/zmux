@@ -83,15 +83,18 @@ mod windows {
     Foundation::{
       CloseHandle,
       HANDLE,
+      INVALID_HANDLE_VALUE,
     },
     System::{
-      Diagnostics::ToolHelp::{
-        CreateToolhelp32Snapshot,
-        INVALID_HANDLE_VALUE,
-        PROCESSENTRY32W,
-        Process32FirstW,
-        Process32NextW,
-        TH32CS_SNAPPROCESS,
+      Diagnostics::{
+        Debug::ReadProcessMemory,
+        ToolHelp::{
+          CreateToolhelp32Snapshot,
+          PROCESSENTRY32W,
+          Process32FirstW,
+          Process32NextW,
+          TH32CS_SNAPPROCESS,
+        },
       },
       LibraryLoader::{
         GetProcAddress,
@@ -106,7 +109,6 @@ mod windows {
         PROCESS_QUERY_LIMITED_INFORMATION,
         PROCESS_VM_READ,
         QueryFullProcessImageNameW,
-        ReadProcessMemory,
       },
     },
   };
@@ -261,14 +263,17 @@ mod windows {
     const PARAMETERS_CURRENT_DIRECTORY_OFFSET: usize = 0x38;
 
     let ntdll_name: Vec<u16> = "ntdll.dll\0".encode_utf16().collect();
-    let module = LoadLibraryW(ntdll_name.as_ptr());
+    // SAFETY: `ntdll_name` is a valid NUL-terminated wide string for the call.
+    let module = unsafe { LoadLibraryW(ntdll_name.as_ptr()) };
     if module.is_null() {
       return None;
     }
     let name: Vec<u8> = b"NtQueryInformationProcess\0".to_vec();
-    let function = GetProcAddress(module, name.as_ptr())?;
+    // SAFETY: `name` is a valid NUL-terminated C string; `function` is the
+    // NtQueryInformationProcess export, matching the function-pointer type.
+    let function = unsafe { GetProcAddress(module, name.as_ptr()) }?;
     let query: NtQueryInformationProcess =
-      std::mem::transmute::<_, NtQueryInformationProcess>(function);
+      unsafe { std::mem::transmute::<_, NtQueryInformationProcess>(function) };
 
     let mut basic = ProcessBasicInformation {
       exit_status: 0,
@@ -278,61 +283,72 @@ mod windows {
       unique_process_id: 0,
       inherited_from_unique_process_id: 0,
     };
-    let status = query(
-      process,
-      PROCESS_BASIC_INFORMATION_CLASS,
-      &mut basic as *mut _ as *mut std::ffi::c_void,
-      std::mem::size_of::<ProcessBasicInformation>() as u32,
-      std::ptr::null_mut(),
-    );
+    // SAFETY: `basic` is correctly sized, typed storage for the query result.
+    let status = unsafe {
+      query(
+        process,
+        PROCESS_BASIC_INFORMATION_CLASS,
+        &mut basic as *mut _ as *mut std::ffi::c_void,
+        std::mem::size_of::<ProcessBasicInformation>() as u32,
+        std::ptr::null_mut(),
+      )
+    };
     if status != 0 || basic.peb_base_address.is_null() {
       return None;
     }
 
     let mut parameters: *mut std::ffi::c_void = std::ptr::null_mut();
     let mut read = 0_usize;
-    let ok = ReadProcessMemory(
-      process,
-      (basic.peb_base_address as usize + PEB_PROCESS_PARAMETERS_OFFSET) as *const _,
-      &mut parameters as *mut _ as *mut _,
-      std::mem::size_of::<*mut std::ffi::c_void>(),
-      &mut read,
-    );
+    let ok = unsafe {
+      ReadProcessMemory(
+        process,
+        (basic.peb_base_address as usize + PEB_PROCESS_PARAMETERS_OFFSET) as *const _,
+        &mut parameters as *mut _ as *mut _,
+        std::mem::size_of::<*mut std::ffi::c_void>(),
+        &mut read,
+      )
+    };
     if ok == 0 || parameters.is_null() {
       return None;
     }
 
     // UNICODE_STRING at CurrentDirectoryPath: Length (u16) then Buffer.
     let mut length = 0_u16;
-    let ok = ReadProcessMemory(
-      process,
-      (parameters as usize + PARAMETERS_CURRENT_DIRECTORY_OFFSET) as *const _,
-      &mut length as *mut _ as *mut _,
-      std::mem::size_of::<u16>(),
-      &mut read,
-    );
+    let ok = unsafe {
+      ReadProcessMemory(
+        process,
+        (parameters as usize + PARAMETERS_CURRENT_DIRECTORY_OFFSET) as *const _,
+        &mut length as *mut _ as *mut _,
+        std::mem::size_of::<u16>(),
+        &mut read,
+      )
+    };
     if ok == 0 || length == 0 {
       return None;
     }
     let mut buffer_ptr: *mut u16 = std::ptr::null_mut();
-    let ok = ReadProcessMemory(
-      process,
-      (parameters as usize + PARAMETERS_CURRENT_DIRECTORY_OFFSET + 8) as *const _,
-      &mut buffer_ptr as *mut _ as *mut _,
-      std::mem::size_of::<*mut u16>(),
-      &mut read,
-    );
+    let ok = unsafe {
+      ReadProcessMemory(
+        process,
+        (parameters as usize + PARAMETERS_CURRENT_DIRECTORY_OFFSET + 8) as *const _,
+        &mut buffer_ptr as *mut _ as *mut _,
+        std::mem::size_of::<*mut u16>(),
+        &mut read,
+      )
+    };
     if ok == 0 || buffer_ptr.is_null() {
       return None;
     }
     let mut buffer = vec![0_u16; (length / 2) as usize];
-    let ok = ReadProcessMemory(
-      process,
-      buffer_ptr as *const _,
-      buffer.as_mut_ptr() as *mut _,
-      length as usize,
-      &mut read,
-    );
+    let ok = unsafe {
+      ReadProcessMemory(
+        process,
+        buffer_ptr as *const _,
+        buffer.as_mut_ptr() as *mut _,
+        length as usize,
+        &mut read,
+      )
+    };
     if ok == 0 {
       return None;
     }

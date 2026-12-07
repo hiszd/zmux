@@ -79,7 +79,7 @@ pub struct Pane {
   replay: Vec<u8>,
   writer: SharedWriter,
   master: Box<dyn MasterPty + Send>,
-  child: Box<dyn Child + Send>,
+  child: Box<dyn Child + Send + Sync>,
   trace: Trace,
   /// Set once queued text can no longer be delivered: the process exited, the Pane was dropped, or a write failed.
   text_closed: Arc<AtomicBool>,
@@ -287,7 +287,7 @@ fn shell_command_builder(
 /// grandchildren (e.g. `nvim` inside `pwsh`). Best-effort: failure to
 /// create or assign the job must never prevent the shell from starting.
 #[cfg(windows)]
-fn assign_to_kill_on_close_job(child: &Box<dyn Child + Send>) {
+fn assign_to_kill_on_close_job(child: &Box<dyn Child + Send + Sync>) {
   use windows_sys::Win32::{
     Foundation::HANDLE,
     System::JobObjects::{

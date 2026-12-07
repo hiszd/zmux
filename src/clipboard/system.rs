@@ -1,9 +1,8 @@
-use std::{
-  io,
-  process::{
-    Command,
-    Stdio,
-  },
+use std::io;
+#[cfg(not(windows))]
+use std::process::{
+  Command,
+  Stdio,
 };
 
 pub trait ClipboardProvider {
@@ -20,21 +19,24 @@ impl ClipboardProvider for SystemClipboard {
     {
       return windows::read();
     }
-    #[cfg(all(unix, not(target_os = "macos")))]
-    let output = if std::env::var_os("WAYLAND_DISPLAY").is_some() {
-      Command::new("wl-paste").output()?
-    } else {
-      Command::new("xclip")
-        .args(["-selection", "clipboard", "-o"])
-        .output()?
-    };
-    #[cfg(target_os = "macos")]
-    let output = Command::new("pbpaste").output()?;
-    if output.status.success() {
-      String::from_utf8(output.stdout)
-        .map_err(|error| io::Error::new(io::ErrorKind::InvalidData, error))
-    } else {
-      Err(io::Error::other("clipboard read command failed"))
+    #[cfg(not(windows))]
+    {
+      #[cfg(all(unix, not(target_os = "macos")))]
+      let output = if std::env::var_os("WAYLAND_DISPLAY").is_some() {
+        Command::new("wl-paste").output()?
+      } else {
+        Command::new("xclip")
+          .args(["-selection", "clipboard", "-o"])
+          .output()?
+      };
+      #[cfg(target_os = "macos")]
+      let output = Command::new("pbpaste").output()?;
+      if output.status.success() {
+        String::from_utf8(output.stdout)
+          .map_err(|error| io::Error::new(io::ErrorKind::InvalidData, error))
+      } else {
+        Err(io::Error::other("clipboard read command failed"))
+      }
     }
   }
 
@@ -43,32 +45,36 @@ impl ClipboardProvider for SystemClipboard {
     {
       return windows::write(text);
     }
-    #[cfg(all(unix, not(target_os = "macos")))]
-    let mut command = if std::env::var_os("WAYLAND_DISPLAY").is_some() {
-      Command::new("wl-copy")
-    } else {
-      let mut command = Command::new("xclip");
-      command.args(["-selection", "clipboard"]);
-      command
-    };
-    #[cfg(target_os = "macos")]
-    let mut command = Command::new("pbcopy");
+    #[cfg(not(windows))]
+    {
+      #[cfg(all(unix, not(target_os = "macos")))]
+      let mut command = if std::env::var_os("WAYLAND_DISPLAY").is_some() {
+        Command::new("wl-copy")
+      } else {
+        let mut command = Command::new("xclip");
+        command.args(["-selection", "clipboard"]);
+        command
+      };
+      #[cfg(target_os = "macos")]
+      let mut command = Command::new("pbcopy");
 
-    let mut child = command.stdin(Stdio::piped()).spawn()?;
-    let mut stdin = child
-      .stdin
-      .take()
-      .ok_or_else(|| io::Error::other("clipboard stdin unavailable"))?;
-    stdin.write_all(text.as_bytes())?;
-    let status = child.wait()?;
-    if status.success() {
-      Ok(())
-    } else {
-      Err(io::Error::other("clipboard command failed"))
+      let mut child = command.stdin(Stdio::piped()).spawn()?;
+      let mut stdin = child
+        .stdin
+        .take()
+        .ok_or_else(|| io::Error::other("clipboard stdin unavailable"))?;
+      stdin.write_all(text.as_bytes())?;
+      let status = child.wait()?;
+      if status.success() {
+        Ok(())
+      } else {
+        Err(io::Error::other("clipboard command failed"))
+      }
     }
   }
 }
 
+#[cfg(not(windows))]
 use std::io::Write;
 
 #[cfg(windows)]

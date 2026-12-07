@@ -242,9 +242,10 @@ fn create_private_directory(path: &std::path::Path) -> io::Result<()> {
 
 #[cfg(test)]
 mod tests {
+  #[cfg(unix)]
+  use super::create_private_directory;
   use super::{
     Endpoint,
-    create_private_directory,
     validate_instance_name,
   };
 
