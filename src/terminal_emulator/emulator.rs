@@ -123,11 +123,19 @@ pub struct MouseReport {
   pub row: u16,
 }
 
+/// A clipboard-read request from an application: the OSC 52 selection it
+/// targets (`c` for the clipboard, `p` for the primary selection) and the
+/// formatter that encodes the reply for the application.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct ClipboardLoadRequest {
+  pub selection: char,
+}
+
 #[derive(Default)]
 pub struct EmulatorEvents {
   pub title: Option<String>,
   pub clipboard_stores: Vec<String>,
-  pub clipboard_loads: Vec<ClipboardFormatter>,
+  pub clipboard_loads: Vec<(ClipboardLoadRequest, ClipboardFormatter)>,
 }
 
 /// terminfo `Ms` capability value advertising OSC 52 clipboard forwarding:
@@ -212,7 +220,15 @@ impl TerminalEmulator {
           writer.write_all(response.as_bytes())?;
         }
         Event::ClipboardStore(_, text) => events.clipboard_stores.push(text),
-        Event::ClipboardLoad(_, format) => events.clipboard_loads.push(format),
+        Event::ClipboardLoad(kind, format) => {
+          let selection = match kind {
+            alacritty_terminal::term::ClipboardType::Clipboard => 'c',
+            alacritty_terminal::term::ClipboardType::Selection => 'p',
+          };
+          events
+            .clipboard_loads
+            .push((ClipboardLoadRequest { selection }, format));
+        }
         Event::ColorRequest(_, _)
         | Event::MouseCursorDirty
         | Event::CursorBlinkingChange

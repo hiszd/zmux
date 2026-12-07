@@ -43,7 +43,10 @@ use zmux::protocol::{
 };
 
 use crate::{
-  clipboard::ClipboardMode,
+  clipboard::{
+    ClipboardMode,
+    GetClipboardMode,
+  },
   input::{
     KeyMap,
     key_notation::{
@@ -105,6 +108,7 @@ pub struct AppConfig {
   pub keymap: KeyMap,
   pub cursor_shape: CursorShape,
   pub set_clipboard: ClipboardMode,
+  pub get_clipboard: GetClipboardMode,
   pub default_shell: Option<PathBuf>,
   pub prefix_key: KeyStroke,
   pub sequence_timeout: Duration,
@@ -2405,6 +2409,7 @@ fn load_config_with_source_path(
   let options = lua.create_table()?;
   options.set("cursor_shape", "block")?;
   options.set("set_clipboard", "on")?;
+  options.set("get_clipboard", "both")?;
   options.set("live_reload", false)?;
   options.set("prefix_key", "<C-Space>")?;
   options.set("sequence_timeout_ms", 700_u64)?;
@@ -2450,6 +2455,10 @@ fn load_config_with_source_path(
   let set_clipboard_value = options.get::<Option<String>>("set_clipboard")?;
   let set_clipboard = ClipboardMode::from_config(set_clipboard_value.as_deref().unwrap_or("on"))
     .map_err(mlua::Error::external)?;
+  let get_clipboard_value = options.get::<Option<String>>("get_clipboard")?;
+  let get_clipboard =
+    GetClipboardMode::from_config(get_clipboard_value.as_deref().unwrap_or("both"))
+      .map_err(mlua::Error::external)?;
   let live_reload = match options.get::<Value>("live_reload")? {
     Value::Nil => false,
     Value::Boolean(enabled) => enabled,
@@ -2469,6 +2478,7 @@ fn load_config_with_source_path(
     keymap,
     cursor_shape,
     set_clipboard,
+    get_clipboard,
     default_shell,
     prefix_key,
     sequence_timeout: Duration::from_millis(timeout_ms),
@@ -7827,6 +7837,20 @@ mod tests {
       ClipboardMode::System
     );
     assert!(load_config("opt.set_clipboard = 'bogus'").is_err());
+    assert_eq!(config.get_clipboard, GetClipboardMode::Both);
+    assert_eq!(
+      load_config("opt.get_clipboard = 'buffer'")
+        .expect("buffer clipboard")
+        .get_clipboard,
+      GetClipboardMode::Buffer
+    );
+    assert_eq!(
+      load_config("opt.get_clipboard = 'off'")
+        .expect("disabled clipboard")
+        .get_clipboard,
+      GetClipboardMode::Off
+    );
+    assert!(load_config("opt.get_clipboard = 'bogus'").is_err());
     assert_eq!(
       load_config("opt.sequence_timeout_ms = 0")
         .expect("infinite sequence timeout is supported")

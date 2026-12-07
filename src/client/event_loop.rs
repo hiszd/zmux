@@ -124,11 +124,18 @@ use zmux::{
   },
 };
 
-use super::config_reload::ConfigReloader;
+use super::{
+  config_reload::ConfigReloader,
+  osc52_input::{
+    self,
+    Osc52Reply,
+  },
+};
 use crate::{
   clipboard::{
     ClipboardMode,
-    read_clipboard,
+    GetClipboardMode,
+    Osc52Clipboard,
     write_clipboard,
   },
   input::{
@@ -185,6 +192,16 @@ pub fn run(
   let trace = Trace::from_environment();
   trace.operation("client", "starting");
   trace.mark("client-start");
+  let osc52_advertised = config.set_clipboard.forwards_osc52() || config.get_clipboard.enabled();
+  // Splice stdin through a pty so OSC 52 clipboard-read replies from the
+  // outer terminal can be observed (crossterm has no event for them). On
+  // failure, reads degrade to the cache fallback.
+  let (osc52_sender, osc52_receiver) = mpsc::channel::<Osc52Reply>();
+  if config.get_clipboard.allows_request()
+    && let Err(error) = osc52_input::install(osc52_sender)
+  {
+    trace.error("client.osc52_input_splice", &error);
+  }
   let size = crossterm::terminal::size().inspect_err(|error| {
     trace.error("client.terminal_size", error);
   })?;
@@ -220,7 +237,7 @@ pub fn run(
     launch.working_directory.clone(),
     viewport,
     config.default_shell.as_deref(),
-    config.set_clipboard.forwards_osc52(),
+    osc52_advertised,
   )
   .inspect_err(|error| {
     trace.error("client.connect", error.as_ref());
@@ -231,6 +248,7 @@ pub fn run(
   );
   let stream = Arc::new(connection.stream);
   let (event_sender, receiver) = mpsc::channel();
+  spawn_osc52_forwarder(osc52_receiver, event_sender.clone(), trace.clone())?;
   spawn_server_reader(Arc::clone(&stream), event_sender.clone(), trace.clone())?;
   let request_sender = spawn_server_writer(stream, event_sender.clone(), trace.clone())?;
   let input_stop = Arc::new(AtomicBool::new(false));
@@ -799,6 +817,31 @@ struct ClientSession {
   created_callbacks: HashMap<u64, u64>,
   /// Where clipboard writes are delivered (`opt.set_clipboard`).
   set_clipboard: ClipboardMode,
+  /// How application clipboard-read requests are answered
+  /// (`opt.get_clipboard`).
+  get_clipboard: GetClipboardMode,
+  /// Last text written to the clipboard; answers `buffer` reads without
+  /// querying the outer terminal.
+  clipboard_cache: Option<String>,
+  /// Outstanding OSC 52 read query sent to the outer terminal, if any.
+  pending_osc52: Option<PendingOsc52Request>,
+}
+
+/// An OSC 52 read query awaiting the outer terminal's reply.
+struct PendingOsc52Request {
+  tab_id: u64,
+  formatter: std::sync::Arc<dyn Fn(&str) -> String + Sync + Send>,
+  deadline: Instant,
+}
+
+/// Outcome of checking an outstanding OSC 52 read query against its deadline.
+enum Osc52Expiry {
+  /// No request, or not yet expired.
+  None,
+  /// Expired and answered from the cache; PTY input for the tab.
+  Answered(u64, Vec<u8>),
+  /// Expired with no cache fallback.
+  Unanswered,
 }
 
 impl ClientSession {
@@ -824,6 +867,9 @@ impl ClientSession {
       previous_session_id: None,
       created_callbacks: HashMap::new(),
       set_clipboard: ClipboardMode::default(),
+      get_clipboard: GetClipboardMode::default(),
+      clipboard_cache: None,
+      pending_osc52: None,
     }
   }
 
@@ -902,15 +948,53 @@ impl ClientSession {
       Ok(events) => events,
       Err(_) => return Vec::new(),
     };
-    events
-      .clipboard_loads
-      .into_iter()
-      .filter_map(|format| {
-        read_clipboard(self.set_clipboard)
-          .ok()
-          .map(|text| format(&text).into_bytes())
-      })
-      .collect()
+    let mut inputs = Vec::new();
+    for (request, format) in events.clipboard_loads {
+      match self.get_clipboard {
+        GetClipboardMode::Off => {}
+        GetClipboardMode::Buffer => {
+          if let Some(text) = &self.clipboard_cache {
+            inputs.push(format(text).into_bytes());
+          }
+        }
+        GetClipboardMode::Request | GetClipboardMode::Both => {
+          let _ = Osc52Clipboard::write_query(request.selection);
+          self.pending_osc52 = Some(PendingOsc52Request {
+            tab_id,
+            formatter: format,
+            deadline: Instant::now() + Duration::from_secs(10),
+          });
+        }
+      }
+    }
+    inputs
+  }
+
+  /// Answers the outstanding OSC 52 read query, if any, with the outer
+  /// terminal's reply, returning PTY input for the requesting tab.
+  fn fulfill_osc52(&mut self, _selection: char, text: String) -> Option<(u64, Vec<u8>)> {
+    let pending = self.pending_osc52.take()?;
+    Some((pending.tab_id, (pending.formatter)(&text).into_bytes()))
+  }
+
+  /// Expires an outstanding OSC 52 read query past its deadline. Falls back
+  /// to the cache when allowed; otherwise reports whether a request expired
+  /// unanswered.
+  fn expire_osc52(&mut self) -> Osc52Expiry {
+    let expired = self
+      .pending_osc52
+      .as_ref()
+      .is_some_and(|pending| Instant::now() >= pending.deadline);
+    if !expired {
+      return Osc52Expiry::None;
+    }
+    let pending = self.pending_osc52.take().expect("checked pending");
+    if self.get_clipboard.allows_buffer()
+      && let Some(text) = &self.clipboard_cache
+    {
+      return Osc52Expiry::Answered(pending.tab_id, (pending.formatter)(text).into_bytes());
+    }
+    Osc52Expiry::Unanswered
   }
 
   /// Builds the public application snapshot exposed to Lua callbacks.
@@ -1065,6 +1149,9 @@ enum ClientEvent {
   Server(ServerMessage),
   /// A recoverable terminal input reader failure.
   InputError(String),
+  /// OSC 52 clipboard-read reply from the outer terminal, picked up by the
+  /// input splice (`selection`, decoded text).
+  Osc52Response(Osc52Reply),
 }
 
 /// Creates the synthetic lifecycle events emitted after the initial handshake.
@@ -1180,10 +1267,10 @@ fn run_event_loop(
 ) -> Result<(), Box<dyn std::error::Error>> {
   trace.mark("client-attached");
   session.set_clipboard = config.set_clipboard;
+  session.get_clipboard = config.get_clipboard;
+  let osc52_advertised = config.set_clipboard.forwards_osc52() || config.get_clipboard.enabled();
   for terminal in session.terminals.values_mut() {
-    terminal
-      .emulator
-      .set_osc52_advertised(config.set_clipboard.forwards_osc52());
+    terminal.emulator.set_osc52_advertised(osc52_advertised);
   }
   let size = terminal.size()?;
   let mut outer_size = (size.width, size.height);
@@ -1533,6 +1620,16 @@ fn run_event_loop(
           break 'event_loop;
         }
       }
+      Ok(ClientEvent::Osc52Response((selection, text))) => {
+        trace.mark(&format!(
+          "client-osc52-response-received pending={} selection={selection}",
+          session.pending_osc52.is_some()
+        ));
+        if let Some((tab_id, input)) = session.fulfill_osc52(selection, text) {
+          let _ = tab_id;
+          send_request(&sender, &mut next_request_id, ClientRequest::Input(input))?;
+        }
+      }
       Ok(ClientEvent::InputError(message)) => {
         let effects = report_recoverable_message(
           &mut ClientContext {
@@ -1554,6 +1651,19 @@ fn run_event_loop(
       }
       Err(RecvTimeoutError::Timeout) => {
         let now = Instant::now();
+        match session.expire_osc52() {
+          Osc52Expiry::Answered(tab_id, input) => {
+            let _ = tab_id;
+            send_request(&sender, &mut next_request_id, ClientRequest::Input(input))?;
+          }
+          Osc52Expiry::Unanswered => {
+            let message = "OSC 52 clipboard request timed out".to_owned();
+            if session.set_last_error(Some(message.clone())) {
+              needs_draw = true;
+            }
+          }
+          Osc52Expiry::None => {}
+        }
         needs_draw |= config.lua.expire_ui_toasts(now);
         let mut lifecycle_effects = execute_pending_ui_lifecycle_callbacks(&mut ClientContext {
           session: &mut session,
@@ -1751,6 +1861,25 @@ fn drain_pending_input(trace: &Trace) -> io::Result<usize> {
   Ok(count)
 }
 
+/// Forwards OSC 52 clipboard-read replies from the input splice into the
+/// main client event channel.
+fn spawn_osc52_forwarder(
+  receiver: mpsc::Receiver<Osc52Reply>,
+  sender: Sender<ClientEvent>,
+  trace: Trace,
+) -> io::Result<thread::JoinHandle<()>> {
+  thread::Builder::new()
+    .name("zmux-osc52-forwarder".to_owned())
+    .spawn(move || {
+      while let Ok(reply) = receiver.recv() {
+        trace.mark("osc52-forwarder-reply");
+        if sender.send(ClientEvent::Osc52Response(reply)).is_err() {
+          break;
+        }
+      }
+    })
+}
+
 fn spawn_input_reader(
   sender: Sender<ClientEvent>,
   stop: Arc<AtomicBool>,
@@ -1827,6 +1956,8 @@ fn handle_server_message(message: ServerMessage, session: &mut ClientSession) ->
           effects.events.push(last_error_changed_event());
         }
         effects.recoverable_errors.push(error_message);
+      } else {
+        session.clipboard_cache = Some(text);
       }
       effects
     }
@@ -2344,10 +2475,11 @@ fn handle_mouse_event(
         && let Some(terminal) = context.session.active_terminal()
       {
         let text = terminal.emulator.selected_text(selection);
-        if !text.is_empty()
-          && let Err(error) = write_clipboard(context.session.set_clipboard, &text)
-        {
-          return Ok(report_recoverable_error(context, "selection copy", &error));
+        if !text.is_empty() {
+          if let Err(error) = write_clipboard(context.session.set_clipboard, &text) {
+            return Ok(report_recoverable_error(context, "selection copy", &error));
+          }
+          context.session.clipboard_cache = Some(text);
         }
       }
     }
@@ -3115,10 +3247,11 @@ fn activate_reloaded_config(
   *dispatcher =
     KeyDispatcher::new(candidate.prefix_key, candidate.sequence_timeout, candidate.keymap.clone());
   session.set_clipboard = candidate.set_clipboard;
+  session.get_clipboard = candidate.get_clipboard;
+  let osc52_advertised =
+    candidate.set_clipboard.forwards_osc52() || candidate.get_clipboard.enabled();
   for terminal in session.terminals.values_mut() {
-    terminal
-      .emulator
-      .set_osc52_advertised(candidate.set_clipboard.forwards_osc52());
+    terminal.emulator.set_osc52_advertised(osc52_advertised);
   }
   *config = candidate;
   session.which_key_options = options.which;

@@ -8,6 +8,10 @@ opt.cursor_shape = "block"
 -- and OSC 52 to the outer terminal (so copying works over SSH), "external"
 -- only OSC 52, "off" only the local system clipboard.
 opt.set_clipboard = "on"
+-- How application clipboard-read requests are answered: "both" queries the
+-- outer terminal first and falls back to the last copied text, "request"
+-- only queries, "buffer" only uses the last copied text, "off" ignores them.
+opt.get_clipboard = "both"
 -- Watch this config file for changes while attached; disabled by default.
 opt.live_reload = false
 -- Shell executable for newly created sessions. If omitted, $SHELL is used

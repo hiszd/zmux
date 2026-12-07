@@ -599,6 +599,7 @@
 ---@field notify? ZmuxNotificationOptions Notification defaults, including per-level dismissal durations.
 ---@field cursor_shape? "block"|"underline"|"bar"
 ---@field set_clipboard? "on"|"external"|"off" Where clipboard writes go: "on" writes both the local system clipboard and OSC 52 to the outer terminal, "external" only OSC 52, "off" only the local system clipboard. Defaults to "on".
+---@field get_clipboard? "both"|"request"|"buffer"|"off" How application clipboard-read requests are answered: "both" queries the outer terminal first and falls back to the last copied text, "request" only queries, "buffer" only uses the last copied text, "off" ignores them. Defaults to "both".
 ---@field live_reload? boolean Watch the active Client's config file for changes; defaults to false.
 ---@field default_shell? string Shell executable for newly created sessions. Defaults to $SHELL on Unix; on Windows zmux prefers pwsh, then powershell, then cmd.exe.
 ---@field prefix_key? string Prefix key in neovim notation. Defaults to <C-Space>.
