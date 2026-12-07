@@ -101,6 +101,9 @@ struct ServerSession {
   clients: HashSet<u64>,
   last_pty_size: Viewport,
   shell: ShellConfig,
+  /// Whether attached Clients forward clipboard writes as OSC 52; PTY
+  /// emulators advertise it to applications when true.
+  osc52_forwarding: bool,
 }
 
 struct ClientConnection {
@@ -562,6 +565,12 @@ impl ServerState {
     });
     if let Some(session) = self.session_mut(&session_name) {
       session.clients.insert(client_id);
+      if osc52_forwarding(&hello.environment) && !session.osc52_forwarding {
+        session.osc52_forwarding = true;
+        for tab in session.tabs.values_mut() {
+          tab.pane.set_osc52_advertised(true);
+        }
+      }
     }
     let previous_size = self
       .session(&session_name)
@@ -621,7 +630,8 @@ impl ServerState {
     let workspace_id = WorkspaceId::new(self.allocate_workspace_id()?);
     let tab_id = TabId::new(self.allocate_tab_id()?);
     let pty_size = sanitize_viewport(size);
-    let pane = Pane::shell(
+    let forwarding = osc52_forwarding(environment);
+    let mut pane = Pane::shell(
       pty_size.rows,
       pty_size.columns,
       tab_id.get(),
@@ -631,6 +641,7 @@ impl ServerState {
       self.pty_events.clone(),
       self.trace.clone(),
     )?;
+    pane.set_osc52_advertised(forwarding);
     let mut workspace =
       Workspace::new(workspace_id, working_directory.to_path_buf(), workspace_name);
     workspace.add_tab(tab_id);
@@ -656,6 +667,7 @@ impl ServerState {
         executable: shell.to_owned(),
         environment: environment.to_owned(),
       },
+      osc52_forwarding: forwarding,
     });
     Ok(name)
   }
@@ -926,7 +938,7 @@ impl ServerState {
       (workspace.working_directory().to_path_buf(), session.last_pty_size, session.shell.clone())
     };
     let id = TabId::new(self.allocate_tab_id().map_err(|error| error.to_string())?);
-    let pane = Pane::shell(
+    let mut pane = Pane::shell(
       pty_size.rows,
       pty_size.columns,
       id.get(),
@@ -937,6 +949,7 @@ impl ServerState {
       self.trace.clone(),
     )
     .map_err(|error| error.to_string())?;
+    pane.set_osc52_advertised(osc52_forwarding(&shell.environment));
     let session = self
       .session_mut(number)
       .ok_or_else(|| "Session no longer exists".to_owned())?;
@@ -1075,7 +1088,7 @@ impl ServerState {
       (session.last_pty_size, session.shell.clone(), name)
     };
     let tab_id = TabId::new(self.allocate_tab_id().map_err(|error| error.to_string())?);
-    let pane = Pane::shell(
+    let mut pane = Pane::shell(
       size.rows,
       size.columns,
       tab_id.get(),
@@ -1086,6 +1099,7 @@ impl ServerState {
       self.trace.clone(),
     )
     .map_err(|error| error.to_string())?;
+    pane.set_osc52_advertised(osc52_forwarding(&shell.environment));
     let workspace_id = WorkspaceId::new(
       self
         .allocate_workspace_id()
@@ -1780,6 +1794,15 @@ impl ServerSession {
       })
       .collect()
   }
+}
+
+/// Whether the Client that supplied `environment` forwards clipboard writes
+/// to the outer terminal as OSC 52, and so wants it advertised to PTY
+/// applications.
+fn osc52_forwarding(environment: &[(std::ffi::OsString, std::ffi::OsString)]) -> bool {
+  environment
+    .iter()
+    .any(|(key, value)| key == zmux::protocol::OSC52_FORWARDING_ENV && value == "1")
 }
 
 fn sanitize_viewport(viewport: Viewport) -> Viewport {

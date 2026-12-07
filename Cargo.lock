@@ -2325,6 +2325,7 @@ name = "zmux"
 version = "0.1.0"
 dependencies = [
  "alacritty_terminal",
+ "base64",
  "bincode 1.3.3",
  "bincode 2.0.1",
  "crossterm",

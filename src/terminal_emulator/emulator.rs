@@ -46,6 +46,38 @@ impl EventListener for EventProxy {
 
 type ClipboardFormatter = Arc<dyn Fn(&str) -> String + Sync + Send + 'static>;
 
+fn find_subslice(haystack: &[u8], needle: &[u8]) -> Option<usize> {
+  haystack
+    .windows(needle.len())
+    .position(|window| window == needle)
+}
+
+fn hex_encode(bytes: &[u8]) -> String {
+  const HEX: &[u8; 16] = b"0123456789abcdef";
+  let mut encoded = String::with_capacity(bytes.len() * 2);
+  for byte in bytes {
+    encoded.push(HEX[(byte >> 4) as usize] as char);
+    encoded.push(HEX[(byte & 0x0f) as usize] as char);
+  }
+  encoded
+}
+
+fn hex_decode(text: &[u8]) -> Option<Vec<u8>> {
+  if text.len() % 2 != 0 {
+    return None;
+  }
+  let digit = |byte: u8| match byte {
+    b'0'..=b'9' => Some(byte - b'0'),
+    b'a'..=b'f' => Some(byte - b'a' + 10),
+    b'A'..=b'F' => Some(byte - b'A' + 10),
+    _ => None,
+  };
+  text
+    .chunks_exact(2)
+    .map(|chunk| Some((digit(chunk[0])? << 4) | digit(chunk[1])?))
+    .collect()
+}
+
 /// The kind of pointer activity a PTY application must have requested.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum MouseActivity {
@@ -98,11 +130,24 @@ pub struct EmulatorEvents {
   pub clipboard_loads: Vec<ClipboardFormatter>,
 }
 
+/// terminfo `Ms` capability value advertising OSC 52 clipboard forwarding:
+/// set the clipboard selection (`%p1`) to the base64 text (`%p2`).
+const MS_CAPABILITY: &str = "\x1b]52;%p1%s;%p2%s\x07";
+/// XTGETTCAP query introducer (`ESC P + q`).
+const XTGETTCAP_START: &[u8] = b"\x1bP+q";
+/// XTVERSION query (`CSI > q`).
+const XTVERSION_QUERY: &[u8] = b"\x1b[>q";
+
 pub struct TerminalEmulator {
   term: Term<EventProxy>,
   parser: Processor,
   events: EventProxy,
   title: Option<String>,
+  /// Whether OSC 52 clipboard forwarding is offered to applications, as
+  /// advertised in response to XTGETTCAP `Ms` and XTVERSION queries.
+  osc52_advertised: bool,
+  /// Trailing bytes of a capability query split across `process` calls.
+  query_buffer: Vec<u8>,
 }
 
 impl TerminalEmulator {
@@ -122,6 +167,8 @@ impl TerminalEmulator {
       parser: Processor::new(),
       events,
       title: None,
+      osc52_advertised: false,
+      query_buffer: Vec::new(),
     }
   }
 
@@ -130,6 +177,7 @@ impl TerminalEmulator {
     bytes: &[u8],
     writer: &mut dyn Write,
   ) -> std::io::Result<EmulatorEvents> {
+    self.handle_capability_queries(bytes, writer)?;
     self.parser.advance(&mut self.term, bytes);
     let mut events = EmulatorEvents::default();
     for event in self.events.events.borrow_mut().drain(..) {
@@ -164,6 +212,70 @@ impl TerminalEmulator {
       }
     }
     Ok(events)
+  }
+
+  /// Sets whether OSC 52 clipboard forwarding is advertised to applications.
+  pub fn set_osc52_advertised(&mut self, advertised: bool) { self.osc52_advertised = advertised; }
+
+  /// Answers XTGETTCAP and XTVERSION queries, which Alacritty does not
+  /// implement. This is how applications such as Neovim learn that the
+  /// terminal offers OSC 52 (`Ms`) forwarding, and that it is `zmux`.
+  fn handle_capability_queries(
+    &mut self,
+    bytes: &[u8],
+    writer: &mut dyn Write,
+  ) -> std::io::Result<()> {
+    self.query_buffer.extend_from_slice(bytes);
+    let mut buffer = std::mem::take(&mut self.query_buffer);
+    loop {
+      let Some(start) = find_subslice(&buffer, XTGETTCAP_START) else {
+        break;
+      };
+      let payload_start = start + XTGETTCAP_START.len();
+      let Some(end_offset) = find_subslice(&buffer[payload_start..], b"\x1b\\") else {
+        // Incomplete query split across calls; retain it for the next chunk.
+        buffer.drain(..start);
+        self.query_buffer = buffer;
+        return Ok(());
+      };
+      let payload_end = payload_start + end_offset;
+      let response = self.xtgettcap_response(&buffer[payload_start..payload_end]);
+      buffer.drain(..payload_end + 2);
+      writer.write_all(&response)?;
+    }
+    if self.osc52_advertised && find_subslice(&buffer, XTVERSION_QUERY).is_some() {
+      writer.write_all(format!("\x1b>zmux;{}y", env!("CARGO_PKG_VERSION")).as_bytes())?;
+    }
+    // Retain only a trailing partial query introducer for the next chunk.
+    let keep = (1..XTGETTCAP_START.len())
+      .rev()
+      .find(|&len| buffer.ends_with(&XTGETTCAP_START[..len]))
+      .unwrap_or(0);
+    buffer.drain(..buffer.len() - keep);
+    self.query_buffer = buffer;
+    Ok(())
+  }
+
+  /// Builds the XTGETTCAP response (`DCS 1 + r <hex> ST`) for a hex-encoded
+  /// query payload of `;`-separated capability names. Only `Ms` has a value;
+  /// every other capability is reported as unsupported (empty value).
+  fn xtgettcap_response(&self, payload: &[u8]) -> Vec<u8> {
+    let names = hex_decode(payload).unwrap_or_default();
+    let mut entries = Vec::new();
+    for name in names.split(|byte| *byte == b';') {
+      let name = String::from_utf8_lossy(name);
+      let value = if name == "Ms" && self.osc52_advertised {
+        MS_CAPABILITY
+      } else {
+        ""
+      };
+      entries.push(format!("{name}={value}"));
+    }
+    let body = entries.join(";");
+    let mut response = b"\x1bP1+r".to_vec();
+    response.extend_from_slice(hex_encode(body.as_bytes()).as_bytes());
+    response.extend_from_slice(b"\x1b\\");
+    response
   }
 
   pub fn resize(&mut self, rows: u16, columns: u16) {
@@ -443,6 +555,48 @@ mod tests {
       .process(&source.snapshot_replay(), &mut Vec::new())
       .expect("replay snapshot");
     assert_eq!(replica.encode_mouse(report), Some(b"\x1b[<0;1;1M".to_vec()));
+  }
+
+  #[test]
+  fn xtgettcap_advertises_ms_only_when_osc52_is_offered() {
+    // XTGETTCAP query for the hex encoding of "Ms".
+    let query = b"\x1bP+q4d73\x1b\\";
+    let mut terminal = TerminalEmulator::new(2, 10);
+    let mut response = Vec::new();
+    terminal
+      .process(query, &mut response)
+      .expect("process query");
+    // "Ms=" (empty value) when not advertised.
+    assert_eq!(response, b"\x1bP1+r4d733d\x1b\\");
+
+    terminal.set_osc52_advertised(true);
+    let mut response = Vec::new();
+    terminal
+      .process(query, &mut response)
+      .expect("process query");
+    // "Ms=<MS_CAPABILITY>" when advertised.
+    let expected_body = format!("Ms={}", super::MS_CAPABILITY);
+    let mut expected = b"\x1bP1+r".to_vec();
+    expected.extend_from_slice(super::hex_encode(expected_body.as_bytes()).as_bytes());
+    expected.extend_from_slice(b"\x1b\\");
+    assert_eq!(response, expected);
+  }
+
+  #[test]
+  fn xtversion_identifies_zmux_only_when_advertised() {
+    let mut terminal = TerminalEmulator::new(2, 10);
+    let mut response = Vec::new();
+    terminal
+      .process(b"\x1b[>q", &mut response)
+      .expect("process query");
+    assert!(response.is_empty());
+
+    terminal.set_osc52_advertised(true);
+    let mut response = Vec::new();
+    terminal
+      .process(b"\x1b[>q", &mut response)
+      .expect("process query");
+    assert_eq!(response, format!("\x1b>zmux;{}y", env!("CARGO_PKG_VERSION")).into_bytes());
   }
 
   #[test]

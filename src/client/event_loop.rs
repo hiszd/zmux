@@ -127,8 +127,9 @@ use zmux::{
 use super::config_reload::ConfigReloader;
 use crate::{
   clipboard::{
-    ClipboardProvider,
-    SystemClipboard,
+    ClipboardMode,
+    read_clipboard,
+    write_clipboard,
   },
   input::{
     KeyDispatcher,
@@ -219,6 +220,7 @@ pub fn run(
     launch.working_directory.clone(),
     viewport,
     config.default_shell.as_deref(),
+    config.set_clipboard.forwards_osc52(),
   )
   .inspect_err(|error| {
     trace.error("client.connect", error.as_ref());
@@ -671,15 +673,39 @@ struct InitialConnection {
   terminals: Vec<TerminalSnapshot>,
 }
 
+/// Builds the environment supplied to newly created PTY shells.
+///
+/// When OSC 52 forwarding is offered, PTY applications are told so through
+/// the environment: `ZMUX_OSC52=1` lets the Server advertise `Ms` via
+/// XTGETTCAP, and `TERM_PROGRAM=zmux` identifies the terminal. `$TERM` is
+/// left inherited so applications keep the terminfo behavior of the outer
+/// terminal; runtime capability queries (XTGETTCAP) are the authoritative
+/// signal.
+fn pty_environment(osc52_forwarding: bool) -> Vec<(std::ffi::OsString, std::ffi::OsString)> {
+  let mut environment: Vec<(std::ffi::OsString, std::ffi::OsString)> =
+    std::env::vars_os().collect();
+  if osc52_forwarding {
+    environment
+      .retain(|(key, _)| key != zmux::protocol::OSC52_FORWARDING_ENV && key != "TERM_PROGRAM");
+    environment.push((
+      std::ffi::OsString::from(zmux::protocol::OSC52_FORWARDING_ENV),
+      std::ffi::OsString::from("1"),
+    ));
+    environment.push((std::ffi::OsString::from("TERM_PROGRAM"), std::ffi::OsString::from("zmux")));
+  }
+  environment
+}
+
+fn current_shell(configured_shell: Option<&Path>) -> PathBuf {
+  configured_shell.map_or_else(crate::shell::fallback_shell, Path::to_path_buf)
+}
+
 /// Connects to the server and completes the client handshake.
 ///
 /// The client sends its protocol version, optional session target, working
 /// directory, and PTY viewport. It then waits for both acceptance and the
 /// initial session state before returning.
-fn current_shell(configured_shell: Option<&Path>) -> PathBuf {
-  configured_shell.map_or_else(crate::shell::fallback_shell, Path::to_path_buf)
-}
-
+#[allow(clippy::too_many_arguments)] // Handshake fields mirror ClientHello.
 fn connect(
   endpoint: &Endpoint,
   session_name: Option<String>,
@@ -688,6 +714,7 @@ fn connect(
   working_directory: PathBuf,
   viewport: Viewport,
   configured_shell: Option<&Path>,
+  osc52_forwarding: bool,
 ) -> Result<InitialConnection, Box<dyn std::error::Error>> {
   let mut stream = transport::connect(endpoint)?;
   write_frame(
@@ -698,7 +725,7 @@ fn connect(
       create_if_missing,
       fail_if_exists,
       shell: current_shell(configured_shell),
-      environment: std::env::vars_os().collect(),
+      environment: pty_environment(osc52_forwarding),
       working_directory,
       viewport,
     }),
@@ -768,6 +795,8 @@ struct ClientSession {
   previous_session_id: Option<u64>,
   /// Lua callback tokens keyed by the request whose created-item id they await.
   created_callbacks: HashMap<u64, u64>,
+  /// Where clipboard writes are delivered (`opt.set_clipboard`).
+  set_clipboard: ClipboardMode,
 }
 
 impl ClientSession {
@@ -792,6 +821,7 @@ impl ClientSession {
       pending_shutdown: None,
       previous_session_id: None,
       created_callbacks: HashMap::new(),
+      set_clipboard: ClipboardMode::default(),
     }
   }
 
@@ -870,11 +900,14 @@ impl ClientSession {
       Ok(events) => events,
       Err(_) => return Vec::new(),
     };
-    let clipboard = SystemClipboard;
     events
       .clipboard_loads
       .into_iter()
-      .filter_map(|format| clipboard.read().ok().map(|text| format(&text).into_bytes()))
+      .filter_map(|format| {
+        read_clipboard(self.set_clipboard)
+          .ok()
+          .map(|text| format(&text).into_bytes())
+      })
       .collect()
   }
 
@@ -1144,6 +1177,12 @@ fn run_event_loop(
   trace: Trace,
 ) -> Result<(), Box<dyn std::error::Error>> {
   trace.mark("client-attached");
+  session.set_clipboard = config.set_clipboard;
+  for terminal in session.terminals.values_mut() {
+    terminal
+      .emulator
+      .set_osc52_advertised(config.set_clipboard.forwards_osc52());
+  }
   let size = terminal.size()?;
   let mut outer_size = (size.width, size.height);
   let mut ui_options = traced_lua(&trace, "lua.sync_options initial", config.lua.sync_options())?;
@@ -1780,7 +1819,7 @@ fn handle_server_message(message: ServerMessage, session: &mut ClientSession) ->
         redraw: true,
         ..Effects::default()
       };
-      if let Err(error) = SystemClipboard.write(&text) {
+      if let Err(error) = write_clipboard(session.set_clipboard, &text) {
         let error_message = format!("clipboard: {error}");
         if session.set_last_error(Some(error_message.clone())) {
           effects.events.push(last_error_changed_event());
@@ -2304,7 +2343,7 @@ fn handle_mouse_event(
       {
         let text = terminal.emulator.selected_text(selection);
         if !text.is_empty()
-          && let Err(error) = SystemClipboard.write(&text)
+          && let Err(error) = write_clipboard(context.session.set_clipboard, &text)
         {
           return Ok(report_recoverable_error(context, "selection copy", &error));
         }
@@ -3073,6 +3112,12 @@ fn activate_reloaded_config(
   execute!(io::stdout(), candidate.cursor_shape.terminal_style())?;
   *dispatcher =
     KeyDispatcher::new(candidate.prefix_key, candidate.sequence_timeout, candidate.keymap.clone());
+  session.set_clipboard = candidate.set_clipboard;
+  for terminal in session.terminals.values_mut() {
+    terminal
+      .emulator
+      .set_osc52_advertised(candidate.set_clipboard.forwards_osc52());
+  }
   *config = candidate;
   session.which_key_options = options.which;
 
@@ -3153,6 +3198,7 @@ mod tests {
     handle_server_message,
     initial_session_events,
     process_pre_attach_commands,
+    pty_environment,
   };
   use crate::{
     input::{
@@ -3166,6 +3212,28 @@ mod tests {
       RuntimeCommand,
     },
   };
+
+  #[test]
+  fn pty_environment_advertises_osc52_only_when_forwarding() {
+    let plain = pty_environment(false);
+    assert!(
+      plain
+        .iter()
+        .all(|(key, _)| key != zmux::protocol::OSC52_FORWARDING_ENV)
+    );
+
+    let forwarding = pty_environment(true);
+    assert!(
+      forwarding
+        .iter()
+        .any(|(key, value)| key == zmux::protocol::OSC52_FORWARDING_ENV && value == "1")
+    );
+    assert!(
+      forwarding
+        .iter()
+        .any(|(key, value)| key == "TERM_PROGRAM" && value == "zmux")
+    );
+  }
 
   #[test]
   fn startup_load_events_report_config_before_client_loaded() {

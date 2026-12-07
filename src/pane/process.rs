@@ -150,6 +150,12 @@ impl Pane {
     })
   }
 
+  /// Sets whether the PTY emulator advertises OSC 52 forwarding to
+  /// applications (XTGETTCAP `Ms` / XTVERSION).
+  pub fn set_osc52_advertised(&mut self, advertised: bool) {
+    self.emulator.set_osc52_advertised(advertised);
+  }
+
   pub fn process_output(&mut self, bytes: &[u8]) -> std::io::Result<EmulatorEvents> {
     self.replay.extend_from_slice(bytes);
     let events = self

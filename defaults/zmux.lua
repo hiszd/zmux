@@ -4,6 +4,10 @@ opt.config_version = 1
 -- The cursor shape used while the PTY is focused: "block", "underline", or
 -- "bar".
 opt.cursor_shape = "block"
+-- Where clipboard writes go: "on" writes both the local system clipboard
+-- and OSC 52 to the outer terminal (so copying works over SSH), "external"
+-- only OSC 52, "off" only the local system clipboard.
+opt.set_clipboard = "on"
 -- Watch this config file for changes while attached; disabled by default.
 opt.live_reload = false
 -- Shell executable for newly created sessions. If omitted, $SHELL is used

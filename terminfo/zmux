@@ -1,0 +1,7 @@
+# zmux terminal entry. Install with: tic -x terminfo/zmux
+# Advertises the Ms (OSC 52 clipboard set) capability to terminfo-based
+# applications. Runtime XTGETTCAP queries are answered by zmux itself, so
+# this entry is only needed by applications that read terminfo directly.
+zmux|zmux terminal,
+	Ms=\E]52;%p1%s;%p2%s\a,
+	use=xterm-256color,

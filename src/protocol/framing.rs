@@ -14,6 +14,10 @@ use serde::{
 pub const PROTOCOL_VERSION: u16 = 17;
 /// Maximum payload size accepted for one framed IPC message.
 pub const MAX_FRAME_BYTES: usize = 64 * 1024 * 1024;
+/// Environment variable the Client sets (to `"1"`) in the PTY environment
+/// when it forwards clipboard writes to the outer terminal as OSC 52. The
+/// Server reads it to advertise OSC 52 support to terminal applications.
+pub const OSC52_FORWARDING_ENV: &str = "ZMUX_OSC52";
 
 /// Terminal dimensions, expressed in character cells.
 #[derive(Clone, Copy, Debug, Default, Deserialize, PartialEq, Eq, Serialize)]
