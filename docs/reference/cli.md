@@ -34,7 +34,7 @@ zmux run [--socket NAME] [--path DIRECTORY] [SCRIPT.lua | --string SOURCE] [SCRI
 
 `run` is described in the [headless scripting guide](../guides/headless-scripting.md). `keybinds` lists global bindings from the loaded configuration; `--json` emits pretty JSON on stdout. It does not connect to or start the Server, and it omits focus-scoped UI Element bindings.
 
-`config init` installs LuaLS definitions and libraries in the data directory, plus editor config and a sample config. `--replace` overwrites managed files. `config check` validates the effective Lua config without starting the Server. See the [configuration guide](../guides/configuration.md).
+`config init` installs LuaLS definitions and libraries in the data directory, plus editor config. If no `zmux.lua` exists in the config directory yet, it also scaffolds an example config (`zmux.lua`, `opts.lua`, `keybinds.lua`, and `ui/bars/`); an existing `zmux.lua` is always preserved. `--replace` overwrites managed files. `config check` validates the effective Lua config without starting the Server. See the [configuration guide](../guides/configuration.md).
 
 ## Output channels
 

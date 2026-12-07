@@ -65,7 +65,7 @@ See [terminology](docs/reference/terminology.md) for the precise vocabulary and 
 The default user config is `zmux/zmux.lua` under the platform config directory: `$XDG_CONFIG_HOME` (or `~/.config`) on most Unix-like systems, `~/Library/Application Support` on macOS, or `%APPDATA%` on Windows. Set `ZMUX_CONFIG` to use an explicit file. If no file exists, zmux uses its built-in defaults.
 
 ```sh
-zmux config init      # install LuaLS definitions, libraries, and a writable example
+zmux config init      # install LuaLS definitions, libraries, and an example config (if none exists)
 zmux config check     # validate the effective config without starting the Server
 ```
 

@@ -731,7 +731,7 @@ fn print_help() {
   println!("run accepts a positional Lua file or inline source with --string.");
   println!("keybinds lists the configured key sequences; --json emits pretty JSON.");
   println!(
-    "config init installs LuaLS definitions and libraries in the data directory, plus editor config and a sample config."
+    "config init installs LuaLS definitions and libraries in the data directory, plus editor config and, if no zmux.lua exists yet, an example config."
   );
   println!("config check validates the effective Lua config without starting the Server.");
 }
@@ -1127,7 +1127,14 @@ fn configuration_with_source(
 
 const LUA_LS_DEFINITIONS: &str = include_str!("../lua/zmux.lua");
 const LUA_LS_CONFIG: &str = include_str!("../assets/luarc.json");
-const CONFIG_EXAMPLE: &str = include_str!("../assets/zmux.lua.example");
+const CONFIG_EXAMPLE_FILES: &[(&str, &str)] = &[
+  ("zmux.lua", include_str!("../assets/example-config/zmux.lua")),
+  ("opts.lua", include_str!("../assets/example-config/opts.lua")),
+  ("keybinds.lua", include_str!("../assets/example-config/keybinds.lua")),
+  ("ui/init.lua", include_str!("../assets/example-config/ui/init.lua")),
+  ("ui/bars/top.lua", include_str!("../assets/example-config/ui/bars/top.lua")),
+  ("ui/bars/bottom.lua", include_str!("../assets/example-config/ui/bars/bottom.lua")),
+];
 const LUA_LS_VENDOR_ASSETS: &[(&str, &str)] = &[
   ("fun.lua", include_str!("../lua/vendor/fun.lua")),
   ("switch.lua", include_str!("../lua/vendor/switch.lua")),
@@ -1226,7 +1233,7 @@ fn initialize_config_files(
 
   sync_lua_ls_vendor_libraries(data_directory)?;
   sync_lua_ls_config(directory)?;
-  install_or_update_example(directory)?;
+  install_example_config_if_missing(directory)?;
   Ok(())
 }
 
@@ -1459,31 +1466,23 @@ fn replace_definitions(directory: &Path, path: &Path, current_contents: &[u8]) -
   set_read_only(path, true)
 }
 
-fn install_or_update_example(directory: &Path) -> io::Result<()> {
-  let path = directory.join("zmux.lua.example");
-  match fs::read(&path) {
-    Ok(contents) if contents == CONFIG_EXAMPLE.as_bytes() => {
-      println!("Example config is up to date: {}", path.display());
-      return Ok(());
-    }
-    Ok(_) => {}
-    Err(error) if error.kind() == io::ErrorKind::NotFound => {
-      return install_file_if_missing(directory, "zmux.lua.example", CONFIG_EXAMPLE.as_bytes());
-    }
-    Err(error) => return Err(error),
+fn install_example_config_if_missing(directory: &Path) -> io::Result<()> {
+  let config_path = directory.join("zmux.lua");
+  if config_path.exists() {
+    println!("Preserved existing config: {}", config_path.display());
+    return Ok(());
   }
-
-  let staged = stage_file(&path, CONFIG_EXAMPLE.as_bytes())?;
-  if let Err(error) = replace_staged_file(&staged, &path) {
-    let _ = fs::remove_file(&staged);
-    return Err(error);
+  for (name, contents) in CONFIG_EXAMPLE_FILES {
+    install_file_if_missing(directory, name, contents.as_bytes())?;
   }
-  println!("Updated example config: {}", path.display());
   Ok(())
 }
 
 fn install_file_if_missing(directory: &Path, name: &str, contents: &[u8]) -> io::Result<()> {
   let path = directory.join(name);
+  if let Some(parent) = path.parent() {
+    fs::create_dir_all(parent)?;
+  }
   let mut file = match fs::OpenOptions::new()
     .write(true)
     .create_new(true)
@@ -1630,7 +1629,12 @@ mod tests {
       .expect("initialize split config and data directories");
 
     assert!(config_directory.join(".luarc.json").exists());
-    assert!(config_directory.join("zmux.lua.example").exists());
+    assert!(config_directory.join("zmux.lua").exists());
+    assert!(config_directory.join("opts.lua").exists());
+    assert!(config_directory.join("keybinds.lua").exists());
+    assert!(config_directory.join("ui/bars/top.lua").exists());
+    assert!(config_directory.join("ui/bars/bottom.lua").exists());
+    assert!(!config_directory.join("zmux.lua.example").exists());
     assert!(!config_directory.join("defs.lua").exists());
     assert!(data_directory.join("defs.lua").exists());
     for (name, _) in LUA_LS_VENDOR_ASSETS {

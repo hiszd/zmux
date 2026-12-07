@@ -118,18 +118,29 @@ fn config_init_installs_embedded_assets_and_marks_definitions_read_only() {
     serde_json::from_slice(include_bytes!("../assets/luarc.json"))
       .expect("embedded LuaLS settings should be valid JSON");
   assert_eq!(installed_settings, expected_settings);
-  let example = config_directory.join("zmux.lua.example");
-  assert_eq!(
-    fs::read(&example).expect("read installed example"),
-    include_bytes!("../assets/zmux.lua.example"),
-  );
+  let expected_example_files: [(&str, &[u8]); 6] = [
+    ("zmux.lua", include_bytes!("../assets/example-config/zmux.lua")),
+    ("opts.lua", include_bytes!("../assets/example-config/opts.lua")),
+    ("keybinds.lua", include_bytes!("../assets/example-config/keybinds.lua")),
+    ("ui/init.lua", include_bytes!("../assets/example-config/ui/init.lua")),
+    ("ui/bars/top.lua", include_bytes!("../assets/example-config/ui/bars/top.lua")),
+    ("ui/bars/bottom.lua", include_bytes!("../assets/example-config/ui/bars/bottom.lua")),
+  ];
+  for (name, expected) in expected_example_files {
+    assert_eq!(
+      fs::read(config_directory.join(name)).expect("read installed example file"),
+      expected,
+      "installed example file {name}",
+    );
+  }
+  assert!(!config_directory.join("zmux.lua.example").exists());
+  let installed_config = config_directory.join("zmux.lua");
   let check = zmux()
     .args(["config", "check"])
-    .env("ZMUX_CONFIG", &example)
+    .env("ZMUX_CONFIG", &installed_config)
     .output()
-    .expect("validate installed example");
+    .expect("validate installed example config");
   assert!(check.status.success(), "{}", String::from_utf8_lossy(&check.stderr));
-  assert!(!config_directory.join("zmux.lua").exists(), "init must not create active user config");
   assert!(
     fs::metadata(data_directory.join("defs.lua"))
       .expect("stat installed definitions")
@@ -140,14 +151,14 @@ fn config_init_installs_embedded_assets_and_marks_definitions_read_only() {
 }
 
 #[test]
-fn config_init_preserves_custom_luals_settings_and_refreshes_example() {
+fn config_init_preserves_custom_luals_settings_and_existing_config() {
   let config_home = TempDirectory::new();
   let first = run_init(config_home.path(), false);
   assert!(first.status.success(), "{}", String::from_utf8_lossy(&first.stderr));
 
   let config_directory = expected_config_directory(config_home.path());
   let settings = config_directory.join(".luarc.json");
-  let example = config_directory.join("zmux.lua.example");
+  let installed_config = config_directory.join("zmux.lua");
   let mut custom_settings: serde_json::Value =
     serde_json::from_slice(&fs::read(&settings).expect("read initial LuaLS settings"))
       .expect("initial settings should be valid JSON");
@@ -157,7 +168,9 @@ fn config_init_preserves_custom_luals_settings_and_refreshes_example() {
     serde_json::to_vec_pretty(&custom_settings).expect("serialize custom LuaLS settings"),
   )
   .expect("customize LuaLS settings");
-  fs::write(&example, b"outdated example").expect("seed outdated example");
+  fs::write(&installed_config, b"opt.config_version = 1\n-- custom user config\n")
+    .expect("customize installed config");
+  fs::write(config_directory.join("opts.lua"), b"-- custom opts\n").expect("customize opts");
 
   let second = run_init(config_home.path(), false);
   assert!(second.status.success(), "{}", String::from_utf8_lossy(&second.stderr));
@@ -170,8 +183,14 @@ fn config_init_preserves_custom_luals_settings_and_refreshes_example() {
     "user LuaLS settings should survive managed path updates"
   );
   assert_eq!(
-    fs::read(example).expect("refreshed example"),
-    include_bytes!("../assets/zmux.lua.example"),
+    fs::read(&installed_config).expect("preserved config"),
+    b"opt.config_version = 1\n-- custom user config\n",
+    "existing zmux.lua should be preserved",
+  );
+  assert_eq!(
+    fs::read(config_directory.join("opts.lua")).expect("preserved opts"),
+    b"-- custom opts\n",
+    "existing example files should be preserved",
   );
 }
 

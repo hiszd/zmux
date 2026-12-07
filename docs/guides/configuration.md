@@ -6,7 +6,7 @@ The default user config is `zmux/zmux.lua` under the platform config directory:
 - `~/Library/Application Support` on macOS.
 - `%APPDATA%` on Windows.
 
-Set `ZMUX_CONFIG` to select an explicit file. If that file is absent, zmux uses its built-in defaults. `zmux config init` installs LuaLS settings, a writable example, and managed library sources; `zmux config check` validates the effective configuration without starting the Server.
+Set `ZMUX_CONFIG` to select an explicit file. If that file is absent, zmux uses its built-in defaults. `zmux config init` installs LuaLS settings, managed library sources, and — only if no `zmux.lua` exists in the config directory yet — an example config tree (`zmux.lua`, `opts.lua`, `keybinds.lua`, `ui/`); `zmux config check` validates the effective configuration without starting the Server.
 
 A version 1 config must declare `opt.config_version = 1` as its first executable statement. Earlier development APIs are not supported. `zmux.config_api_version` reports the supported version; `zmux.version` reports the program release and is unrelated.
 

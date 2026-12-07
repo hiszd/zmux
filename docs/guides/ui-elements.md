@@ -15,7 +15,7 @@ Each Client starts with the built-in `default` theme. The groups defined by that
 - Which-key: `WhichKey.Border`, `WhichKey.Background`, `WhichKey.Header`, `WhichKey.Prefix`, `WhichKey.Footer`, `WhichKey.Key`, and `WhichKey.Description`.
 - Warnings: `Warning.Key` and `Warning.Reload`.
 
-`Bar.LeaderIndicator` is a custom group used by the installed sample config and styled by its `ocean` theme patch; it is not part of the built-in theme.
+`Bar.LeaderIndicator` is a custom group that the example config's commented-out `ocean` theme patch styles; it is not part of the built-in theme.
 
 `cmd.style.ref("GroupName")` keeps a live reference to a group: changing the group updates existing elements on the next redraw. `cmd.style.create(name, definition)` creates or updates one active group; a color property can be a palette name, hex value, or index, and booleans or `cmd.style.ref("OtherGroup")` reference the same property in another group. Omitted properties resolve to neutral defaults.
 

@@ -30,144 +30,285 @@ opt.ui.which.maxcolumns = 7
 -- effective value is always clamped to 60% of the terminal height.
 opt.ui.which.maxheight = "60%"
 
--- Bars are ordinary retained UI Elements. Their rows reserve space only while
--- visible, and their child Layouts can be changed in event callbacks.
+-- Bars are ordinary retained UI Elements. The layouts below mirror the
+-- ui/bars modules shipped in the example config installed by
+-- `zmux config init`.
 local ui = cmd.ui
 local style = cmd.style
-local tabs = ui.row({})
-local leader_text = ui.text({
-	text = "",
-	style = style.ref("Bar.Leader"),
-})
-local top_content = ui.slices({
-	slices = 3,
-	items = {
-		{ index = 1, width = 2, content = tabs },
-		{ index = 3, width = 1, content = ui.align({ content = leader_text, horizontal = "right" }) },
-	},
-})
-local status_text = ui.text({ text = "" })
-local session_label = ui.text({ text = "" })
-local session_text = ui.align({ content = session_label, horizontal = "right" })
-local bottom_content = ui.slices({
-	slices = 3,
-	items = {
-		{ index = 1, width = 2, content = status_text },
-		{ index = 3, width = 1, content = session_text },
-	},
-})
-local bars = {
-	top = cmd.ui.create({
-		type = "bar",
-		position = "top",
-		content = top_content,
-		style = style.ref("Bar"),
-		visible = true,
-	}),
-	bottom = cmd.ui.create({
-		type = "bar",
-		position = "bottom",
-		content = bottom_content,
-		style = style.ref("Bar.Status"),
-		visible = true,
-	}),
-}
+local row = ui.row
+local align = ui.align
+local text = ui.text
+local slices = ui.slices
+local create = ui.create
 
-local tab_nodes = {}
+---@class ZmuxTabNode: ZmuxTextHandle
+---@field tab_id string
+---@type ZmuxTabNode[]
+local tab_items = {}
+
+---@param tab ZmuxTab
+local function tab_text(tab)
+	local p = tab.previous and "P" or ""
+	local label = tab.name or tab.process or ""
+	local title = string.format(" %d%s:%s ", tab.index, p, label)
+	return title
+end
+
+local function find_tab_node(tab_id)
+	for _, node in ipairs(tab_items) do
+		if node.tab_id == tab_id then
+			return node
+		end
+	end
+end
+
+local function find_tab(tab_id)
+	for _, tab in ipairs(g.tabs or {}) do
+		if tab.id == tab_id then
+			return tab
+		end
+	end
+end
+
+local function create_tab_node(tab)
+	local node = text({
+		text = tab_text(tab),
+		style = style.ref(tab.selected and "Bar.TabActive" or "Bar.Tab"),
+		events = {
+			{
+				{ "TabClosed" },
+				function(self, _)
+					self.destroy()
+					for index, tabtab in ipairs(tab_items) do
+						if tabtab.tab_id == tab.id then
+							table.remove(tab_items, index)
+							break
+						end
+					end
+				end,
+				{ tab = tab.id },
+			},
+			{
+				{ "TabRenamed" },
+				function(self, _)
+					local t = find_tab(tab.id)
+					self.set("text", tab_text(t))
+				end,
+				{ tab = tab.id },
+			},
+			{
+				{ "TabSelected" },
+				function(self, event)
+					local t = g.tabs[tab.index]
+					self.set("text", tab_text(t))
+					if event.tab_id == tab.id then
+						self.set("style", style.ref("Bar.TabActive"))
+					else
+						self.set("style", style.ref("Bar.Tab"))
+					end
+				end,
+			},
+		},
+	})
+	---@cast node ZmuxTabNode
+	node.tab_id = tab.id
+	return node
+end
 
 -- Tabs are keyed by stored index, so walk them in ascending index order.
+---@param tabs_by_index table<integer, ZmuxTab>
+---@return ZmuxTab[]
 local function ordered_tabs(tabs_by_index)
 	local indices = {}
-	for index in pairs(tabs_by_index) do
-		table.insert(indices, index)
+	for tab in pairs(tabs_by_index) do
+		table.insert(indices, tab)
 	end
 	table.sort(indices)
 	local ordered = {}
-	for _, index in ipairs(indices) do
-		table.insert(ordered, tabs_by_index[index])
+	for _, tab in ipairs(indices) do
+		table.insert(ordered, tabs_by_index[tab])
 	end
 	return ordered
 end
--- Update the Tab row only on events that can change its contents or order.
-local function update_tabs()
-	local tab_items = {}
-	local active_tabs = {}
-	for _, tab in ipairs(ordered_tabs(g.tabs)) do
-		local node = tab_nodes[tab.id]
-		if not node then
-			node = ui.text({ text = "" })
-			tab_nodes[tab.id] = node
-			local tab_id = tab.id
-			node.set("on_mouse", function(_, event)
-				if event.kind == "press" and event.button == "left" then
-					cmd.tab.focus({ id = tab_id })
+
+---@param tab_id integer
+---@return integer|nil
+local function index_of_tab(tab_id)
+	for _, tab in pairs(g.tabs or {}) do
+		if tab.id == tab_id then
+			return tab.index
+		end
+	end
+end
+
+local function rebuild_tabs(self, _)
+	tab_items = {}
+	for _, tab in ipairs(ordered_tabs(g.tabs or {})) do
+		table.insert(tab_items, create_tab_node(tab))
+	end
+	self.set("children", tab_items)
+end
+
+local function add_tab(self, event)
+	for _, tab in pairs(g.tabs or {}) do
+		if tab.id == event.tab_id and not find_tab_node(tab.id) then
+			local node = create_tab_node(tab)
+			-- Place the new node after every existing node with a lower stored index.
+			local position = 1
+			for _, existing in ipairs(tab_items) do
+				local existing_index = index_of_tab(existing.tab_id)
+				if existing_index and existing_index < tab.index then
+					position = position + 1
 				end
-			end)
-		end
-		table.insert(tab_items, node)
-		active_tabs[tab.id] = true
-		local label = tab.name or tab.process
-		node.set("text", label and string.format(" %d %s ", tab.index, label) or string.format(" %d ", tab.index))
-		node.set("style", style.ref(tab.selected and "Bar.TabActive" or "Bar.Tab"))
-	end
-	for id in pairs(tab_nodes) do
-		if not active_tabs[id] then
-			tab_nodes[id] = nil
+			end
+			table.insert(tab_items, position, node)
+			self.set("children", tab_items)
+			return
 		end
 	end
-	tabs.set("children", tab_items)
 end
-cmd.event.on({
-	"ClientLoaded",
-	"SessionChanged",
-	"WorkspaceChanged",
-	"TabCreated",
-	"TabClosed",
-	"TabSelected",
-	"TerminalInfoChanged",
-}, update_tabs)
 
--- The leader indicator and top Bar background depend only on leader mode.
-local function update_leader()
-	leader_text.set("text", g.leader_mode and " LEADER " or "")
-	bars.top.set("style", style.ref(g.leader_mode and "Bar.LeaderActive" or "Bar.Leader"))
-end
-cmd.event.on({ "ClientLoaded", "LeaderModeChanged" }, update_leader)
+local tabs = row({}, {
+	events = {
+		{ { "ConfigLoaded", "SessionChanged", "WorkspaceChanged" }, rebuild_tabs },
+		{ "TabCreated", add_tab },
+	},
+})
 
--- Update the active-Tab line when its selection, process, or error changes.
-local function update_status()
-	if g.last_error then
-		status_text.set("text", string.format(" Error: %s ", g.last_error))
-	elseif not g.active_tab then
-		status_text.set("text", " No active tab ")
-	else
-		local status = g.active_tab.running and "running" or "exited"
-		status_text.set("text", string.format(" %s · %s ", g.active_tab.name or g.active_tab.process or "", status))
-	end
-	bars.bottom.set("style", style.ref(g.last_error and "Bar.Error" or "Bar.Status"))
-end
-cmd.event.on({
-	"ClientLoaded",
-	"LastErrorChanged",
-	"SessionChanged",
-	"WorkspaceChanged",
-	"TabCreated",
-	"TabClosed",
-	"TabSelected",
-	"TerminalInfoChanged",
-	"ProcessExited",
-}, update_status)
+local leader = align({
+	content = text({
+		text = "",
+		events = {
+			{
+				"LeaderModeChanged",
+				function(self, event)
+					self.set("text", event.active and "LEADER" or "")
+				end,
+			},
+		},
+	}),
+	horizontal = "right",
+	style = style.ref("Bar.Leader"),
+	events = {
+		{
+			"LeaderModeChanged",
+			function(self, event)
+				self.set("style", style.ref(event.active and "Bar.LeaderActive" or "Bar.Leader"))
+			end,
+		},
+	},
+})
 
--- Session labels change when the active session changes; dimensions change on terminal resize.
-local function update_session_info()
-	local session = g.session and g.session.number or "?"
-	session_label.set("text", string.format(" Session %s · %dx%d ", session, g.terminal.columns, g.terminal.rows))
-end
-cmd.event.on({
-	"ClientLoaded",
-	"SessionChanged",
-	"TerminalResized",
-}, update_session_info)
+-- Divide the top Bar into three equal regions: tabs use the first two, and
+-- the leader indicator occupies the rightmost one and aligns to its right edge.
+local top_content = slices({
+	slices = 4,
+	items = {
+		{ index = 1, width = 3, content = tabs },
+		{ index = 4, width = 1, content = leader, style = style.ref("Bar.Leader") },
+	},
+})
+
+--- Top Bar: tabs, leader indicator
+local top_bar = create({
+	type = "bar",
+	position = "top",
+	content = top_content,
+	style = style.ref("Bar"),
+	visible = true,
+})
+
+-- The bottom Bar uses the same two-thirds/one-third split for status and
+-- session/terminal information.
+local bottom_content = ui.slices({
+	slices = 3,
+	items = {
+		-- status text
+		{
+			index = 2,
+			width = 2,
+			content = ui.align({
+				content = ui.text({
+					text = "",
+					events = {
+						{
+							{
+								"ConfigLoaded",
+								"ClientLoaded",
+								"LastErrorChanged",
+								"SessionCreated",
+								"SessionChanged",
+								"SessionClosed",
+								"WorkspaceChanged",
+								"TabCreated",
+								"TabClosed",
+								"TabSelected",
+								"TerminalInfoChanged",
+								"ProcessExited",
+							},
+							function(self, _)
+								if g.last_error then
+									self.set("text", string.format(" Error: %s ", g.last_error))
+									elseif not g.active_tab then
+										self.set("text", " No active tab ")
+									else
+										local status = g.active_tab.running and "running" or "exited"
+										local name = g.active_tab.name or g.active_tab.process or ""
+										self.set("text", string.format(" %s · %s ", name, status))
+									end
+							end,
+						},
+					},
+				}),
+				horizontal = "right",
+			}),
+		},
+		-- session text
+		{
+			index = 1,
+			width = 1,
+			content = ui.align({
+				content = ui.text({
+					text = "",
+					events = {
+						{
+							{
+								"SessionChanged",
+								"SessionRenamed",
+								"ConfigLoaded",
+								"WorkspaceChanged",
+								"WorkspaceRenamed",
+							},
+							function(self, _)
+								local ws = g.active_workspace and g.active_workspace.name or ""
+								local ses = g.session and g.session.name or ""
+								local txt = string.format("%s:%s", ses, ws)
+								self.set("text", txt)
+							end,
+						},
+					},
+				}),
+				horizontal = "left",
+			}),
+		},
+	},
+})
+
+local bottom_bar = ui.create({
+	type = "bar",
+	position = "bottom",
+	content = bottom_content,
+	style = style.ref("Bar"),
+	visible = true,
+	events = {
+		{
+			{ "ClientLoaded", "ConfigLoaded", "LastErrorChanged" },
+			function(self, _)
+				self.set("style", style.ref(g.last_error and "Bar.Error" or "Bar"))
+			end,
+		},
+	},
+})
 
 -- PreAttach hooks run after the TUI is initialized and before the Client attaches.
 -- `args` contains raw command-line arguments (excluding the executable), and
@@ -215,9 +356,6 @@ end, { desc = "Focus the next tab" })
 cmd.key.bind("p", function()
 	cmd.tab.previous()
 end, { desc = "Focus the previous tab" })
-cmd.key.bind("tc", function()
-	cmd.tab.create()
-end, { desc = "Create a tab" })
 
 -- Workspace
 cmd.key.bind("we", function()
@@ -270,21 +408,23 @@ cmd.key.bind("<C-x>", function()
 	cmd.server.stop()
 end, { desc = "Stop the background process" })
 
-local message = ui.text({ text = "Hello from your custom drawer!" })
-local drawer = ui.create({
-	type = "drawer",
-	side = "left",
-	width = 36,
-	border = "quadrant_inside",
-	content = ui.column({ message }),
-	keys = {
-		{ key = "q", action = function(element)
-			element.hide()
-		end },
-	},
-})
-
--- Press the configured leader, then "ui" to open and focus the drawer.
-cmd.key.bind("ui", function()
-	drawer.focus() -- Also shows it if it's hidden.
-end, { desc = "Open custom drawer" })
+-- Example: a custom drawer element. Defining an element creates it; it is
+-- hidden until focused.
+-- local message = ui.text({ text = "Hello from your custom drawer!" })
+-- local drawer = ui.create({
+-- 	type = "drawer",
+-- 	side = "left",
+-- 	width = 36,
+-- 	border = "quadrant_inside",
+-- 	content = ui.column({ message }),
+-- 	keys = {
+-- 		{ key = "q", action = function(element)
+-- 			element.hide()
+-- 		end },
+-- 	},
+-- })
+--
+-- -- Press the configured leader, then "ui" to open and focus the drawer.
+-- cmd.key.bind("ui", function()
+-- 	drawer.focus() -- Also shows it if it's hidden.
+-- end, { desc = "Open custom drawer" })

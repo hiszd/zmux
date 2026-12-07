@@ -5887,6 +5887,38 @@ mod tests {
     assert_eq!(machine.as_deref(), crate::platform::host_name());
   }
 
+  /// The bar tab nodes subscribe with a Tab scope, which is validated against
+  /// the Session's tabs, so bar tests need a session-backed snapshot.
+  fn session_snapshot() -> AppSnapshot {
+    let mut state = snapshot();
+    let tab = |id: u64, name: &str, index: usize, process: &str| -> zmux::protocol::TabSnapshot {
+      zmux::protocol::TabSnapshot {
+        id,
+        name: name.to_owned(),
+        index,
+        process: Some(process.to_owned()),
+        directory: None,
+        exit_code: None,
+      }
+    };
+    state.session = Some(SessionSnapshot {
+      id: 1,
+      number: "1".to_owned(),
+      workspaces: vec![zmux::protocol::WorkspaceSnapshot {
+        id: 1,
+        name: "ws".to_owned(),
+        explicit_name: None,
+        working_directory: "/work".into(),
+        tabs: vec![tab(10, "1", 1, "shell-one"), tab(20, "", 2, "shell-two")],
+        active_tab_id: 20,
+        previous_tab_id: None,
+      }],
+      active_workspace_id: 1,
+      previous_workspace_id: None,
+    });
+    state
+  }
+
   // Developer approved: do not remove.
   #[test]
   fn sample_configuration_creates_mutable_top_and_bottom_bars() {
@@ -5898,15 +5930,16 @@ mod tests {
     assert_eq!((options.top_bars, options.bottom_bars), (1, 1));
     config
       .lua
-      .sync_state(&snapshot())
+      .sync_state(&session_snapshot())
       .expect("sync built-in bar state");
-    for loaded in config.lua.event_handlers("ClientLoaded") {
+    let config_loaded = AppEvent {
+      name: "ConfigLoaded".to_owned(),
+      ..AppEvent::default()
+    };
+    for (_, functions, callback) in config.lua.ui_node_event_handlers(&config_loaded) {
       config
         .lua
-        .invoke_event_handler(&loaded, &AppEvent {
-          name: "ClientLoaded".to_owned(),
-          ..AppEvent::default()
-        })
+        .invoke_ui_node_event_handler(&functions, &callback, &config_loaded)
         .expect("initialize built-in bar content");
     }
 
@@ -5922,7 +5955,7 @@ mod tests {
       .iter()
       .map(|cell| cell.symbol())
       .collect::<String>();
-    assert!(rendered.contains("2 shell-two"));
+    assert!(rendered.contains("2:shell-two"));
     assert!(rendered.contains("shell-two · running"));
 
     let mut state = snapshot();
@@ -5931,14 +5964,16 @@ mod tests {
       .lua
       .sync_state(&state)
       .expect("sync changed bar state");
-    let error_changed = config.lua.event_handlers("LastErrorChanged").remove(0);
-    config
-      .lua
-      .invoke_event_handler(&error_changed, &AppEvent {
-        name: "LastErrorChanged".to_owned(),
-        ..AppEvent::default()
-      })
-      .expect("update the status Bar after an error event");
+    let error_changed = AppEvent {
+      name: "LastErrorChanged".to_owned(),
+      ..AppEvent::default()
+    };
+    for (_, functions, callback) in config.lua.ui_node_event_handlers(&error_changed) {
+      config
+        .lua
+        .invoke_ui_node_event_handler(&functions, &callback, &error_changed)
+        .expect("update the status Bar after an error event");
+    }
     let mut refreshed = ratatui::buffer::Buffer::empty(area);
     config.lua.render_ui_bars(
       ratatui::layout::Rect::new(0, 0, 120, 1),
@@ -5956,10 +5991,36 @@ mod tests {
   #[test]
   fn built_in_bar_nodes_subscribe_only_to_relevant_state_events() {
     let config = load_config(DEFAULT_CONFIG_SOURCE).expect("built-in Lua config");
-    assert_eq!(config.lua.event_handlers("LeaderModeChanged").len(), 1);
-    assert_eq!(config.lua.event_handlers("TerminalResized").len(), 1);
-    assert_eq!(config.lua.event_handlers("TabSelected").len(), 2);
-    assert_eq!(config.lua.event_handlers("LastErrorChanged").len(), 1);
+    config
+      .lua
+      .sync_state(&session_snapshot())
+      .expect("sync built-in bar state");
+    let config_loaded = AppEvent {
+      name: "ConfigLoaded".to_owned(),
+      ..AppEvent::default()
+    };
+    for (_, functions, callback) in config.lua.ui_node_event_handlers(&config_loaded) {
+      config
+        .lua
+        .invoke_ui_node_event_handler(&functions, &callback, &config_loaded)
+        .expect("initialize built-in bar content");
+    }
+    let node_handlers = |name: &str| {
+      config.lua.ui_node_event_handlers(&AppEvent {
+        name: name.to_owned(),
+        ..AppEvent::default()
+      })
+    };
+    // Leader text and its Align each subscribe to LeaderModeChanged.
+    assert_eq!(node_handlers("LeaderModeChanged").len(), 2);
+    // No bar node subscribes to terminal resizes.
+    assert_eq!(node_handlers("TerminalResized").len(), 0);
+    // One TabSelected handler per tab node (two tabs in the snapshot),
+    // plus the bottom status text node, which also subscribes to it.
+    assert_eq!(node_handlers("TabSelected").len(), 3);
+    // Only the status text node subscribes to LastErrorChanged; the bottom
+    // Bar's handler is an element event, not a node subscription.
+    assert_eq!(node_handlers("LastErrorChanged").len(), 1);
   }
 
   // Developer approved: do not remove.
