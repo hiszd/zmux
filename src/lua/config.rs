@@ -6841,6 +6841,7 @@ mod tests {
 
   #[test]
   fn session_picker_uses_server_sessions_when_cache_is_empty() {
+    let _spawn_guard = crate::shell::test_spawn_lock();
     let endpoint = crate::transport::Endpoint::try_new(Some(&format!(
       "session-list-runtime-test-{}",
       std::process::id()

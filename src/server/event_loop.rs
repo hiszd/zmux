@@ -1865,6 +1865,14 @@ mod tests {
 
   use super::run;
 
+  /// Shell for tests: the production resolution, so Windows gets
+  /// pwsh/powershell/cmd and Unix gets `$SHELL`/`/bin/sh`.
+  fn test_shell() -> std::path::PathBuf { crate::shell::fallback_shell() }
+
+  fn test_environment() -> Vec<(std::ffi::OsString, std::ffi::OsString)> {
+    vec![(std::ffi::OsString::from("SHELL"), test_shell().into_os_string())]
+  }
+
   fn current_directory_session_name() -> String {
     let directory = std::env::current_dir().expect("current directory");
     directory
@@ -1901,8 +1909,8 @@ mod tests {
         session_name,
         create_if_missing: false,
         fail_if_exists: false,
-        shell: "/bin/sh".into(),
-        environment: vec![(std::ffi::OsString::from("SHELL"), std::ffi::OsString::from("/bin/sh"))],
+        shell: test_shell(),
+        environment: test_environment(),
         working_directory: std::env::current_dir().expect("current directory"),
         viewport,
       }),
@@ -1926,6 +1934,13 @@ mod tests {
     loop {
       match read_frame::<_, ServerMessage>(client).expect("read server update") {
         ServerMessage::StateChanged { session, .. } => return session,
+        // An error reply means the operation this wait follows failed
+        // (e.g. the shell could not be spawned). Fail immediately with
+        // the server's reason instead of looping forever waiting for a
+        // state that will never arrive.
+        ServerMessage::Reply {
+          result: Err(error), ..
+        } => panic!("server replied with an error: {error}"),
         ServerMessage::TerminalOutput { .. }
         | ServerMessage::TerminalChanged(_)
         | ServerMessage::Reply { .. }
@@ -2005,6 +2020,7 @@ mod tests {
     }
   }
 
+  #[cfg(unix)]
   fn read_until_terminal_output(
     client: &mut interprocess::local_socket::prelude::LocalSocketStream,
     tab_id: u64,
@@ -2055,8 +2071,11 @@ mod tests {
     }
   }
 
+  // Sends a `printf` command, so it needs a Unix shell.
+  #[cfg(unix)]
   #[test]
   fn send_tab_text_reaches_the_tab_pty_and_maps_newline_to_enter() {
+    let _spawn_guard = crate::shell::test_spawn_lock();
     let endpoint = Endpoint::try_new(Some(&format!("send-text-test-{}", std::process::id())))
       .expect("test endpoint");
     let server_endpoint = endpoint.clone();
@@ -2090,6 +2109,7 @@ mod tests {
 
   #[test]
   fn send_tab_text_rejects_overlong_text_and_unknown_tabs() {
+    let _spawn_guard = crate::shell::test_spawn_lock();
     let endpoint = Endpoint::try_new(Some(&format!("send-limit-test-{}", std::process::id())))
       .expect("test endpoint");
     let server_endpoint = endpoint.clone();
@@ -2132,8 +2152,11 @@ mod tests {
     server.join().expect("Server stops cleanly");
   }
 
+  // Sends a `printf` command, so it needs a Unix shell.
+  #[cfg(unix)]
   #[test]
   fn underscore_input_is_written_to_the_shell_pty_unchanged() {
+    let _spawn_guard = crate::shell::test_spawn_lock();
     let endpoint = Endpoint::try_new(Some(&format!("underscore-pty-test-{}", std::process::id())))
       .expect("test endpoint");
     let server_endpoint = endpoint.clone();
@@ -2163,6 +2186,7 @@ mod tests {
 
   #[test]
   fn tab_selection_broadcasts_state_without_terminal_snapshots() {
+    let _spawn_guard = crate::shell::test_spawn_lock();
     let endpoint = Endpoint::try_new(Some(&format!("selection-state-test-{}", std::process::id())))
       .expect("test endpoint");
     let server_endpoint = endpoint.clone();
@@ -2215,6 +2239,7 @@ mod tests {
 
   #[test]
   fn tab_move_swaps_indices_and_rejects_invalid_targets() {
+    let _spawn_guard = crate::shell::test_spawn_lock();
     let endpoint = Endpoint::try_new(Some(&format!("move-tab-test-{}", std::process::id())))
       .expect("test endpoint");
     let server_endpoint = endpoint.clone();
@@ -2300,6 +2325,7 @@ mod tests {
 
   #[test]
   fn tab_rename_updates_the_name_and_allows_duplicate_names() {
+    let _spawn_guard = crate::shell::test_spawn_lock();
     let endpoint = Endpoint::try_new(Some(&format!("rename-tab-test-{}", std::process::id())))
       .expect("test endpoint");
     let server_endpoint = endpoint.clone();
@@ -2379,6 +2405,7 @@ mod tests {
 
   #[test]
   fn creating_a_session_switches_only_the_requesting_client() {
+    let _spawn_guard = crate::shell::test_spawn_lock();
     let endpoint = Endpoint::try_new(Some(&format!("create-session-test-{}", std::process::id())))
       .expect("test endpoint");
     let server_endpoint = endpoint.clone();
@@ -2450,6 +2477,7 @@ mod tests {
   // Developer approved: do not remove.
   #[test]
   fn attached_clients_share_workspace_changes_and_closing_cascades() {
+    let _spawn_guard = crate::shell::test_spawn_lock();
     let endpoint = Endpoint::try_new(Some(&format!("multi-client-test-{}", std::process::id())))
       .expect("test endpoint");
     let server_endpoint = endpoint.clone();
@@ -2568,6 +2596,7 @@ mod tests {
   // Developer approved: do not remove.
   #[test]
   fn workspace_directory_changes_only_affect_new_tabs() {
+    let _spawn_guard = crate::shell::test_spawn_lock();
     let root = std::env::temp_dir().join(format!("zmux-cwd-test-{}", std::process::id()));
     let first_directory = root.join("first");
     let second_directory = root.join("second");
@@ -2719,6 +2748,7 @@ mod tests {
 
   #[test]
   fn admin_prepares_a_session_before_client_attachment() {
+    let _spawn_guard = crate::shell::test_spawn_lock();
     let endpoint = Endpoint::try_new(Some(&format!("prepare-session-test-{}", std::process::id())))
       .expect("test endpoint");
     let server_endpoint = endpoint.clone();
@@ -2729,8 +2759,8 @@ mod tests {
       create_if_missing: true,
       fail_if_exists: false,
       working_directory: std::env::current_dir().expect("current directory"),
-      shell: "/bin/sh".into(),
-      environment: vec![(std::ffi::OsString::from("SHELL"), std::ffi::OsString::from("/bin/sh"))],
+      shell: test_shell(),
+      environment: test_environment(),
       viewport: Viewport {
         rows: 24,
         columns: 80,
@@ -2753,8 +2783,8 @@ mod tests {
         session_name: Some("prepared".to_owned()),
         create_if_missing: false,
         fail_if_exists: false,
-        shell: "/bin/sh".into(),
-        environment: vec![(std::ffi::OsString::from("SHELL"), std::ffi::OsString::from("/bin/sh"))],
+        shell: test_shell(),
+        environment: test_environment(),
         working_directory: std::env::current_dir().expect("current directory"),
         viewport: Viewport {
           rows: 24,
@@ -2786,8 +2816,8 @@ mod tests {
         create_if_missing: true,
         fail_if_exists: true,
         working_directory: std::env::current_dir().expect("current directory"),
-        shell: "/bin/sh".into(),
-        environment: vec![(std::ffi::OsString::from("SHELL"), std::ffi::OsString::from("/bin/sh"))],
+        shell: test_shell(),
+        environment: test_environment(),
         viewport: Viewport {
           rows: 24,
           columns: 80,
@@ -2812,6 +2842,7 @@ mod tests {
   // Developer approved: do not remove.
   #[test]
   fn attach_to_unknown_session_name_is_rejected() {
+    let _spawn_guard = crate::shell::test_spawn_lock();
     let endpoint = Endpoint::try_new(Some(&format!("unknown-session-test-{}", std::process::id())))
       .expect("test endpoint");
     let server_endpoint = endpoint.clone();
@@ -2824,8 +2855,8 @@ mod tests {
         session_name: Some("42".to_owned()),
         create_if_missing: false,
         fail_if_exists: false,
-        shell: "/bin/sh".into(),
-        environment: vec![(std::ffi::OsString::from("SHELL"), std::ffi::OsString::from("/bin/sh"))],
+        shell: test_shell(),
+        environment: test_environment(),
         working_directory: std::env::current_dir().expect("current directory"),
         viewport: Viewport {
           rows: 24,
@@ -2848,6 +2879,7 @@ mod tests {
   // Developer approved: do not remove.
   #[test]
   fn incompatible_client_protocol_is_rejected_without_a_session() {
+    let _spawn_guard = crate::shell::test_spawn_lock();
     let endpoint = Endpoint::try_new(Some(&format!("version-test-{}", std::process::id())))
       .expect("test endpoint");
     let server_endpoint = endpoint.clone();
@@ -2860,8 +2892,8 @@ mod tests {
         session_name: None,
         create_if_missing: false,
         fail_if_exists: false,
-        shell: "/bin/sh".into(),
-        environment: vec![(std::ffi::OsString::from("SHELL"), std::ffi::OsString::from("/bin/sh"))],
+        shell: test_shell(),
+        environment: test_environment(),
         working_directory: std::env::current_dir().expect("current directory"),
         viewport: Viewport {
           rows: 24,
@@ -2893,6 +2925,7 @@ mod tests {
   // Developer approved: do not remove.
   #[test]
   fn closing_the_final_tab_cascades_to_session_and_server_shutdown() {
+    let _spawn_guard = crate::shell::test_spawn_lock();
     let endpoint = Endpoint::try_new(Some(&format!("cascade-test-{}", std::process::id())))
       .expect("test endpoint");
     let server_endpoint = endpoint.clone();
@@ -2907,10 +2940,19 @@ mod tests {
       request: ClientRequest::CloseTab { id: None },
     })
     .expect("close final Tab");
-    assert_eq!(
-      read_frame::<_, ServerMessage>(&mut client).expect("read Session closure"),
-      ServerMessage::SessionClosed
-    );
+    // The shell can emit terminal output racing the closure, so skip
+    // output frames until the SessionClosed arrives.
+    loop {
+      match read_frame::<_, ServerMessage>(&mut client).expect("read Session closure") {
+        ServerMessage::SessionClosed => break,
+        ServerMessage::TerminalOutput { .. }
+        | ServerMessage::TerminalChanged(_)
+        | ServerMessage::StateChanged { .. }
+        | ServerMessage::Reply { .. }
+        | ServerMessage::Created { .. } => {}
+        message => panic!("unexpected server update: {message:?}"),
+      }
+    }
     drop(client);
     server
       .join()
@@ -2920,6 +2962,7 @@ mod tests {
   // Developer approved: do not remove.
   #[test]
   fn shell_exit_closes_the_tab_and_final_session() {
+    let _spawn_guard = crate::shell::test_spawn_lock();
     let endpoint = Endpoint::try_new(Some(&format!("shell-exit-test-{}", std::process::id())))
       .expect("test endpoint");
     let server_endpoint = endpoint.clone();
@@ -2982,6 +3025,7 @@ mod tests {
 
   #[test]
   fn unnamed_session_uses_working_directory_name() {
+    let _spawn_guard = crate::shell::test_spawn_lock();
     let endpoint = Endpoint::try_new(Some(&format!("server-dir-name-test-{}", std::process::id())))
       .expect("test endpoint");
     let server_endpoint = endpoint.clone();
@@ -3013,8 +3057,8 @@ mod tests {
         session_name: None,
         create_if_missing: false,
         fail_if_exists: false,
-        shell: "/bin/sh".into(),
-        environment: vec![(std::ffi::OsString::from("SHELL"), std::ffi::OsString::from("/bin/sh"))],
+        shell: test_shell(),
+        environment: test_environment(),
         working_directory: directory.clone(),
         viewport: Viewport {
           rows: 24,
@@ -3042,6 +3086,7 @@ mod tests {
   // Developer approved: do not remove.
   #[test]
   fn no_target_connection_uses_directory_name_and_stop_destroys_server() {
+    let _spawn_guard = crate::shell::test_spawn_lock();
     let endpoint = Endpoint::try_new(Some(&format!("server-test-{}", std::process::id())))
       .expect("test endpoint");
     let server_endpoint = endpoint.clone();
@@ -3067,8 +3112,8 @@ mod tests {
         session_name: None,
         create_if_missing: false,
         fail_if_exists: false,
-        shell: "/bin/sh".into(),
-        environment: vec![(std::ffi::OsString::from("SHELL"), std::ffi::OsString::from("/bin/sh"))],
+        shell: test_shell(),
+        environment: test_environment(),
         working_directory: working_directory.clone(),
         viewport: Viewport {
           rows: 24,
@@ -3097,14 +3142,29 @@ mod tests {
       request: ClientRequest::Detach,
     })
     .expect("detach Client");
-    assert!(matches!(
-      read_frame::<_, ServerMessage>(&mut client).expect("read detach reply"),
-      ServerMessage::Reply { result: Ok(()), .. }
-    ));
-    assert_eq!(
-      read_frame::<_, ServerMessage>(&mut client).expect("read detach event"),
-      ServerMessage::Detached
-    );
+    // Shell terminal output can race these control frames, so skip
+    // output frames while waiting for each one.
+    loop {
+      match read_frame::<_, ServerMessage>(&mut client).expect("read detach reply") {
+        ServerMessage::Reply { result: Ok(()), .. } => break,
+        ServerMessage::TerminalOutput { .. }
+        | ServerMessage::TerminalChanged(_)
+        | ServerMessage::StateChanged { .. }
+        | ServerMessage::Created { .. } => {}
+        message => panic!("unexpected server update: {message:?}"),
+      }
+    }
+    loop {
+      match read_frame::<_, ServerMessage>(&mut client).expect("read detach event") {
+        ServerMessage::Detached => break,
+        ServerMessage::TerminalOutput { .. }
+        | ServerMessage::TerminalChanged(_)
+        | ServerMessage::StateChanged { .. }
+        | ServerMessage::Reply { .. }
+        | ServerMessage::Created { .. } => {}
+        message => panic!("unexpected server update: {message:?}"),
+      }
+    }
     drop(client);
 
     let (mut reattached, reattached_state, _) =
@@ -3128,6 +3188,7 @@ mod tests {
   // Developer approved: do not remove.
   #[test]
   fn headless_requests_create_list_rename_and_stop_without_client_attachment() {
+    let _spawn_guard = crate::shell::test_spawn_lock();
     let endpoint = Endpoint::try_new(Some(&format!("headless-test-{}", std::process::id())))
       .expect("test endpoint");
     let server_endpoint = endpoint.clone();
@@ -3139,8 +3200,8 @@ mod tests {
       &ClientMessage::HeadlessHello(HeadlessHello {
         protocol_version: zmux::protocol::PROTOCOL_VERSION,
         working_directory: directory.clone(),
-        shell: "/bin/sh".into(),
-        environment: vec![(std::ffi::OsString::from("SHELL"), std::ffi::OsString::from("/bin/sh"))],
+        shell: test_shell(),
+        environment: test_environment(),
       }),
     )
     .expect("send headless hello");
@@ -3274,6 +3335,7 @@ mod tests {
 
   #[test]
   fn headless_last_requests_toggle_focus_and_warn_when_unchanged() {
+    let _spawn_guard = crate::shell::test_spawn_lock();
     let endpoint = Endpoint::try_new(Some(&format!("headless-last-test-{}", std::process::id())))
       .expect("test endpoint");
     let server_endpoint = endpoint.clone();
@@ -3285,8 +3347,8 @@ mod tests {
       &ClientMessage::HeadlessHello(HeadlessHello {
         protocol_version: zmux::protocol::PROTOCOL_VERSION,
         working_directory: directory.clone(),
-        shell: "/bin/sh".into(),
-        environment: vec![(std::ffi::OsString::from("SHELL"), std::ffi::OsString::from("/bin/sh"))],
+        shell: test_shell(),
+        environment: test_environment(),
       }),
     )
     .expect("send headless hello");

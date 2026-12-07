@@ -320,24 +320,31 @@ mod tests {
   fn normal_log_directory_uses_platform_state_locations() {
     let home = Path::new("/home/test");
     let temporary = Path::new("/tmp");
-    assert_eq!(
-      log_directory_for(
-        LogPlatform::Unix,
-        Some(Path::new("/tmp/state")),
-        Some(home),
-        None,
-        temporary,
-      ),
-      PathBuf::from("/tmp/state/zmux"),
-    );
-    assert_eq!(
-      log_directory_for(LogPlatform::Unix, None, Some(home), None, temporary),
-      PathBuf::from("/home/test/.local/state/zmux"),
-    );
-    assert_eq!(
-      log_directory_for(LogPlatform::MacOs, None, Some(home), None, temporary),
-      PathBuf::from("/home/test/Library/Logs/zmux"),
-    );
+    // Unix-style paths are only absolute (and so only meaningful) on Unix.
+    #[cfg(unix)]
+    {
+      assert_eq!(
+        log_directory_for(
+          LogPlatform::Unix,
+          Some(Path::new("/tmp/state")),
+          Some(home),
+          None,
+          temporary,
+        ),
+        PathBuf::from("/tmp/state/zmux"),
+      );
+      assert_eq!(
+        log_directory_for(LogPlatform::Unix, None, Some(home), None, temporary),
+        PathBuf::from("/home/test/.local/state/zmux"),
+      );
+    }
+    #[cfg(target_os = "macos")]
+    {
+      assert_eq!(
+        log_directory_for(LogPlatform::MacOs, None, Some(home), None, temporary),
+        PathBuf::from("/home/test/Library/Logs/zmux"),
+      );
+    }
     assert_eq!(
       log_directory_for(
         LogPlatform::Windows,

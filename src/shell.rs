@@ -50,6 +50,27 @@ pub fn shell_arguments(shell: &std::path::Path) -> &'static [&'static str] {
   }
 }
 
+/// Serializes tests that spawn a real shell through a PTY.
+///
+/// Spawning shells (especially through ConPTY on Windows) is slow and
+/// contended when several run at once: in parallel these tests took
+/// over a minute each, while serially the whole group takes seconds.
+/// Tests hold this guard for their whole duration so only one
+/// shell-spawning test runs at a time within a test binary.
+#[cfg(test)]
+pub(crate) fn test_spawn_lock() -> std::sync::MutexGuard<'static, ()> {
+  use std::sync::{
+    Mutex,
+    OnceLock,
+  };
+
+  static LOCK: OnceLock<Mutex<()>> = OnceLock::new();
+  LOCK
+    .get_or_init(|| Mutex::new(()))
+    .lock()
+    .unwrap_or_else(std::sync::PoisonError::into_inner)
+}
+
 /// Whether `name` resolves to an executable on `PATH`.
 ///
 /// On Windows, also try the `.exe` suffix, since `PATH` entries there

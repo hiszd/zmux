@@ -4298,6 +4298,7 @@ mod tests {
 
   #[test]
   fn pre_attach_server_commands_mutate_the_target_before_client_attachment() {
+    let _spawn_guard = crate::shell::test_spawn_lock();
     use std::thread;
 
     use zmux::transport::Endpoint;
@@ -4326,18 +4327,22 @@ mod tests {
     )
     .expect("create server Session before Client attachment");
 
+    // Any existing directory works; use the current one rather than the
+    // Unix-only "/tmp", which does not exist on Windows.
+    let working_directory = std::env::current_dir().expect("current directory");
     let config = lua::load_config_with_context(
-      r#"
+      &r#"
         cmd.event.on("PreAttach", function()
           cmd.pre_attach.workspace.create({
-            working_directory = "/tmp",
+            working_directory = __WORKING_DIRECTORY__,
             name = "review",
             callback = function(id)
               cmd.pre_attach.tab.create({ workspace = id, name = "shell" })
             end,
           })
         end)
-      "#,
+      "#
+      .replace("__WORKING_DIRECTORY__", &format!("{working_directory:?}")),
       &[],
       LaunchState {
         command: "attach".to_owned(),

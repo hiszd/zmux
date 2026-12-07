@@ -1727,27 +1727,34 @@ mod tests {
   #[test]
   fn config_location_uses_standard_platform_directories() {
     let home = std::path::Path::new("/home/test");
-    assert_eq!(
-      config_path_for(ConfigPlatform::Unix, None, Some(home), None),
-      Some(std::path::PathBuf::from("/home/test/.config/zmux/zmux.lua")),
-    );
-    assert_eq!(
-      config_path_for(
-        ConfigPlatform::Unix,
-        Some(std::path::Path::new("/tmp/config")),
-        Some(home),
-        None,
-      ),
-      Some(std::path::PathBuf::from("/tmp/config/zmux/zmux.lua")),
-    );
-    assert_eq!(
-      config_path_for(ConfigPlatform::MacOs, None, Some(home), None),
-      Some(std::path::PathBuf::from("/home/test/Library/Application Support/zmux/zmux.lua")),
-    );
-    assert_eq!(
-      config_path_for(ConfigPlatform::Other, None, Some(home), None),
-      Some(std::path::PathBuf::from("/home/test/.config/zmux/zmux.lua")),
-    );
+    // Unix-style paths are only absolute (and so only meaningful) on Unix.
+    #[cfg(unix)]
+    {
+      assert_eq!(
+        config_path_for(ConfigPlatform::Unix, None, Some(home), None),
+        Some(std::path::PathBuf::from("/home/test/.config/zmux/zmux.lua")),
+      );
+      assert_eq!(
+        config_path_for(
+          ConfigPlatform::Unix,
+          Some(std::path::Path::new("/tmp/config")),
+          Some(home),
+          None,
+        ),
+        Some(std::path::PathBuf::from("/tmp/config/zmux/zmux.lua")),
+      );
+      assert_eq!(
+        config_path_for(ConfigPlatform::Other, None, Some(home), None),
+        Some(std::path::PathBuf::from("/home/test/.config/zmux/zmux.lua")),
+      );
+    }
+    #[cfg(target_os = "macos")]
+    {
+      assert_eq!(
+        config_path_for(ConfigPlatform::MacOs, None, Some(home), None),
+        Some(std::path::PathBuf::from("/home/test/Library/Application Support/zmux/zmux.lua")),
+      );
+    }
     assert_eq!(
       config_path_for(
         ConfigPlatform::Windows,
@@ -1762,23 +1769,30 @@ mod tests {
   #[test]
   fn data_location_uses_standard_platform_directories() {
     let home = std::path::Path::new("/home/test");
-    assert_eq!(
-      data_directory_for(ConfigPlatform::Unix, None, Some(home), None),
-      Some(std::path::PathBuf::from("/home/test/.local/share/zmux")),
-    );
-    assert_eq!(
-      data_directory_for(
-        ConfigPlatform::Unix,
-        Some(std::path::Path::new("/tmp/data")),
-        Some(home),
-        None,
-      ),
-      Some(std::path::PathBuf::from("/tmp/data/zmux")),
-    );
-    assert_eq!(
-      data_directory_for(ConfigPlatform::MacOs, None, Some(home), None),
-      Some(std::path::PathBuf::from("/home/test/Library/Application Support/zmux")),
-    );
+    // Unix-style paths are only absolute (and so only meaningful) on Unix.
+    #[cfg(unix)]
+    {
+      assert_eq!(
+        data_directory_for(ConfigPlatform::Unix, None, Some(home), None),
+        Some(std::path::PathBuf::from("/home/test/.local/share/zmux")),
+      );
+      assert_eq!(
+        data_directory_for(
+          ConfigPlatform::Unix,
+          Some(std::path::Path::new("/tmp/data")),
+          Some(home),
+          None,
+        ),
+        Some(std::path::PathBuf::from("/tmp/data/zmux")),
+      );
+    }
+    #[cfg(target_os = "macos")]
+    {
+      assert_eq!(
+        data_directory_for(ConfigPlatform::MacOs, None, Some(home), None),
+        Some(std::path::PathBuf::from("/home/test/Library/Application Support/zmux")),
+      );
+    }
     assert_eq!(
       data_directory_for(
         ConfigPlatform::Windows,
