@@ -63,6 +63,15 @@ use std::{
   },
 };
 
+// Progressive keyboard enhancement (Kitty protocol) has no legacy Windows
+// API equivalent: on Windows crossterm's Push/Pop commands unconditionally
+// fail with `Unsupported`, so they are only requested elsewhere.
+#[cfg(not(windows))]
+use crossterm::event::{
+  KeyboardEnhancementFlags,
+  PopKeyboardEnhancementFlags,
+  PushKeyboardEnhancementFlags,
+};
 use crossterm::{
   cursor::{
     SetCursorStyle,
@@ -77,12 +86,9 @@ use crossterm::{
     Event,
     KeyCode,
     KeyEventKind,
-    KeyboardEnhancementFlags,
     MouseButton,
     MouseEvent,
     MouseEventKind,
-    PopKeyboardEnhancementFlags,
-    PushKeyboardEnhancementFlags,
   },
   execute,
   terminal::{
@@ -616,15 +622,22 @@ impl TerminalModeGuard {
       EnableBracketedPaste,
       EnableMouseCapture,
       cursor_shape.terminal_style(),
+    ) {
+      let _ = disable_raw_mode();
+      return Err(error);
+    }
+    // Best-effort only: this enhancement is optional progressive
+    // improvement, so a terminal that cannot provide it must not make
+    // the client fail to start.
+    #[cfg(not(windows))]
+    let _ = execute!(
+      stdout,
       PushKeyboardEnhancementFlags(
         KeyboardEnhancementFlags::DISAMBIGUATE_ESCAPE_CODES
           | KeyboardEnhancementFlags::REPORT_EVENT_TYPES
           | KeyboardEnhancementFlags::REPORT_ALL_KEYS_AS_ESCAPE_CODES,
       )
-    ) {
-      let _ = disable_raw_mode();
-      return Err(error);
-    }
+    );
     Ok(Self)
   }
 }
@@ -632,9 +645,10 @@ impl TerminalModeGuard {
 impl Drop for TerminalModeGuard {
   fn drop(&mut self) {
     let mut stdout = io::stdout();
+    #[cfg(not(windows))]
+    let _ = execute!(stdout, PopKeyboardEnhancementFlags);
     let _ = execute!(
       stdout,
-      PopKeyboardEnhancementFlags,
       DisableBracketedPaste,
       DisableMouseCapture,
       SetCursorStyle::DefaultUserShape,
