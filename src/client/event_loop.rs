@@ -197,11 +197,19 @@ pub fn run(
   // outer terminal can be observed (crossterm has no event for them). On
   // failure, reads degrade to the cache fallback.
   let (osc52_sender, osc52_receiver) = mpsc::channel::<Osc52Reply>();
-  if config.get_clipboard.allows_request()
-    && let Err(error) = osc52_input::install(osc52_sender)
-  {
-    trace.error("client.osc52_input_splice", &error);
-  }
+  // Held until the Client exits: restoring the real tty's termios must
+  // happen after the TUI guard has torn the terminal down.
+  let osc52_splice = if config.get_clipboard.allows_request() {
+    match osc52_input::install(osc52_sender) {
+      Ok(splice) => Some(splice),
+      Err(error) => {
+        trace.error("client.osc52_input_splice", &error);
+        None
+      }
+    }
+  } else {
+    None
+  };
   let size = crossterm::terminal::size().inspect_err(|error| {
     trace.error("client.terminal_size", error);
   })?;
@@ -296,6 +304,8 @@ pub fn run(
   terminal.show_cursor()?;
   drop(terminal);
   drop(terminal_mode);
+  // Restore the real tty only after the TUI teardown above.
+  drop(osc52_splice);
   result
 }
 
