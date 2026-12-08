@@ -11,7 +11,7 @@ Event names are UpperCamelCase. `SessionChanged`, `WorkspaceChanged`, and `TabSe
 | Startup | `ConfigLoaded`, `ClientLoaded`, `PreAttach` |
 | Session | `SessionCreated`, `SessionChanged`, `SessionClosed`, `SessionRenamed` |
 | Workspace | `WorkspaceCreated`, `WorkspaceClosed`, `WorkspaceChanged`, `WorkspaceRenamed`, `WorkspaceDirectoryChanged` |
-| Tab | `TabCreated`, `TabClosed`, `TabSelected`, `TabRenamed`, `TabIndexChanged` |
+| Tab | `TabCreated`, `TabClosed`, `TabSelected`, `TabRenamed`, `TabIndexChanged`, `TabProgramStatusChanged` |
 | Client and UI | `LeaderModeChanged`, `LastErrorChanged`, `TerminalInfoChanged`, `TerminalResized`, `ProcessExited` |
 
 `ConfigLoaded` runs after initial setup and each successful reload. `ClientLoaded` runs once at startup. `PreAttach` is startup-only and runs before the Client attaches.
@@ -29,6 +29,7 @@ Every event has a `name`. The following optional fields are present when relevan
 | `tab_name` | New name for `TabRenamed`. |
 | `process`, `directory` | Foreground process name and directory for `TerminalInfoChanged`. |
 | `exit_code` | Process exit code for `ProcessExited` when available. |
+| `program_status` | Program status report for `TabProgramStatusChanged` (`{state, app, kind, message}`), or nil when the program cleared it. |
 | `rows`, `columns` | New terminal dimensions for `TerminalResized`. |
 | `active` | New leader-mode state for `LeaderModeChanged`. |
 

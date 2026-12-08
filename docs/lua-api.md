@@ -90,10 +90,15 @@ cmd.workspace.ui.pick()
 
 ```lua
 cmd.tab.create({ workspace = "12", name = "build", callback = fn })
+cmd.tab.create({ workspace = "12", command = { "make", "test" }, callback = fn })
 cmd.tab.list({ workspace = "12" })    -- omit table for the active Workspace
 cmd.tab.update({ id = "22", name = "build", index = 2 })
 cmd.tab.remove({ id = "22" })         -- omit table/id for the active Tab
 cmd.tab.send({ id = "22", text = "cargo test\n" })  -- TUI: omit id for the active Tab
+cmd.tab.send({ id = "22", text = "cargo test", submit = true })
+cmd.tab.send_key({ id = "22", keys = { "enter" } })
+cmd.tab.capture({ id = "22", trim = true })  -- headless only
+cmd.tab.wait({ id = "22", workspace = "12", timeout_ms = 30000 })  -- headless only
 cmd.tab.focus({ id = "22" })          -- or { index = 2 }
 cmd.tab.last()
 cmd.tab.next()
@@ -102,9 +107,17 @@ cmd.tab.previous()
 cmd.tab.ui.edit()
 ```
 
+`command` in `create` runs that command in the new Tab instead of a shell (first item is the program; no shell parses it). Command Tabs are retained after exit — up to 10 exited Tabs per Workspace, FIFO by creation — so their exit code and output remain inspectable; shell Tabs close when the shell exits. See [Agents](guides/agents.md).
+
 `cmd.tab.update` replaces the former `rename` and `move`. An index held by another Tab swaps the two. `cmd.workspace.update` replaces the former directory rename and `setcwd`.
 
-`cmd.tab.send` writes raw text to a Tab's PTY, including background Tabs, without blocking the caller. Each `\n` is sent as Enter. Text is written in call order. The Server holds at most 255 characters of unwritten text across all Tabs; a call that would exceed that is rejected whole and nothing from it is queued. Success means the text was queued, not that the program read it. Sending to a Tab whose process has exited produces a warning and queues nothing. Keystrokes and queued text take the same PTY writer lock, so each waits for the other to finish. `cmd.tab.send` is available in TUI runtime and headless, not PreAttach.
+`cmd.tab.send` writes raw text to a Tab's PTY, including background Tabs, without blocking the caller. Each `\n` is sent as Enter. With `submit = true`, the text and Enter are queued as one unit (one trailing newline is dropped first, so a piped line is submitted once). Text is written in call order. The Server holds at most 64 KiB of unwritten text across all Tabs; a call that would exceed that is rejected whole and nothing from it is queued. Success means the text was queued, not that the program read it. Sending to a Tab whose process has exited produces a warning and queues nothing. Keystrokes and queued text take the same PTY writer lock, so each waits for the other to finish. `cmd.tab.send` is available in TUI runtime and headless, not PreAttach.
+
+`cmd.tab.send_key` queues named key presses (`enter`, `ctrl+c`, `shift+left`; modifiers `ctrl`, `alt`, `shift`, `cmd` joined with `+`). Printable keys use a US layout; use `send` when exact text matters.
+
+`cmd.tab.capture` (headless only) returns `{ text, rows, columns, exit_code }` — the Tab's screen and scrollback as plain text. `trim` removes trailing blank lines; `unwrap` joins soft-wrapped lines. It works on both running and retained exited Tabs.
+
+`cmd.tab.wait` (headless only) blocks until the Tab's process exits and returns `{ exit_code }`. It polls the Workspace's Tab list at 100 ms. `workspace` is required; `timeout_ms` gives up with an error after that many milliseconds (omit to wait forever). If the Tab disappears first, it errors.
 
 `next`, `previous`, and every `ui.*` function are **Lua defaults** in `lua/defaults.lua`. Configs may replace them.
 
@@ -126,11 +139,12 @@ cmd.tab.ui.edit()
 -- cmd.tab.list()
 {
   { id = "21", process = "fish", directory = "/work/project", selected = false },
-  { id = "22", name = "build", process = "cargo", directory = "/work/project", exit_code = 3, selected = true },
+  { id = "22", name = "build", process = "cargo", directory = "/work/project", exit_code = 3,
+    program_status = { state = "done", app = "cargo" }, selected = true },
 }
 ```
 
-Optional fields are omitted when unknown: `name` for unnamed Tabs, `process`/`directory` when not detected, `exit_code` while running. `cmd.session.list()` returns the Sessions currently on the Server in every context. In TUI runtime, `workspace.list()` and `tab.list()` read the latest Client snapshot, so commands queued in the same callback are reflected after the next server state event; in PreAttach and headless they are explicit Server requests.
+Optional fields are omitted when unknown: `name` for unnamed Tabs, `process`/`directory` when not detected, `exit_code` while running, `program_status` until the program reports one through OSC 7501. `cmd.session.list()` returns the Sessions currently on the Server in every context. In TUI runtime, `workspace.list()` and `tab.list()` read the latest Client snapshot, so commands queued in the same callback are reflected after the next server state event; in PreAttach and headless they are explicit Server requests.
 
 ## Events
 
@@ -146,7 +160,7 @@ Field-change events are granular:
 | Tab name | `TabRenamed` |
 | Tab index | `TabIndexChanged` |
 
-`SessionChanged`, `WorkspaceChanged`, and `TabSelected` mean the active selection changed, not that fields changed. `Created`/`Closed` report lifecycle; `TerminalInfoChanged` reports process/directory changes observed from the shell.
+`SessionChanged`, `WorkspaceChanged`, and `TabSelected` mean the active selection changed, not that fields changed. `Created`/`Closed` report lifecycle; `TerminalInfoChanged` reports process/directory changes observed from the shell; `TabProgramStatusChanged` carries the program's new OSC 7501 `program_status` (or nil when cleared).
 
 Only fields that actually changed emit events. A swap emits one `TabIndexChanged` per moved Tab.
 
@@ -189,7 +203,7 @@ cmd.pre_attach.workspace.create({ name = "review", working_directory = "/tmp/rev
 cmd.pre_attach.tab.create({ workspace = id, name = "shell" })
 ```
 
-Headless has no UI, `opt`, `launch`, or domain snapshot; its `g` contains only `mode` and `last_error`. PreAttach has UI and `launch` but no attached Client, so it cannot focus/detach a Client or use Client-local history. `launch.picker_query` holds the query passed to `list --attach`, and the built-in Session picker reads the same value after hooks run.
+Headless has no UI, `opt`, `launch`, or domain snapshot; its `g` contains only `mode` and `last_error`. In headless, `cmd.tab.capture` and `cmd.tab.wait` are available in addition to the verbs above (see [Agents](guides/agents.md)); `cmd.tab.send_key` is TUI and headless only. PreAttach has UI and `launch` but no attached Client, so it cannot focus/detach a Client or use Client-local history. `launch.picker_query` holds the query passed to `list --attach`, and the built-in Session picker reads the same value after hooks run.
 
 ## Version policy
 

@@ -31,6 +31,12 @@ Typed declarations for all options live in [`lua/zmux.lua`](../../lua/zmux.lua).
 | `ZMUX_LOG` | Override the normal log file path. |
 | `ZMUX_TRACE` | When set, enable the detailed trace log. |
 | `ZMUX_TRACE_LOG` | Override the trace log path; defaults to `zmux-trace.log` beside the normal log. |
+| `ZMUX_SESSION` | Set by the Server in every Tab's PTY: the Tab's Session id. Read-only; agents use it for context. |
+| `ZMUX_WORKSPACE` | Set by the Server in every Tab's PTY: the Tab's Workspace id. |
+| `ZMUX_TAB` | Set by the Server in every Tab's PTY: the Tab's own id. |
+| `ZMUX_BIN_DIR` | Set by the Server in every Tab's PTY: directory holding the server's `zmux` executable (also prepended to `PATH` inside Tabs). |
+| `ZMUX_OSC52` | Set by the Client in the PTY environment when clipboard forwarding is on. |
+| `ZMUX_INSIDE_CLIENT` | Set by the Server in every Tab's PTY to `1`; nested zmux clients are refused. |
 
 Default normal log locations:
 

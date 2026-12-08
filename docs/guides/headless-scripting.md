@@ -54,6 +54,23 @@ cmd.tab.list({ workspace = workspace_id })
 cmd.server.stop()
 ```
 
+Command Tabs (created with `command = { ... }`) are retained after exit — up to 10 exited Tabs per Workspace, FIFO — so scripts can wait on them and read their output:
+
+```lua
+local tab_id
+cmd.tab.create({
+  workspace = workspace_id,
+  command = { "make", "test" },
+  callback = function(id) tab_id = id end,
+})
+local result = cmd.tab.wait({ id = tab_id, workspace = workspace_id, timeout_ms = 600000 })
+print("exit code:", result.exit_code)
+local capture = cmd.tab.capture({ id = tab_id, trim = true })
+print(capture.text)
+```
+
+`cmd.tab.send({ id = ..., text = ..., submit = true })` pastes and presses Enter as one unit; `cmd.tab.send_key({ id = ..., keys = { "ctrl+c" } })` sends named keys. The CLI equivalents are `zmux tab create/capture/wait/send/send-key` — see [Agents](agents.md) for the full loop.
+
 Passing a callback to `list`, using positional arguments, or passing a Session name as a `session` parent id are version-0 patterns and are not supported. See the [Lua API reference](../lua-api.md#headless-and-preattach) for all option shapes.
 
 ## Output channels

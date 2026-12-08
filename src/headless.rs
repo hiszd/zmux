@@ -106,6 +106,79 @@ pub fn list_workspaces(
   }
 }
 
+pub fn list_tabs(
+  endpoint: &Endpoint,
+  workspace_id: String,
+) -> Result<Vec<zmux::protocol::HeadlessTab>, Box<dyn std::error::Error>> {
+  match send_request(endpoint, HeadlessRequest::TabList {
+    workspace_id: Some(workspace_id),
+  })? {
+    HeadlessResult::Tabs(tabs) => Ok(tabs),
+    other => Err(format!("unexpected server response: {other:?}").into()),
+  }
+}
+
+pub fn create_tab(
+  endpoint: &Endpoint,
+  workspace_id: String,
+  name: Option<String>,
+  command: Option<Vec<String>>,
+) -> Result<String, Box<dyn std::error::Error>> {
+  match send_request(endpoint, HeadlessRequest::TabCreate {
+    workspace_id: Some(workspace_id),
+    name,
+    command,
+  })? {
+    HeadlessResult::Created(id) => Ok(id),
+    other => Err(format!("unexpected server response: {other:?}").into()),
+  }
+}
+
+pub fn capture_tab(
+  endpoint: &Endpoint,
+  tab_id: String,
+  trim: bool,
+  unwrap: bool,
+) -> Result<zmux::protocol::TerminalCapture, Box<dyn std::error::Error>> {
+  match send_request(endpoint, HeadlessRequest::TabCapture {
+    id: Some(tab_id),
+    trim,
+    unwrap,
+  })? {
+    HeadlessResult::Captured(capture) => Ok(capture),
+    other => Err(format!("unexpected server response: {other:?}").into()),
+  }
+}
+
+pub fn inspect_tab(
+  endpoint: &Endpoint,
+  tab_id: String,
+) -> Result<zmux::protocol::HeadlessTab, Box<dyn std::error::Error>> {
+  match send_request(endpoint, HeadlessRequest::TabInspect { id: Some(tab_id) })? {
+    HeadlessResult::Tab(tab) => Ok(tab),
+    other => Err(format!("unexpected server response: {other:?}").into()),
+  }
+}
+
+pub fn wait_for_tab(
+  endpoint: &Endpoint,
+  tab_id: String,
+  timeout_ms: Option<u64>,
+) -> Result<u32, Box<dyn std::error::Error>> {
+  let deadline =
+    timeout_ms.map(|ms| std::time::Instant::now() + std::time::Duration::from_millis(ms));
+  loop {
+    let tab = inspect_tab(endpoint, tab_id.clone())?;
+    if let Some(exit_code) = tab.exit_code {
+      return Ok(exit_code);
+    }
+    if deadline.is_some_and(|deadline| std::time::Instant::now() >= deadline) {
+      return Err(format!("timed out waiting for Tab {tab_id}").into());
+    }
+    std::thread::sleep(std::time::Duration::from_millis(100));
+  }
+}
+
 struct Executor {
   stream: LocalSocketStream,
   lua: Lua,
@@ -182,6 +255,26 @@ fn option_callback(options: &Table) -> LuaResult<Option<Function>> {
   options.get::<Option<Function>>("callback")
 }
 
+fn option_bool(options: &Table, key: &str) -> LuaResult<bool> {
+  options
+    .get::<Option<bool>>(key)
+    .map(|value| value.unwrap_or(false))
+}
+
+fn option_string_array(options: &Table, key: &str) -> LuaResult<Option<Vec<String>>> {
+  let Some(value) = options.get::<Option<Value>>(key)? else {
+    return Ok(None);
+  };
+  let Value::Table(table) = value else {
+    return Err(mlua::Error::external(format!("'{key}' must be an array of strings")));
+  };
+  let mut items = Vec::new();
+  for item in table.sequence_values::<String>() {
+    items.push(item?);
+  }
+  Ok(Some(items))
+}
+
 fn required_string(options: &Table, key: &str) -> LuaResult<String> {
   option_string(options, key)?
     .ok_or_else(|| mlua::Error::external(format!("command requires '{key}'")))
@@ -225,6 +318,40 @@ where
   let lua = executor.borrow().lua.clone();
   let items = expected(result).ok_or_else(|| mlua::Error::external("unexpected list response"))?;
   summaries_to_lua(&lua, &items, convert)
+}
+
+/// Polls Tab list until the Tab's process exits. Used by `cmd.tab.wait`
+/// and the CLI `tab wait`. The poll interval matches the Server's own
+/// process polling so exit latency stays at one poll tick.
+fn wait_for_tab_exit(
+  executor: &SharedExecutor,
+  workspace_id: &str,
+  tab_id: &str,
+  timeout_ms: Option<u64>,
+) -> Result<u32, String> {
+  let deadline =
+    timeout_ms.map(|ms| std::time::Instant::now() + std::time::Duration::from_millis(ms));
+  loop {
+    let result = executor
+      .borrow_mut()
+      .execute(HeadlessRequest::TabList {
+        workspace_id: Some(workspace_id.to_owned()),
+      })
+      .map_err(|error| error.to_string())?;
+    let HeadlessResult::Tabs(tabs) = result else {
+      return Err("unexpected Tab list response".to_owned());
+    };
+    let Some(tab) = tabs.iter().find(|tab| tab.id == tab_id) else {
+      return Err(format!("Tab {tab_id} does not exist"));
+    };
+    if let Some(exit_code) = tab.exit_code {
+      return Ok(exit_code);
+    }
+    if deadline.is_some_and(|deadline| std::time::Instant::now() >= deadline) {
+      return Err(format!("timed out waiting for Tab {tab_id}"));
+    }
+    std::thread::sleep(std::time::Duration::from_millis(100));
+  }
 }
 
 fn result_to_lua(lua: &Lua, result: HeadlessResult) -> LuaResult<Table> {
@@ -472,6 +599,7 @@ fn register_commands(
       HeadlessRequest::TabCreate {
         workspace_id: Some(required_string(&options, "workspace")?),
         name: option_string(&options, "name")?,
+        command: option_string_array(&options, "command")?,
       },
       option_callback(&options)?,
     ))
@@ -514,10 +642,66 @@ fn register_commands(
       HeadlessRequest::TabSend {
         id: Some(required_string(&options, "id")?),
         text: required_string(&options, "text")?,
+        submit: option_bool(&options, "submit")?,
       },
       None,
     ))
   })?;
+  add_command(lua, tab, "send_key", executor, |lua, values, _| {
+    let options = options(lua, values)?;
+    let keys = option_string_array(&options, "keys")?
+      .ok_or_else(|| mlua::Error::external("cmd.tab.send_key requires 'keys'"))?;
+    Ok((
+      HeadlessRequest::TabSendKey {
+        id: Some(required_string(&options, "id")?),
+        keys,
+      },
+      None,
+    ))
+  })?;
+  {
+    let executor = Rc::clone(executor);
+    tab.set(
+      "capture",
+      lua.create_function(move |lua, values: Variadic<Value>| {
+        let options = options(lua, &values)?;
+        let result = executor
+          .borrow_mut()
+          .execute(HeadlessRequest::TabCapture {
+            id: Some(required_string(&options, "id")?),
+            trim: option_bool(&options, "trim")?,
+            unwrap: option_bool(&options, "unwrap")?,
+          })
+          .map_err(mlua::Error::external)?;
+        let HeadlessResult::Captured(capture) = result else {
+          return Err(mlua::Error::external("unexpected capture response"));
+        };
+        let table = lua.create_table()?;
+        table.set("text", capture.text.as_str())?;
+        table.set("rows", capture.rows)?;
+        table.set("columns", capture.columns)?;
+        table.set("exit_code", capture.exit_code)?;
+        Ok(table)
+      })?,
+    )?;
+  }
+  {
+    let executor = Rc::clone(executor);
+    tab.set(
+      "wait",
+      lua.create_function(move |lua, values: Variadic<Value>| {
+        let options = options(lua, &values)?;
+        let workspace_id = required_string(&options, "workspace")?;
+        let tab_id = required_string(&options, "id")?;
+        let timeout_ms = options.get::<Option<u64>>("timeout_ms")?;
+        let exit_code = wait_for_tab_exit(&executor, &workspace_id, &tab_id, timeout_ms)
+          .map_err(mlua::Error::external)?;
+        let table = lua.create_table()?;
+        table.set("exit_code", exit_code)?;
+        Ok(table)
+      })?,
+    )?;
+  }
   add_command(lua, tab, "remove", executor, |lua, values, _| {
     let options = options(lua, values)?;
     Ok((

@@ -25,8 +25,16 @@ A grouping of Tabs within a Session with a working directory used as the startin
 _Avoid_: Session (the parent collection); Tab (one PTY)
 
 **Tab**:
-One PTY-backed terminal within a Workspace, identified by a stable numeric id that is unique across the Server; it can be selected by an attached Client. A Tab may have an optional custom name, which need not be unique; without one, the Bar shows the foreground process name, or only the index. A Tab's shell may change its own current directory independently of the Workspace's directory.
+One PTY-backed terminal within a Workspace, identified by a stable numeric id that is unique across the Server; it can be selected by an attached Client. A Tab may have an optional custom name, which need not be unique; without one, the Bar shows the foreground process name, or only the index. A Tab's shell may change its own current directory independently of the Workspace's directory. Every Tab's PTY environment carries `ZMUX_SESSION`, `ZMUX_WORKSPACE`, and `ZMUX_TAB` identifying it.
 _Avoid_: Session (the top-level collection); Window (ambiguous with terminal-emulator windows)
+
+**Command Tab**:
+A Tab created with a command instead of a shell (the CLI's `tab create -- COMMAND` or Lua's `command = {...}`). When the command exits, the Tab is retained — up to 10 exited command Tabs per Workspace, evicted FIFO by creation — so its exit code and output can be inspected with `tab wait`/`tab capture`. Shell Tabs close when the shell exits.
+_Avoid_: Shell Tab (a Tab running the configured shell); background Tab (ambiguous with a detached Session)
+
+**Program Status**:
+A state a program reports about itself through OSC 7501 (`idle`, `working`, `done`, `blocked`, `error`, plus an optional app, kind, and message). The Server tracks the latest report per Tab and exposes it as `program_status` in Tab listings and the `TabProgramStatusChanged` event.
+_Avoid_: Process name (the foreground process, which is detected, not reported)
 
 **Shared PTY Geometry**:
 The single row-and-column size used by a Session's Tab PTYs and observed by their shell processes; attached Clients may have different viewports, but cannot provide different PTY sizes to the same Session simultaneously.

@@ -50,7 +50,8 @@ use crate::{
 const MAX_REPLAY_BYTES: usize = 8 * 1024 * 1024;
 pub(crate) const NESTED_CLIENT_ENV: &str = "ZMUX_INSIDE_CLIENT";
 /// Maximum characters of Tab text queued for PTY delivery across the whole Server.
-pub const MAX_PENDING_TEXT_CHARS: usize = 255;
+/// Sized for agent prompts and pasted text, not just keystrokes.
+pub const MAX_PENDING_TEXT_CHARS: usize = 64 * 1024;
 
 type SharedWriter = Arc<Mutex<Box<dyn Write + Send>>>;
 
@@ -99,6 +100,52 @@ impl Pane {
     events: Sender<AppEvent>,
     trace: Trace,
   ) -> Result<Self, Box<dyn std::error::Error>> {
+    Self::spawn(
+      rows,
+      cols,
+      tab_id,
+      working_directory,
+      shell_command_builder(shell, working_directory, environment),
+      events,
+      trace,
+    )
+  }
+
+  /// Spawns a Pane running `argv` directly, without a shell. `argv[0]` is
+  /// the program; the rest are its arguments. No shell parses the command,
+  /// so pipes and redirects need an explicit `sh -c`.
+  #[allow(clippy::too_many_arguments)] // Pane constructors mirror each other.
+  pub fn command(
+    rows: u16,
+    cols: u16,
+    tab_id: u64,
+    working_directory: &Path,
+    argv: &[String],
+    environment: &[(std::ffi::OsString, std::ffi::OsString)],
+    events: Sender<AppEvent>,
+    trace: Trace,
+  ) -> Result<Self, Box<dyn std::error::Error>> {
+    Self::spawn(
+      rows,
+      cols,
+      tab_id,
+      working_directory,
+      command_builder(argv, working_directory, environment),
+      events,
+      trace,
+    )
+  }
+
+  #[allow(clippy::too_many_arguments)]
+  fn spawn(
+    rows: u16,
+    cols: u16,
+    tab_id: u64,
+    _working_directory: &Path,
+    command: portable_pty::CommandBuilder,
+    events: Sender<AppEvent>,
+    trace: Trace,
+  ) -> Result<Self, Box<dyn std::error::Error>> {
     let system = native_pty_system();
     let pair = system.openpty(PtySize {
       rows,
@@ -106,10 +153,7 @@ impl Pane {
       pixel_width: 0,
       pixel_height: 0,
     })?;
-    let child =
-      pair
-        .slave
-        .spawn_command(shell_command_builder(shell, working_directory, environment))?;
+    let child = pair.slave.spawn_command(command)?;
     #[cfg(windows)]
     assign_to_kill_on_close_job(&child);
     let mut reader = pair.master.try_clone_reader()?;
@@ -179,6 +223,11 @@ impl Pane {
   }
 
   pub fn size(&self) -> (u16, u16) { self.emulator.size() }
+
+  /// Returns the Pane's terminal text: scrollback plus visible screen.
+  pub fn capture_text(&self, trim: bool, unwrap: bool) -> String {
+    self.emulator.capture_text(trim, unwrap)
+  }
 
   pub fn replay(&self) -> &[u8] { &self.replay }
 
@@ -269,6 +318,129 @@ impl Pane {
     self.emulator.resize(rows, cols);
     Ok(())
   }
+}
+
+fn command_builder(
+  argv: &[String],
+  working_directory: &Path,
+  environment: &[(std::ffi::OsString, std::ffi::OsString)],
+) -> CommandBuilder {
+  let mut command = CommandBuilder::new(&argv[0]);
+  for argument in &argv[1..] {
+    command.arg(argument);
+  }
+  for (key, value) in environment {
+    command.env(key, value);
+  }
+  command.env(NESTED_CLIENT_ENV, "1");
+  command.cwd(working_directory);
+  command
+}
+
+/// Encodes named key presses (e.g. `enter`, `ctrl+c`, `shift+left`) into
+/// the byte sequence a terminal expects.
+///
+/// Key names follow the keybinding syntax: modifiers joined with `+`
+/// (`ctrl`, `alt`, `shift`, `cmd`/`meta`/`super`), then a key name or a
+/// single character. Printable keys are interpreted with a US layout;
+/// use text input when exact characters matter on other layouts.
+pub fn encode_key_presses(keys: &[String]) -> Result<String, String> {
+  let mut encoded = String::new();
+  for key in keys {
+    encoded.push_str(&encode_key_press(key)?);
+  }
+  Ok(encoded)
+}
+
+fn encode_key_press(key: &str) -> Result<String, String> {
+  let unknown = || format!("unknown key: {key}");
+  let parts: Vec<&str> = key.split('+').collect();
+  let (base, modifiers) = parts.split_last().ok_or_else(unknown)?;
+  let mut ctrl = false;
+  let mut alt = false;
+  let mut shift = false;
+  let mut meta = false;
+  for modifier in modifiers {
+    match modifier.to_ascii_lowercase().as_str() {
+      "ctrl" | "control" => ctrl = true,
+      "alt" | "option" => alt = true,
+      "shift" => shift = true,
+      "cmd" | "meta" | "super" => meta = true,
+      _ => return Err(unknown()),
+    }
+  }
+  let base = base.to_ascii_lowercase();
+  let named: Option<&str> = match base.as_str() {
+    "enter" | "return" => Some("\r"),
+    "tab" => Some("\t"),
+    "backspace" => Some("\u{7f}"),
+    "escape" | "esc" => Some("\u{1b}"),
+    "space" => Some(" "),
+    "delete" | "del" => Some("\u{1b}[3~"),
+    "insert" | "ins" => Some("\u{1b}[2~"),
+    "home" => Some("\u{1b}[H"),
+    "end" => Some("\u{1b}[F"),
+    "pageup" | "pgup" => Some("\u{1b}[5~"),
+    "pagedown" | "pgdn" => Some("\u{1b}[6~"),
+    "up" => Some("\u{1b}[A"),
+    "down" => Some("\u{1b}[B"),
+    "right" => Some("\u{1b}[C"),
+    "left" => Some("\u{1b}[D"),
+    "f1" => Some("\u{1b}OP"),
+    "f2" => Some("\u{1b}OQ"),
+    "f3" => Some("\u{1b}OR"),
+    "f4" => Some("\u{1b}OS"),
+    "f5" => Some("\u{1b}[15~"),
+    "f6" => Some("\u{1b}[17~"),
+    "f7" => Some("\u{1b}[18~"),
+    "f8" => Some("\u{1b}[19~"),
+    "f9" => Some("\u{1b}[20~"),
+    "f10" => Some("\u{1b}[21~"),
+    "f11" => Some("\u{1b}[23~"),
+    "f12" => Some("\u{1b}[24~"),
+    _ => None,
+  };
+  let mut sequence = if let Some(named) = named {
+    named.to_owned()
+  } else if base.chars().count() == 1 {
+    let character = base.chars().next().expect("one character");
+    if ctrl {
+      let code = match character {
+        ' ' => '\0',
+        '@' => '\0',
+        'a'..='z' => ((character as u8) - b'a' + 1) as char,
+        '[' => '\u{1b}',
+        '\\' => '\u{1c}',
+        ']' => '\u{1d}',
+        '^' => '\u{1e}',
+        '_' => '\u{1f}',
+        '?' => '\u{7f}',
+        _ => return Err(unknown()),
+      };
+      code.to_string()
+    } else if shift && character.is_ascii_lowercase() {
+      character.to_ascii_uppercase().to_string()
+    } else {
+      character.to_string()
+    }
+  } else {
+    return Err(unknown());
+  };
+  if alt && named.is_none() {
+    sequence = format!("\u{1b}{sequence}");
+  } else if alt {
+    // Alt-modified named keys use the CSI 1;3 modifier form where the
+    // sequence is a CSI letter; otherwise prefix ESC.
+    if sequence.starts_with("\u{1b}[") && sequence.len() == 3 {
+      sequence = format!("\u{1b}[1;3{}", &sequence[2..]);
+    } else {
+      sequence = format!("\u{1b}{sequence}");
+    }
+  }
+  if meta {
+    sequence = format!("\u{1b}{sequence}");
+  }
+  Ok(sequence)
 }
 
 fn shell_command_builder(
@@ -419,6 +591,7 @@ mod tests {
     NESTED_CLIENT_ENV,
     PendingText,
     SharedWriter,
+    encode_key_presses,
     shell_command_builder,
     write_text,
   };
@@ -453,6 +626,21 @@ mod tests {
     )]);
 
     assert_eq!(command.get_cwd().map(|cwd| cwd.as_os_str()), Some(directory.as_os_str()));
+  }
+
+  #[test]
+  fn key_presses_encode_named_keys_and_modifiers() {
+    let encode = |keys: &[&str]| {
+      encode_key_presses(&keys.iter().map(|key| (*key).to_owned()).collect::<Vec<_>>())
+    };
+    assert_eq!(encode(&["enter"]).unwrap(), "\r");
+    assert_eq!(encode(&["ctrl+c"]).unwrap(), "\u{3}");
+    assert_eq!(encode(&["ctrl+enter"]).unwrap(), "\r");
+    assert_eq!(encode(&["shift+left"]).unwrap(), "\u{1b}[D");
+    assert_eq!(encode(&["escape"]).unwrap(), "\u{1b}");
+    assert_eq!(encode(&["a", "b"]).unwrap(), "ab");
+    assert!(encode(&["bogus-key"]).is_err());
+    assert!(encode(&["ctrl+bogus"]).is_err());
   }
 
   #[test]

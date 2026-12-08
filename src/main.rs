@@ -8,6 +8,7 @@ mod pane;
 mod platform;
 mod server;
 mod shell;
+mod skill;
 mod terminal_emulator;
 mod trace;
 mod ui;
@@ -60,10 +61,51 @@ enum Command {
   List {
     attach: bool,
     query: Option<String>,
+    json: bool,
   },
   WorkspaceList(String),
   WorkspaceLast(String),
   TabLast(String),
+  TabList {
+    workspace: String,
+    json: bool,
+  },
+  TabCreate {
+    workspace: String,
+    name: Option<String>,
+    command: Option<Vec<String>>,
+    json: bool,
+  },
+  TabCapture {
+    tab: String,
+    trim: bool,
+    unwrap: bool,
+    json: bool,
+  },
+  TabSend {
+    tab: String,
+    text: String,
+    submit: bool,
+  },
+  TabSendKey {
+    tab: String,
+    keys: Vec<String>,
+  },
+  TabWait {
+    tab: String,
+    timeout_ms: Option<u64>,
+  },
+  TabRemove {
+    tab: String,
+  },
+  Skill {
+    action: String,
+    agents: Vec<String>,
+    project: bool,
+    dry_run: bool,
+    force: bool,
+    json: bool,
+  },
   Kill(String),
   ServerStop,
   ServerStatus,
@@ -290,9 +332,114 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
       picker_query: None,
       working_directory: std::env::current_dir()?,
     }),
+    Command::TabList { workspace, json } => {
+      ensure_server(&endpoint)?;
+      let tabs = headless::list_tabs(&endpoint, workspace)?;
+      if json {
+        println!("{}", serde_json::to_string_pretty(&tabs).expect("serialize Tabs"));
+      } else if tabs.is_empty() {
+        println!("no tabs");
+      } else {
+        println!("ACTIVE  TAB     NAME        PROCESS     EXIT");
+        for tab in tabs {
+          println!(
+            "{:<7} {:<8} {:<12} {:<10} {}",
+            if tab.active { "*" } else { "" },
+            tab.id,
+            tab.name,
+            tab.process.as_deref().unwrap_or("-"),
+            tab
+              .exit_code
+              .map_or_else(|| "-".to_owned(), |code| code.to_string()),
+          );
+        }
+      }
+      Ok(())
+    }
+    Command::TabCreate {
+      workspace,
+      name,
+      command,
+      json,
+    } => {
+      ensure_server(&endpoint)?;
+      let id = headless::create_tab(&endpoint, workspace, name, command)?;
+      if json {
+        println!("{{\"id\": {:?}}}", id);
+      } else {
+        println!("{id}");
+      }
+      Ok(())
+    }
+    Command::TabCapture {
+      tab,
+      trim,
+      unwrap,
+      json,
+    } => {
+      ensure_server(&endpoint)?;
+      let capture = headless::capture_tab(&endpoint, tab, trim, unwrap)?;
+      if json {
+        println!("{}", serde_json::to_string_pretty(&capture).expect("serialize capture"));
+      } else {
+        println!("{}", capture.text);
+      }
+      Ok(())
+    }
+    Command::TabSend { tab, text, submit } => {
+      ensure_server(&endpoint)?;
+      report_last_outcome(headless::send_request(&endpoint, HeadlessRequest::TabSend {
+        id: Some(tab),
+        text,
+        submit,
+      })?)?;
+      Ok(())
+    }
+    Command::TabSendKey { tab, keys } => {
+      ensure_server(&endpoint)?;
+      report_last_outcome(headless::send_request(&endpoint, HeadlessRequest::TabSendKey {
+        id: Some(tab),
+        keys,
+      })?)?;
+      Ok(())
+    }
+    Command::TabWait { tab, timeout_ms } => {
+      ensure_server(&endpoint)?;
+      // `tab wait` exits with the Tab's process status (not zmux's own
+      // error codes). A timeout is a failure of the wait itself (exit 1
+      // via the error path).
+      let exit_code = headless::wait_for_tab(&endpoint, tab, timeout_ms)?;
+      if exit_code != 0 {
+        std::process::exit(exit_code as i32);
+      }
+      Ok(())
+    }
+    Command::TabRemove { tab } => {
+      ensure_server(&endpoint)?;
+      report_last_outcome(headless::send_request(&endpoint, HeadlessRequest::TabRemove {
+        id: Some(tab),
+      })?)?;
+      Ok(())
+    }
+    Command::Skill {
+      action,
+      agents,
+      project,
+      dry_run,
+      force,
+      json,
+    } => skill::run(skill::SkillOptions {
+      action,
+      agents,
+      project,
+      dry_run,
+      force,
+      json,
+    }),
     Command::List {
       attach: true,
       query,
+      json: _,
     } => launch_client(&endpoint, &arguments, lua::LaunchState {
       command: "list".to_owned(),
       session_name: None,
@@ -533,6 +680,7 @@ fn parse_args(arguments: impl Iterator<Item = String>) -> Result<CliOptions, io:
     "list" => {
       let mut attach = false;
       let mut query = None;
+      let mut json = false;
       while let Some(argument) = arguments.next() {
         if let Some(value) = argument
           .strip_prefix("--attach=")
@@ -543,6 +691,7 @@ fn parse_args(arguments: impl Iterator<Item = String>) -> Result<CliOptions, io:
           continue;
         }
         match argument.as_str() {
+          "--json" => json = true,
           "--attach" | "-a" => {
             attach = true;
             query = None;
@@ -571,7 +720,11 @@ fn parse_args(arguments: impl Iterator<Item = String>) -> Result<CliOptions, io:
           other => return Err(invalid_argument(other)),
         }
       }
-      Command::List { attach, query }
+      Command::List {
+        attach,
+        query,
+        json,
+      }
     }
     "workspace" => {
       let subcommand = arguments
@@ -615,9 +768,12 @@ fn parse_args(arguments: impl Iterator<Item = String>) -> Result<CliOptions, io:
       }
     }
     "tab" => {
-      let subcommand = arguments
-        .next()
-        .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, "tab requires last"))?;
+      let subcommand = arguments.next().ok_or_else(|| {
+        io::Error::new(
+          io::ErrorKind::InvalidInput,
+          "tab requires last, list, create, capture, send, send-key, wait, or remove",
+        )
+      })?;
       match subcommand.as_str() {
         "last" => {
           let value = arguments.next().ok_or_else(|| {
@@ -626,7 +782,221 @@ fn parse_args(arguments: impl Iterator<Item = String>) -> Result<CliOptions, io:
           reject_command_arguments(&mut arguments, "tab last", &mut socket_instance)?;
           Command::TabLast(value)
         }
+        "list" => {
+          let workspace = arguments.next().ok_or_else(|| {
+            io::Error::new(io::ErrorKind::InvalidInput, "tab list requires a workspace ID")
+          })?;
+          let mut json = false;
+          while let Some(argument) = arguments.next() {
+            match argument.as_str() {
+              "--json" => json = true,
+              "--socket" => {
+                socket_instance = arguments.next().ok_or_else(|| {
+                  io::Error::new(io::ErrorKind::InvalidInput, "--socket requires a name")
+                })?
+              }
+              "--help" | "-h" => {
+                print_help();
+                std::process::exit(0);
+              }
+              other => return Err(invalid_argument(other)),
+            }
+          }
+          Command::TabList { workspace, json }
+        }
+        "create" => {
+          let workspace = arguments.next().ok_or_else(|| {
+            io::Error::new(io::ErrorKind::InvalidInput, "tab create requires a workspace ID")
+          })?;
+          let mut name = None;
+          let mut json = false;
+          let mut command: Option<Vec<String>> = None;
+          while let Some(argument) = arguments.next() {
+            match argument.as_str() {
+              "--" => {
+                let argv: Vec<String> = arguments.by_ref().collect();
+                if argv.is_empty() {
+                  return Err(io::Error::new(
+                    io::ErrorKind::InvalidInput,
+                    "tab create requires a command after --",
+                  ));
+                }
+                command = Some(argv);
+                break;
+              }
+              "--name" => {
+                name = Some(arguments.next().ok_or_else(|| {
+                  io::Error::new(io::ErrorKind::InvalidInput, "--name requires a value")
+                })?)
+              }
+              "--json" => json = true,
+              "--socket" => {
+                socket_instance = arguments.next().ok_or_else(|| {
+                  io::Error::new(io::ErrorKind::InvalidInput, "--socket requires a name")
+                })?
+              }
+              "--help" | "-h" => {
+                print_help();
+                std::process::exit(0);
+              }
+              other => return Err(invalid_argument(other)),
+            }
+          }
+          Command::TabCreate {
+            workspace,
+            name,
+            command,
+            json,
+          }
+        }
+        "capture" => {
+          let tab = arguments.next().ok_or_else(|| {
+            io::Error::new(io::ErrorKind::InvalidInput, "tab capture requires a tab ID")
+          })?;
+          let (mut trim, mut unwrap, mut json) = (false, false, false);
+          while let Some(argument) = arguments.next() {
+            match argument.as_str() {
+              "--trim" => trim = true,
+              "--unwrap" => unwrap = true,
+              "--json" => json = true,
+              "--socket" => {
+                socket_instance = arguments.next().ok_or_else(|| {
+                  io::Error::new(io::ErrorKind::InvalidInput, "--socket requires a name")
+                })?
+              }
+              "--help" | "-h" => {
+                print_help();
+                std::process::exit(0);
+              }
+              other => return Err(invalid_argument(other)),
+            }
+          }
+          Command::TabCapture {
+            tab,
+            trim,
+            unwrap,
+            json,
+          }
+        }
+        "send" => {
+          let tab = arguments.next().ok_or_else(|| {
+            io::Error::new(io::ErrorKind::InvalidInput, "tab send requires a tab ID")
+          })?;
+          let mut text: Option<String> = None;
+          let mut submit = false;
+          while let Some(argument) = arguments.next() {
+            match argument.as_str() {
+              "--submit" => submit = true,
+              "--socket" => {
+                socket_instance = arguments.next().ok_or_else(|| {
+                  io::Error::new(io::ErrorKind::InvalidInput, "--socket requires a name")
+                })?
+              }
+              "--help" | "-h" => {
+                print_help();
+                std::process::exit(0);
+              }
+              other if text.is_none() && !other.starts_with('-') => text = Some(other.to_owned()),
+              other => return Err(invalid_argument(other)),
+            }
+          }
+          let text = text
+            .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, "tab send requires text"))?;
+          Command::TabSend { tab, text, submit }
+        }
+        "send-key" => {
+          let tab = arguments.next().ok_or_else(|| {
+            io::Error::new(io::ErrorKind::InvalidInput, "tab send-key requires a tab ID")
+          })?;
+          let mut keys = Vec::new();
+          while let Some(argument) = arguments.next() {
+            match argument.as_str() {
+              "--socket" => {
+                socket_instance = arguments.next().ok_or_else(|| {
+                  io::Error::new(io::ErrorKind::InvalidInput, "--socket requires a name")
+                })?
+              }
+              "--help" | "-h" => {
+                print_help();
+                std::process::exit(0);
+              }
+              other => keys.push(other.to_owned()),
+            }
+          }
+          if keys.is_empty() {
+            return Err(io::Error::new(
+              io::ErrorKind::InvalidInput,
+              "tab send-key requires at least one key",
+            ));
+          }
+          Command::TabSendKey { tab, keys }
+        }
+        "wait" => {
+          let tab = arguments.next().ok_or_else(|| {
+            io::Error::new(io::ErrorKind::InvalidInput, "tab wait requires a tab ID")
+          })?;
+          let mut timeout_ms: Option<u64> = None;
+          while let Some(argument) = arguments.next() {
+            match argument.as_str() {
+              "--for" => {
+                let value = arguments.next().ok_or_else(|| {
+                  io::Error::new(io::ErrorKind::InvalidInput, "--for requires a duration")
+                })?;
+                timeout_ms = Some(parse_duration_ms(&value)?);
+              }
+              "--socket" => {
+                socket_instance = arguments.next().ok_or_else(|| {
+                  io::Error::new(io::ErrorKind::InvalidInput, "--socket requires a name")
+                })?
+              }
+              "--help" | "-h" => {
+                print_help();
+                std::process::exit(0);
+              }
+              other => return Err(invalid_argument(other)),
+            }
+          }
+          Command::TabWait { tab, timeout_ms }
+        }
+        "remove" => {
+          let tab = arguments.next().ok_or_else(|| {
+            io::Error::new(io::ErrorKind::InvalidInput, "tab remove requires a tab ID")
+          })?;
+          reject_command_arguments(&mut arguments, "tab remove", &mut socket_instance)?;
+          Command::TabRemove { tab }
+        }
         other => return Err(invalid_argument(other)),
+      }
+    }
+    "skill" => {
+      let action = arguments.next().ok_or_else(|| {
+        io::Error::new(io::ErrorKind::InvalidInput, "skill requires setup, status, remove, or show")
+      })?;
+      let mut agents = Vec::new();
+      let (mut project, mut dry_run, mut force, mut json) = (false, false, false, false);
+      while let Some(argument) = arguments.next() {
+        match argument.as_str() {
+          "--agent" => agents.push(arguments.next().ok_or_else(|| {
+            io::Error::new(io::ErrorKind::InvalidInput, "--agent requires a name")
+          })?),
+          "--project" => project = true,
+          "--dry-run" => dry_run = true,
+          "--force" => force = true,
+          "--json" => json = true,
+          "--help" | "-h" => {
+            print_help();
+            std::process::exit(0);
+          }
+          other => return Err(invalid_argument(other)),
+        }
+      }
+      Command::Skill {
+        action,
+        agents,
+        project,
+        dry_run,
+        force,
+        json,
       }
     }
     "kill" => {
@@ -700,6 +1070,28 @@ fn parse_session_name(value: &str) -> Result<String, io::Error> {
   Ok(value.to_owned())
 }
 
+/// Parses a duration like `500ms`, `30s`, `10m`, or `2h` into milliseconds.
+/// A bare number is seconds.
+fn parse_duration_ms(value: &str) -> Result<u64, io::Error> {
+  let (number, multiplier) = if let Some(number) = value.strip_suffix("ms") {
+    (number, 1_u64)
+  } else if let Some(number) = value.strip_suffix('s') {
+    (number, 1_000)
+  } else if let Some(number) = value.strip_suffix('m') {
+    (number, 60_000)
+  } else if let Some(number) = value.strip_suffix('h') {
+    (number, 3_600_000)
+  } else {
+    (value, 1_000)
+  };
+  let number: u64 = number.parse().map_err(|_| {
+    io::Error::new(io::ErrorKind::InvalidInput, format!("invalid duration: {value}"))
+  })?;
+  number.checked_mul(multiplier).ok_or_else(|| {
+    io::Error::new(io::ErrorKind::InvalidInput, format!("duration too large: {value}"))
+  })
+}
+
 fn invalid_argument(argument: &str) -> io::Error {
   io::Error::new(io::ErrorKind::InvalidInput, format!("unknown argument or command: {argument}"))
 }
@@ -711,6 +1103,16 @@ fn print_help() {
   println!("  zmux list [--attach [QUERY] | -a [QUERY]] [--socket NAME]");
   println!("             use --attach=QUERY or -a=QUERY when QUERY starts with '-'");
   println!("  zmux workspace list SESSION [--socket NAME]");
+  println!("  zmux tab list WORKSPACE [--json] [--socket NAME]");
+  println!("  zmux tab create WORKSPACE [--name NAME] [-- COMMAND...] [--json] [--socket NAME]");
+  println!("  zmux tab capture TAB [--trim] [--unwrap] [--json] [--socket NAME]");
+  println!("  zmux tab send TAB TEXT [--submit] [--socket NAME]");
+  println!("  zmux tab send-key TAB KEY... [--socket NAME]");
+  println!("  zmux tab wait TAB [--for DURATION] [--socket NAME]  (exits with the process status)");
+  println!("  zmux tab remove TAB [--socket NAME]");
+  println!(
+    "  zmux skill setup|status|remove|show [--agent NAME] [--project] [--dry-run] [--force]"
+  );
   println!("  zmux kill SESSION [--socket NAME]");
   println!("  zmux server stop [--socket NAME]");
   println!("  zmux server status [--socket NAME]");
@@ -810,11 +1212,16 @@ Commands:
   Tab
     cmd.tab.list{ workspace = "12" }
     cmd.tab.create{ workspace = "12", name = "build", callback = fn }
+    cmd.tab.create{ workspace = "12", command = { "make", "test" }, callback = fn }
     cmd.tab.update{ id = "22", name = "build", index = 2 }
     cmd.tab.remove{ id = "22" }
     cmd.tab.focus{ id = "22" } or cmd.tab.focus{ index = 2, workspace = "12" }
     cmd.tab.last{ workspace = "12" }
     cmd.tab.send{ id = "22", text = "cargo test\n" }
+    cmd.tab.send{ id = "22", text = "cargo test", submit = true }
+    cmd.tab.send_key{ id = "22", keys = { "enter" } }
+    cmd.tab.capture{ id = "22", trim = true, unwrap = false }
+    cmd.tab.wait{ id = "22", workspace = "12", timeout_ms = 30000 }
 
   Server
     cmd.server.stop()
@@ -869,6 +1276,7 @@ fn run_admin_command(
   command: Command,
 ) -> Result<(), Box<dyn std::error::Error>> {
   let is_status = matches!(&command, Command::ServerStatus);
+  let sessions_json = matches!(&command, Command::List { json: true, .. });
   let request = match command {
     Command::List { .. } => AdminRequest::ListSessions,
     Command::Kill(name) => AdminRequest::KillSession(name),
@@ -879,6 +1287,14 @@ fn run_admin_command(
     | Command::WorkspaceList(_)
     | Command::WorkspaceLast(_)
     | Command::TabLast(_)
+    | Command::TabList { .. }
+    | Command::TabCreate { .. }
+    | Command::TabCapture { .. }
+    | Command::TabSend { .. }
+    | Command::TabSendKey { .. }
+    | Command::TabWait { .. }
+    | Command::TabRemove { .. }
+    | Command::Skill { .. }
     | Command::Run { .. }
     | Command::Keybinds { .. }
     | Command::Config(_) => unreachable!(),
@@ -901,7 +1317,9 @@ fn run_admin_command(
   };
   match result? {
     AdminResponse::Sessions(sessions) => {
-      if sessions.is_empty() {
+      if sessions_json {
+        println!("{}", serde_json::to_string_pretty(&sessions).expect("serialize Sessions"));
+      } else if sessions.is_empty() {
         println!("no sessions");
       } else {
         println!("SESSION  CLIENTS  WORKSPACES  TABS");
@@ -1965,14 +2383,15 @@ mod tests {
       .expect("list attach without a query");
     assert!(matches!(bare.command, Command::List {
       attach: true,
-      query: None
+      query: None,
+      json: false
     }));
 
     for spelling in [["list", "--attach", "work"].as_slice(), ["list", "-a", "work"].as_slice()] {
       let options = parse_args(spelling.iter().map(|argument| (*argument).to_owned()))
         .expect("list attach with a separated query");
       assert!(
-        matches!(&options.command, Command::List { attach: true, query: Some(query) } if query == "work")
+        matches!(&options.command, Command::List { attach: true, query: Some(query), json: false } if query == "work")
       );
     }
 
@@ -1983,7 +2402,7 @@ mod tests {
     )
     .expect("escaped leading-dash query");
     assert!(
-      matches!(&escaped.command, Command::List { attach: true, query: Some(query) } if query == "-dash")
+      matches!(&escaped.command, Command::List { attach: true, query: Some(query), json: false } if query == "-dash")
     );
     assert_eq!(escaped.socket_instance, "named");
   }
@@ -1993,7 +2412,7 @@ mod tests {
     let stripped = parse_args(["list", "-a", "wo\nrk"].map(str::to_owned).into_iter())
       .expect("list attach with a control character");
     assert!(
-      matches!(&stripped.command, Command::List { attach: true, query: Some(query) } if query == "work")
+      matches!(&stripped.command, Command::List { attach: true, query: Some(query), json: false } if query == "work")
     );
 
     let last = parse_args(
@@ -2003,21 +2422,23 @@ mod tests {
     )
     .expect("last list attach query wins");
     assert!(
-      matches!(&last.command, Command::List { attach: true, query: Some(query) } if query == "second")
+      matches!(&last.command, Command::List { attach: true, query: Some(query), json: false } if query == "second")
     );
 
     let cleared = parse_args(["list", "-a", "first", "-a"].map(str::to_owned).into_iter())
       .expect("later bare attach clears the query");
     assert!(matches!(cleared.command, Command::List {
       attach: true,
-      query: None
+      query: None,
+      json: false
     }));
 
     let empty = parse_args(["list", "--attach=\n"].map(str::to_owned).into_iter())
       .expect("empty stripped query");
     assert!(matches!(empty.command, Command::List {
       attach: true,
-      query: None
+      query: None,
+      json: false
     }));
   }
 
@@ -2040,7 +2461,8 @@ mod tests {
     .expect("socket option after bare attach");
     assert!(matches!(&socket.command, Command::List {
       attach: true,
-      query: None
+      query: None,
+      json: false
     }));
     assert_eq!(socket.socket_instance, "named");
 
@@ -2051,7 +2473,7 @@ mod tests {
     )
     .expect("extra value after attach");
     assert!(
-      matches!(&extra.command, Command::List { attach: true, query: Some(query) } if query == "work")
+      matches!(&extra.command, Command::List { attach: true, query: Some(query), json: false } if query == "work")
     );
   }
 

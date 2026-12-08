@@ -52,6 +52,8 @@ use zmux::{
     HeadlessSession,
     HeadlessTab,
     HeadlessWorkspace,
+    ProgramStatus,
+    ProgramStatusState,
     ServerMessage,
     SessionSnapshot,
     SessionSummary,
@@ -78,6 +80,10 @@ use crate::{
 };
 
 const PROCESS_POLL_INTERVAL: Duration = Duration::from_millis(100);
+/// Maximum exited command Tabs retained per Workspace (FIFO eviction).
+/// Shell Tabs still close immediately on exit; only command Tabs are
+/// retained so their output and exit code can be inspected afterwards.
+pub(crate) const MAX_EXITED_TABS_PER_WORKSPACE: usize = 10;
 
 struct ServerTab {
   id: TabId,
@@ -86,6 +92,9 @@ struct ServerTab {
   process: Option<String>,
   directory: Option<PathBuf>,
   exit_code: Option<u32>,
+  /// Command Tabs are retained after exit; shell Tabs close immediately.
+  retained_on_exit: bool,
+  program_status: Option<ProgramStatus>,
 }
 
 #[derive(Clone)]
@@ -162,10 +171,22 @@ pub fn run(endpoint: Endpoint) -> Result<(), Box<dyn std::error::Error>> {
     accept_connections(listener, events.clone(), stop_accepting.clone(), trace.clone())?;
 
   let mut server = ServerState::new(pty_events, trace.clone());
+  // Poll process exits on a timer, not only when idle: a client polling
+  // Tab state continuously must not starve exit detection.
+  let mut last_poll = Instant::now();
   loop {
     match receiver.recv_timeout(PROCESS_POLL_INTERVAL) {
-      Ok(event) => server.handle_event(event)?,
-      Err(mpsc::RecvTimeoutError::Timeout) => server.poll_processes()?,
+      Ok(event) => {
+        server.handle_event(event)?;
+        if last_poll.elapsed() >= PROCESS_POLL_INTERVAL {
+          server.poll_processes()?;
+          last_poll = Instant::now();
+        }
+      }
+      Err(mpsc::RecvTimeoutError::Timeout) => {
+        server.poll_processes()?;
+        last_poll = Instant::now();
+      }
       Err(mpsc::RecvTimeoutError::Disconnected) => break,
     }
     if server.should_stop {
@@ -631,13 +652,14 @@ impl ServerState {
     let tab_id = TabId::new(self.allocate_tab_id()?);
     let pty_size = sanitize_viewport(size);
     let forwarding = osc52_forwarding(environment);
+    let tab_env = tab_environment(environment, session_id, workspace_id.get(), tab_id.get());
     let mut pane = Pane::shell(
       pty_size.rows,
       pty_size.columns,
       tab_id.get(),
       working_directory,
       shell,
-      environment,
+      &tab_env,
       self.pty_events.clone(),
       self.trace.clone(),
     )?;
@@ -656,6 +678,8 @@ impl ServerState {
       process,
       directory,
       exit_code: None,
+      retained_on_exit: false,
+      program_status: None,
     });
     self.sessions.push(ServerSession {
       id: session_id,
@@ -701,6 +725,7 @@ impl ServerState {
       ClientRequest::MoveTab { .. } => "move-tab",
       ClientRequest::RenameSession { .. } => "rename-session",
       ClientRequest::SendTab { .. } => "send-tab",
+      ClientRequest::SendTabKey { .. } => "send-tab-key",
       ClientRequest::LastTab => "last-tab",
       ClientRequest::LastWorkspace => "last-workspace",
       ClientRequest::SwitchLastSession { .. } => "switch-last-session",
@@ -747,7 +772,11 @@ impl ServerState {
           .map_err(|error| error.to_string())
           .and_then(|()| self.broadcast_state(&session_name))
       }
-      ClientRequest::NewTab { workspace_id, name } => {
+      ClientRequest::NewTab {
+        workspace_id,
+        name,
+        command,
+      } => {
         let (target, workspace) = match workspace_id {
           Some(id) => {
             let (target, workspace) = self
@@ -758,7 +787,7 @@ impl ServerState {
           None => (session_name.clone(), None),
         };
         self
-          .create_tab(&target, workspace, name)
+          .create_tab(&target, workspace, name, command)
           .map(|tab_id| created = Some(tab_id.get().to_string()))
       }
       ClientRequest::CloseTab { id } => match id {
@@ -833,6 +862,10 @@ impl ServerState {
         None => self.close_active_workspace(&session_name),
       },
       ClientRequest::SendTab { id, text } => self.send_tab_request(client_id, id, &text),
+      ClientRequest::SendTabKey { id, keys } => {
+        let text = crate::pane::encode_key_presses(&keys)?;
+        self.send_tab_request(client_id, id, &text)
+      }
       ClientRequest::LastTab => self.last_tab_request(client_id, &session_name),
       ClientRequest::LastWorkspace => self.last_workspace_request(client_id, &session_name),
       ClientRequest::SwitchLastSession { session_id } => {
@@ -921,8 +954,14 @@ impl ServerState {
     number: &str,
     workspace_id: Option<WorkspaceId>,
     name: Option<String>,
+    command: Option<Vec<String>>,
   ) -> Result<TabId, String> {
-    let (working_directory, pty_size, shell) = {
+    if let Some(argv) = &command {
+      if argv.is_empty() || argv[0].is_empty() {
+        return Err("command requires a program name".to_owned());
+      }
+    }
+    let (session_id, target_workspace_id, working_directory, pty_size, shell) = {
       let session = self
         .session(number)
         .ok_or_else(|| "Session no longer exists".to_owned())?;
@@ -935,19 +974,39 @@ impl ServerState {
         None => session.model.active_workspace(),
       }
       .ok_or_else(|| "Session has no target Workspace".to_owned())?;
-      (workspace.working_directory().to_path_buf(), session.last_pty_size, session.shell.clone())
+      (
+        session.id,
+        workspace.id(),
+        workspace.working_directory().to_path_buf(),
+        session.last_pty_size,
+        session.shell.clone(),
+      )
     };
     let id = TabId::new(self.allocate_tab_id().map_err(|error| error.to_string())?);
-    let mut pane = Pane::shell(
-      pty_size.rows,
-      pty_size.columns,
-      id.get(),
-      &working_directory,
-      &shell.executable,
-      &shell.environment,
-      self.pty_events.clone(),
-      self.trace.clone(),
-    )
+    let environment =
+      tab_environment(&shell.environment, session_id, target_workspace_id.get(), id.get());
+    let mut pane = match &command {
+      Some(argv) => Pane::command(
+        pty_size.rows,
+        pty_size.columns,
+        id.get(),
+        &working_directory,
+        argv,
+        &environment,
+        self.pty_events.clone(),
+        self.trace.clone(),
+      ),
+      None => Pane::shell(
+        pty_size.rows,
+        pty_size.columns,
+        id.get(),
+        &working_directory,
+        &shell.executable,
+        &environment,
+        self.pty_events.clone(),
+        self.trace.clone(),
+      ),
+    }
     .map_err(|error| error.to_string())?;
     pane.set_osc52_advertised(osc52_forwarding(&shell.environment));
     let session = self
@@ -972,6 +1031,7 @@ impl ServerState {
     }
     let process = pane.foreground_process_name();
     let directory = pane.foreground_directory();
+    let retained_on_exit = command.is_some();
     session.tabs.insert(id, ServerTab {
       id,
       name,
@@ -979,9 +1039,53 @@ impl ServerState {
       process,
       directory,
       exit_code: None,
+      retained_on_exit,
+      program_status: None,
     });
+    self.evict_excess_exited_tabs(number);
     self.broadcast_state(number)?;
     Ok(id)
+  }
+
+  /// Evicts the oldest exited command Tabs in each Workspace beyond
+  /// [`MAX_EXITED_TABS_PER_WORKSPACE`], oldest first (FIFO by exit order).
+  /// Running Tabs are never evicted.
+  fn evict_excess_exited_tabs(&mut self, number: &str) {
+    let evicted: Vec<TabId> = {
+      let Some(session) = self.session(number) else {
+        return;
+      };
+      let mut evicted = Vec::new();
+      for workspace in session.model.workspaces() {
+        let mut exited: Vec<TabId> = workspace
+          .tabs()
+          .iter()
+          .filter(|tab_id| {
+            session
+              .tabs
+              .get(*tab_id)
+              .is_some_and(|tab| tab.exit_code.is_some())
+          })
+          .copied()
+          .collect();
+        // Tab ids increase with creation, so this is FIFO by creation.
+        exited.sort_by_key(|tab_id| tab_id.get());
+        let excess = exited.len().saturating_sub(MAX_EXITED_TABS_PER_WORKSPACE);
+        evicted.extend(exited.into_iter().take(excess));
+      }
+      evicted
+    };
+    for tab_id in evicted {
+      let outcome = self.session_mut(number).map(|session| {
+        let outcome = session.model.close_tab(tab_id);
+        session.tabs.remove(&tab_id);
+        outcome
+      });
+      if outcome == Some(SessionTabCloseOutcome::SessionClosed) {
+        let _ = self.close_session(number);
+        break;
+      }
+    }
   }
 
   fn close_active_tab(&mut self, number: &str) -> Result<(), String> {
@@ -1072,7 +1176,7 @@ impl ServerState {
     if !working_directory.is_dir() {
       return Err(format!("working directory does not exist: {}", working_directory.display()));
     }
-    let (size, shell, name) = {
+    let (session_id, size, shell, name) = {
       let session = self
         .session(number)
         .ok_or_else(|| "Session no longer exists".to_owned())?;
@@ -1085,26 +1189,27 @@ impl ServerState {
       {
         return Err(format!("Workspace {name} already exists"));
       }
-      (session.last_pty_size, session.shell.clone(), name)
+      (session.id, session.last_pty_size, session.shell.clone(), name)
     };
     let tab_id = TabId::new(self.allocate_tab_id().map_err(|error| error.to_string())?);
+    let workspace_id = WorkspaceId::new(
+      self
+        .allocate_workspace_id()
+        .map_err(|error| error.to_string())?,
+    );
+    let tab_env = tab_environment(&shell.environment, session_id, workspace_id.get(), tab_id.get());
     let mut pane = Pane::shell(
       size.rows,
       size.columns,
       tab_id.get(),
       &working_directory,
       &shell.executable,
-      &shell.environment,
+      &tab_env,
       self.pty_events.clone(),
       self.trace.clone(),
     )
     .map_err(|error| error.to_string())?;
     pane.set_osc52_advertised(osc52_forwarding(&shell.environment));
-    let workspace_id = WorkspaceId::new(
-      self
-        .allocate_workspace_id()
-        .map_err(|error| error.to_string())?,
-    );
     let mut workspace = Workspace::new(workspace_id, working_directory, Some(name));
     workspace.add_tab(tab_id);
     let session = self
@@ -1123,6 +1228,8 @@ impl ServerState {
       process,
       directory,
       exit_code: None,
+      retained_on_exit: false,
+      program_status: None,
     });
     self.broadcast_state(number)?;
     Ok(workspace_id)
@@ -1539,6 +1646,9 @@ impl ServerState {
           return None;
         }
       };
+      if let Some(report) = &events.program_status {
+        tab.program_status = wire_program_status(report);
+      }
       Some((session.model.name().get().to_owned(), events))
     }) else {
       return;
@@ -1559,11 +1669,15 @@ impl ServerState {
         }
       }
     }
+    if events.program_status.is_some() {
+      let _ = self.broadcast_state(&number);
+    }
   }
 
   fn poll_processes(&mut self) -> Result<(), Box<dyn std::error::Error>> {
     let mut changed_sessions = HashSet::new();
     let mut closed_tabs = Vec::new();
+    let mut retained_sessions = HashSet::new();
     for session in &mut self.sessions {
       let number = session.model.name().get().to_owned();
       for tab in session.tabs.values_mut() {
@@ -1574,9 +1688,15 @@ impl ServerState {
           tab.directory = directory;
           changed_sessions.insert(number.clone());
         }
-        if let Some(exit_code) = tab.pane.poll_exit()? {
-          tab.exit_code = Some(exit_code);
-          closed_tabs.push((number.clone(), tab.id, exit_code));
+        if tab.exit_code.is_none() {
+          if let Some(exit_code) = tab.pane.poll_exit()? {
+            tab.exit_code = Some(exit_code);
+            if tab.retained_on_exit {
+              retained_sessions.insert(number.clone());
+            } else {
+              closed_tabs.push((number.clone(), tab.id, exit_code));
+            }
+          }
         }
       }
     }
@@ -1588,6 +1708,13 @@ impl ServerState {
       if self.session(&number).is_some() {
         self.close_tab(&number, tab_id).map_err(io::Error::other)?;
       }
+    }
+    for number in retained_sessions {
+      self
+        .trace
+        .operation("server.pty", &format!("command tab exited and was retained session={number}"));
+      self.evict_excess_exited_tabs(&number);
+      changed_sessions.insert(number);
     }
     for number in changed_sessions {
       if self.session(&number).is_some() {
@@ -1763,6 +1890,7 @@ impl ServerSession {
             process: tab.process.clone(),
             directory: tab.directory.clone(),
             exit_code: tab.exit_code,
+            program_status: tab.program_status.clone(),
           })
           .collect(),
         active_tab_id: workspace.active_tab().map_or(0, TabId::get),
@@ -1803,6 +1931,87 @@ fn osc52_forwarding(environment: &[(std::ffi::OsString, std::ffi::OsString)]) ->
   environment
     .iter()
     .any(|(key, value)| key == zmux::protocol::OSC52_FORWARDING_ENV && value == "1")
+}
+
+/// Builds the environment for one Tab's PTY: the session's base
+/// environment plus the Tab's identity (`ZMUX_SESSION`, `ZMUX_WORKSPACE`,
+/// `ZMUX_TAB`) and the server's bin directory on `PATH`, so programs
+/// running in the Tab can tell where they are and run `zmux` commands.
+fn tab_environment(
+  base: &[(std::ffi::OsString, std::ffi::OsString)],
+  session_id: u64,
+  workspace_id: u64,
+  tab_id: u64,
+) -> Vec<(std::ffi::OsString, std::ffi::OsString)> {
+  use zmux::protocol::{
+    BIN_DIR_ENV,
+    SESSION_ENV,
+    TAB_ENV,
+    WORKSPACE_ENV,
+  };
+  let mut environment: Vec<(std::ffi::OsString, std::ffi::OsString)> = base
+    .iter()
+    .filter(|(key, _)| {
+      *key != SESSION_ENV
+        && *key != WORKSPACE_ENV
+        && *key != TAB_ENV
+        && *key != BIN_DIR_ENV
+        && *key != "TERM_PROGRAM"
+    })
+    .cloned()
+    .collect();
+  let push =
+    |environment: &mut Vec<(std::ffi::OsString, std::ffi::OsString)>, key: &str, value: String| {
+      environment.push((std::ffi::OsString::from(key), std::ffi::OsString::from(value)));
+    };
+  push(&mut environment, SESSION_ENV, session_id.to_string());
+  push(&mut environment, WORKSPACE_ENV, workspace_id.to_string());
+  push(&mut environment, TAB_ENV, tab_id.to_string());
+  push(&mut environment, "TERM_PROGRAM", "zmux".to_owned());
+  if let Ok(executable) = std::env::current_exe() {
+    if let Some(bin_dir) = executable.parent() {
+      let bin_dir = std::ffi::OsString::from(bin_dir);
+      push(&mut environment, BIN_DIR_ENV, bin_dir.to_string_lossy().into_owned());
+      let separator = if cfg!(windows) { ";" } else { ":" };
+      // Prepend to the base PATH, falling back to the Server's own PATH
+      // when the base environment does not carry one (e.g. headless).
+      let base_path = environment
+        .iter()
+        .find(|(key, _)| key == "PATH")
+        .map(|(_, value)| value.to_string_lossy().into_owned())
+        .or_else(|| std::env::var_os("PATH").map(|value| value.to_string_lossy().into_owned()));
+      environment.retain(|(key, _)| key != "PATH");
+      let path = match base_path {
+        Some(base_path) if !base_path.is_empty() => {
+          format!("{}{}{}", bin_dir.to_string_lossy(), separator, base_path)
+        }
+        _ => bin_dir.to_string_lossy().into_owned(),
+      };
+      push(&mut environment, "PATH", path);
+    }
+  }
+  environment
+}
+
+/// Maps an emulator program-status report onto the wire type. `clear`
+/// removes the record; unknown states are dropped by the parser already.
+fn wire_program_status(
+  report: &crate::terminal_emulator::ProgramStatusReport,
+) -> Option<ProgramStatus> {
+  let state = match report.state.as_str() {
+    "idle" => ProgramStatusState::Idle,
+    "working" => ProgramStatusState::Working,
+    "done" => ProgramStatusState::Done,
+    "blocked" => ProgramStatusState::Blocked,
+    "error" => ProgramStatusState::Error,
+    _ => return None,
+  };
+  Some(ProgramStatus {
+    state,
+    app: report.app.clone(),
+    kind: report.kind.clone(),
+    message: report.message.clone(),
+  })
 }
 
 fn sanitize_viewport(viewport: Viewport) -> Viewport {
@@ -1886,7 +2095,11 @@ mod tests {
     },
   };
 
-  use super::run;
+  use super::{
+    MAX_EXITED_TABS_PER_WORKSPACE,
+    run,
+    tab_environment,
+  };
 
   /// Shell for tests: the production resolution, so Windows gets
   /// pwsh/powershell/cmd and Unix gets `$SHELL`/`/bin/sh`.
@@ -1939,10 +2152,11 @@ mod tests {
       }),
     )
     .expect("send hello");
-    assert!(matches!(
-      read_frame::<_, ServerMessage>(&mut client).expect("read acceptance"),
-      ServerMessage::HelloAccepted { .. }
-    ));
+    let acceptance = read_frame::<_, ServerMessage>(&mut client).expect("read acceptance");
+    assert!(
+      matches!(acceptance, ServerMessage::HelloAccepted { .. }),
+      "expected HelloAccepted, got {acceptance:?}"
+    );
     let ServerMessage::InitialState { session, terminals } =
       read_frame::<_, ServerMessage>(&mut client).expect("read initial state")
     else {
@@ -2147,12 +2361,12 @@ mod tests {
       id: 1,
       request: ClientRequest::SendTab {
         id: tab_id,
-        text: "a".repeat(256),
+        text: "a".repeat(crate::pane::MAX_PENDING_TEXT_CHARS + 1),
       },
     })
     .expect("send overlong text");
     let overlong = read_request_reply(&mut client, 1);
-    assert!(matches!(overlong, Err(ref error) if error.contains("exceeds 255 characters")));
+    assert!(matches!(overlong, Err(ref error) if error.contains("exceeds 65536 characters")));
 
     write_frame(&mut client, &ClientMessage::Request {
       id: 2,
@@ -2224,6 +2438,7 @@ mod tests {
       request: ClientRequest::NewTab {
         workspace_id: None,
         name: None,
+        command: None,
       },
     })
     .expect("create second Tab");
@@ -2277,6 +2492,7 @@ mod tests {
       request: ClientRequest::NewTab {
         workspace_id: None,
         name: None,
+        command: None,
       },
     })
     .expect("create second Tab");
@@ -2363,6 +2579,7 @@ mod tests {
       request: ClientRequest::NewTab {
         workspace_id: None,
         name: None,
+        command: None,
       },
     })
     .expect("create second Tab");
@@ -2694,6 +2911,7 @@ mod tests {
       request: ClientRequest::NewTab {
         workspace_id: None,
         name: None,
+        command: None,
       },
     })
     .expect("create Tab after directory edit");
@@ -3001,6 +3219,7 @@ mod tests {
       request: ClientRequest::NewTab {
         workspace_id: None,
         name: None,
+        command: None,
       },
     })
     .expect("create second Tab");
@@ -3090,10 +3309,11 @@ mod tests {
       }),
     )
     .expect("send Client hello");
-    assert!(matches!(
-      read_frame::<_, ServerMessage>(&mut client).expect("read acceptance"),
-      ServerMessage::HelloAccepted { session_name, .. } if session_name == expected
-    ));
+    let acceptance = read_frame::<_, ServerMessage>(&mut client).expect("read acceptance");
+    assert!(
+      matches!(&acceptance, ServerMessage::HelloAccepted { session_name, .. } if session_name == &expected),
+      "expected HelloAccepted for {expected}, got {acceptance:?}"
+    );
 
     write_frame(&mut client, &ClientMessage::Request {
       id: 1,
@@ -3280,6 +3500,7 @@ mod tests {
       request(&mut client, 5, HeadlessRequest::TabCreate {
         workspace_id: Some(project_workspace.clone()),
         name: Some("extra".to_owned()),
+        command: None,
       })
     else {
       panic!("tab create should return the new Tab id");
@@ -3435,6 +3656,7 @@ mod tests {
     let Ok(HeadlessResult::Created(second)) = request(&mut client, 6, HeadlessRequest::TabCreate {
       workspace_id: Some(project.clone()),
       name: Some("second".to_owned()),
+      command: None,
     }) else {
       panic!("tab create should return the new Tab id");
     };
@@ -3469,6 +3691,154 @@ mod tests {
     );
 
     assert_eq!(request(&mut client, 12, HeadlessRequest::StopServer), Ok(HeadlessResult::Accepted));
+    drop(client);
+    server
+      .join()
+      .expect("Server terminates after headless stop");
+  }
+
+  #[test]
+  fn tab_environment_identifies_the_tab() {
+    let base = vec![(std::ffi::OsString::from("PATH"), std::ffi::OsString::from("/usr/bin:/bin"))];
+    let environment = tab_environment(&base, 7, 8, 9);
+    let get = |key: &str| {
+      environment
+        .iter()
+        .find(|(name, _)| name == key)
+        .map(|(_, value)| value.to_string_lossy().into_owned())
+    };
+    assert_eq!(get("ZMUX_SESSION").as_deref(), Some("7"));
+    assert_eq!(get("ZMUX_WORKSPACE").as_deref(), Some("8"));
+    assert_eq!(get("ZMUX_TAB").as_deref(), Some("9"));
+    assert_eq!(get("TERM_PROGRAM").as_deref(), Some("zmux"));
+    let bin_dir = std::env::current_exe()
+      .expect("current exe")
+      .parent()
+      .expect("bin dir")
+      .to_string_lossy()
+      .into_owned();
+    assert_eq!(get("PATH").as_deref(), Some(format!("{bin_dir}:/usr/bin:/bin").as_str()));
+    assert!(get("ZMUX_BIN_DIR").is_some());
+  }
+
+  // Command Tabs need a Unix shell; Windows CI covers the rest of the suite.
+  #[cfg(unix)]
+  #[test]
+  fn command_tabs_are_retained_after_exit_and_evicted_fifo() {
+    use std::time::Instant;
+    let _spawn_guard = crate::shell::test_spawn_lock();
+    let endpoint = Endpoint::try_new(Some(&format!("command-tab-test-{}", std::process::id())))
+      .expect("test endpoint");
+    let server_endpoint = endpoint.clone();
+    let server = thread::spawn(move || run(server_endpoint).expect("server loop"));
+    let mut client = connect_for_hello(&endpoint);
+    write_frame(
+      &mut client,
+      &ClientMessage::HeadlessHello(HeadlessHello {
+        protocol_version: zmux::protocol::PROTOCOL_VERSION,
+        working_directory: std::env::current_dir().expect("current directory"),
+        shell: test_shell(),
+        environment: test_environment(),
+      }),
+    )
+    .expect("send headless hello");
+    let request =
+      |client: &mut interprocess::local_socket::prelude::LocalSocketStream, id, request| {
+        write_frame(client, &ClientMessage::HeadlessRequest { id, request })
+          .expect("send headless request");
+        match read_frame::<_, ServerMessage>(client).expect("read headless reply") {
+          ServerMessage::HeadlessReply {
+            id: reply_id,
+            result,
+          } if reply_id == id => result.expect("headless request"),
+          other => panic!("unexpected server response: {other:?}"),
+        }
+      };
+    let HeadlessResult::Created(session_id) =
+      request(&mut client, 1, HeadlessRequest::SessionCreate {
+        name: Some("commands".to_owned()),
+        workspace_name: Some("main".to_owned()),
+      })
+    else {
+      panic!("session create should return the Session id");
+    };
+    let HeadlessResult::Workspaces(workspaces) =
+      request(&mut client, 2, HeadlessRequest::WorkspaceList {
+        session_id: Some(session_id),
+      })
+    else {
+      panic!("workspace list should return workspace data");
+    };
+    let workspace_id = workspaces[0].id.clone();
+    let mut created_ids = Vec::new();
+    for index in 0..(MAX_EXITED_TABS_PER_WORKSPACE + 1) {
+      let HeadlessResult::Created(tab_id) =
+        request(&mut client, 10 + index as u64, HeadlessRequest::TabCreate {
+          workspace_id: Some(workspace_id.clone()),
+          name: Some(format!("cmd{index}")),
+          command: Some(vec!["sh".to_owned(), "-c".to_owned(), "exit 0".to_owned()]),
+        })
+      else {
+        panic!("command tab create should return the Tab id");
+      };
+      created_ids.push(tab_id);
+    }
+    // Poll until FIFO eviction has run: more Tabs were created than the
+    // retained cap, all retained Tabs have exited, and the oldest is gone.
+    let deadline = Instant::now() + Duration::from_secs(15);
+    let tabs = loop {
+      let HeadlessResult::Tabs(tabs) = request(&mut client, 100, HeadlessRequest::TabList {
+        workspace_id: Some(workspace_id.clone()),
+      }) else {
+        panic!("tab list should return tab data");
+      };
+      let exited = tabs.iter().filter(|tab| tab.exit_code.is_some()).count();
+      // The Workspace also holds the Session's initial shell Tab, which
+      // never exits, so total Tabs are one more than the retained cap.
+      if exited == MAX_EXITED_TABS_PER_WORKSPACE && tabs.iter().all(|tab| tab.id != created_ids[0])
+      {
+        break tabs;
+      }
+      assert!(Instant::now() < deadline, "timed out waiting for eviction: {tabs:?}");
+      thread::sleep(Duration::from_millis(50));
+    };
+    assert!(
+      tabs
+        .iter()
+        .filter(|tab| tab.exit_code.is_some())
+        .all(|tab| tab.exit_code == Some(0)),
+      "retained Tabs should all have exit code 0: {tabs:?}"
+    );
+    assert!(
+      tabs.iter().all(|tab| tab.id != created_ids[0]),
+      "oldest exited Tab should be evicted: {tabs:?}"
+    );
+    assert!(
+      tabs
+        .iter()
+        .any(|tab| tab.id == *created_ids.last().expect("created Tabs")),
+      "newest Tab should be retained: {tabs:?}"
+    );
+    // Capture still works on a retained, exited Tab.
+    let retained = tabs
+      .iter()
+      .find(|tab| tab.exit_code.is_some())
+      .expect("an exited Tab")
+      .id
+      .clone();
+    assert!(matches!(
+      request(
+        &mut client,
+        200,
+        HeadlessRequest::TabCapture {
+          id: Some(retained.clone()),
+          trim: true,
+          unwrap: false,
+        },
+      ),
+      HeadlessResult::Captured(ref capture) if capture.exit_code == Some(0)
+    ));
+    assert_eq!(request(&mut client, 300, HeadlessRequest::StopServer), HeadlessResult::Accepted);
     drop(client);
     server
       .join()
@@ -3553,9 +3923,11 @@ impl ServerState {
       HeadlessRequest::WorkspaceFocus { id } => self.headless_workspace_focus(id),
       HeadlessRequest::WorkspaceLast { session_id } => self.headless_workspace_last(session_id),
       HeadlessRequest::WorkspaceRemove { id } => self.headless_workspace_remove(id),
-      HeadlessRequest::TabCreate { workspace_id, name } => {
-        self.headless_create_tab(workspace_id, name)
-      }
+      HeadlessRequest::TabCreate {
+        workspace_id,
+        name,
+        command,
+      } => self.headless_create_tab(workspace_id, name, command),
       HeadlessRequest::TabList { workspace_id } => self.headless_tab_list(workspace_id),
       HeadlessRequest::TabRename { id, name } => self.headless_tab_rename(id, name),
       HeadlessRequest::TabFocus {
@@ -3566,7 +3938,12 @@ impl ServerState {
       HeadlessRequest::TabLast { workspace_id } => self.headless_tab_last(workspace_id),
       HeadlessRequest::TabRemove { id } => self.headless_tab_remove(id),
       HeadlessRequest::TabMove { id, index } => self.headless_tab_move(id, index),
-      HeadlessRequest::TabSend { id, text } => self.headless_tab_send(id, text),
+      HeadlessRequest::TabSend { id, text, submit } => self.headless_tab_send(id, text, submit),
+      HeadlessRequest::TabInspect { id } => self.headless_tab_inspect(id),
+      HeadlessRequest::TabSendKey { id, keys } => self.headless_tab_send_key(id, keys),
+      HeadlessRequest::TabCapture { id, trim, unwrap } => {
+        self.headless_tab_capture(id, trim, unwrap)
+      }
     })();
     sender.send(ServerMessage::HeadlessReply {
       id: request_id,
@@ -3838,6 +4215,7 @@ impl ServerState {
     &mut self,
     workspace_id: Option<String>,
     name: Option<String>,
+    command: Option<Vec<String>>,
   ) -> Result<HeadlessResult, String> {
     let workspace_id = Self::parse_runtime_target(workspace_id, "Workspace")?;
     let (session_id, id) = self
@@ -3848,7 +4226,8 @@ impl ServerState {
       .ok_or("Session does not exist")?
       .model
       .select_workspace(id);
-    let tab_id = self.create_tab(&session_id, None, name.filter(|name| !name.is_empty()))?;
+    let tab_id =
+      self.create_tab(&session_id, None, name.filter(|name| !name.is_empty()), command)?;
     Ok(HeadlessResult::Created(tab_id.get().to_string()))
   }
 
@@ -3879,6 +4258,7 @@ impl ServerState {
           directory: tab.directory.clone(),
           exit_code: tab.exit_code,
           active: workspace.active_tab() == Some(tab.id),
+          program_status: tab.program_status.clone(),
         })
         .collect(),
     ))
@@ -4018,13 +4398,81 @@ impl ServerState {
     &mut self,
     id: Option<String>,
     text: String,
+    submit: bool,
   ) -> Result<HeadlessResult, String> {
     let id = Self::parse_runtime_target(id, "Tab")?;
+    let text = if submit {
+      // Paste and Enter as one queued unit: drop one trailing newline,
+      // then append Enter, so a piped line is submitted exactly once.
+      let mut text = text.strip_suffix('\n').unwrap_or(&text).to_owned();
+      text.push('\n');
+      text
+    } else {
+      text
+    };
     Ok(
       self
         .send_text_to_tab(id, &text)?
         .map_or(HeadlessResult::Accepted, HeadlessResult::Warning),
     )
+  }
+
+  fn headless_tab_inspect(&self, id: Option<String>) -> Result<HeadlessResult, String> {
+    let id = Self::parse_runtime_target(id, "Tab")?;
+    let (session_id, workspace_id, tab_id) = self.tab_location(id).ok_or("Tab does not exist")?;
+    let session = self.session(&session_id).ok_or("Session does not exist")?;
+    let tab = session.tabs.get(&tab_id).ok_or("Tab does not exist")?;
+    let active = session
+      .model
+      .workspaces()
+      .iter()
+      .find(|workspace| workspace.id() == workspace_id)
+      .and_then(|workspace| workspace.active_tab())
+      == Some(tab_id);
+    Ok(HeadlessResult::Tab(HeadlessTab {
+      id: tab.id.get().to_string(),
+      name: tab.name.clone().unwrap_or_default(),
+      process: tab.process.clone(),
+      directory: tab.directory.clone(),
+      exit_code: tab.exit_code,
+      active,
+      program_status: tab.program_status.clone(),
+    }))
+  }
+
+  fn headless_tab_send_key(
+    &mut self,
+    id: Option<String>,
+    keys: Vec<String>,
+  ) -> Result<HeadlessResult, String> {
+    let id = Self::parse_runtime_target(id, "Tab")?;
+    let text = crate::pane::encode_key_presses(&keys)?;
+    Ok(
+      self
+        .send_text_to_tab(id, &text)?
+        .map_or(HeadlessResult::Accepted, HeadlessResult::Warning),
+    )
+  }
+
+  fn headless_tab_capture(
+    &self,
+    id: Option<String>,
+    trim: bool,
+    unwrap: bool,
+  ) -> Result<HeadlessResult, String> {
+    let id = Self::parse_runtime_target(id, "Tab")?;
+    let (session_id, _, tab_id) = self.tab_location(id).ok_or("Tab does not exist")?;
+    let tab = self
+      .session(&session_id)
+      .and_then(|session| session.tabs.get(&tab_id))
+      .ok_or("Tab does not exist")?;
+    let (rows, columns) = tab.pane.size();
+    Ok(HeadlessResult::Captured(zmux::protocol::TerminalCapture {
+      text: tab.pane.capture_text(trim, unwrap),
+      rows,
+      columns,
+      exit_code: tab.exit_code,
+    }))
   }
 
   pub(super) fn headless_tab_remove(

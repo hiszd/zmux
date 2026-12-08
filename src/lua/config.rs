@@ -142,6 +142,7 @@ pub struct TabSnapshot {
   pub selected: bool,
   pub previous: bool,
   pub exit_code: Option<u32>,
+  pub program_status: Option<zmux::protocol::ProgramStatus>,
 }
 
 #[derive(Clone, Debug, Default)]
@@ -175,6 +176,7 @@ pub struct AppEvent {
   pub rows: Option<u16>,
   pub columns: Option<u16>,
   pub active: Option<bool>,
+  pub program_status: Option<zmux::protocol::ProgramStatus>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -212,6 +214,7 @@ pub enum RuntimeCommand {
   NewTab {
     workspace_id: Option<u64>,
     name: Option<String>,
+    command: Option<Vec<String>>,
     callback: Option<u64>,
   },
   LastTab,
@@ -236,6 +239,10 @@ pub enum RuntimeCommand {
   SendTab {
     id: u64,
     text: String,
+  },
+  SendTabKey {
+    id: u64,
+    keys: Vec<String>,
   },
   ReloadConfig,
   PreAttachServer {
@@ -666,6 +673,10 @@ impl LuaConfig {
       value.set("selected", tab.selected)?;
       value.set("previous", tab.previous)?;
       value.set("exit_code", tab.exit_code)?;
+      value.set("program_status", match &tab.program_status {
+        Some(status) => Value::Table(program_status_to_lua(&self.lua, status)?),
+        None => Value::Nil,
+      })?;
       value.set("running", tab.exit_code.is_none())?;
       tabs.set(tab.index, value.clone())?;
       tab_values.push(value);
@@ -706,6 +717,10 @@ impl LuaConfig {
           tab_value.set("selected", tab.id == workspace.active_tab_id)?;
           tab_value.set("previous", Some(tab.id) == workspace.previous_tab_id)?;
           tab_value.set("exit_code", tab.exit_code)?;
+          tab_value.set("program_status", match &tab.program_status {
+            Some(status) => Value::Table(program_status_to_lua(&self.lua, status)?),
+            None => Value::Nil,
+          })?;
           tab_value.set("running", tab.exit_code.is_none())?;
           workspace_tabs.set(tab.index, tab_value.clone())?;
           tab_values.push(tab_value);
@@ -1240,6 +1255,10 @@ impl LuaConfig {
     value.set("rows", event.rows)?;
     value.set("columns", event.columns)?;
     value.set("active", event.active)?;
+    value.set("program_status", match &event.program_status {
+      Some(status) => Value::Table(program_status_to_lua(&self.lua, status)?),
+      None => Value::Nil,
+    })?;
     Ok(value)
   }
 }
@@ -2266,6 +2285,7 @@ fn load_config_with_source_path(
         commands.borrow_mut().push_back(RuntimeCommand::NewTab {
           workspace_id: option_id(&options, "workspace")?,
           name: option_string(&options, "name")?,
+          command: option_string_array(&options, "command")?,
           callback: created_callbacks.register_optional(option_callback(&options)?),
         });
         Ok(())
@@ -2301,6 +2321,10 @@ fn load_config_with_source_path(
           value.set("process", tab.process.as_deref())?;
           value.set("directory", tab.directory.as_deref())?;
           value.set("exit_code", tab.exit_code)?;
+          value.set("program_status", match &tab.program_status {
+            Some(status) => Value::Table(program_status_to_lua(lua, status)?),
+            None => Value::Nil,
+          })?;
           value.set("selected", workspace.active_tab_id == tab.id)?;
           values.set(index + 1, value)?;
         }
@@ -2376,6 +2400,26 @@ fn load_config_with_source_path(
         commands
           .borrow_mut()
           .push_back(RuntimeCommand::SendTab { id, text });
+        Ok(())
+      })?,
+    )?;
+  }
+  {
+    let commands = Rc::clone(&commands);
+    let in_event_callback = Rc::clone(&in_event_callback);
+    let snapshot = Rc::clone(&snapshot);
+    tab.set(
+      "send_key",
+      lua.create_function(move |lua, values: Variadic<Value>| {
+        ensure_command_context(&in_event_callback)?;
+        let options = command_options(&lua, values.first())?;
+        let id = resolve_command_id(&options, &snapshot, "tab")?
+          .ok_or_else(|| mlua::Error::external("no active Tab to send keys to"))?;
+        let keys = option_string_array(&options, "keys")?
+          .ok_or_else(|| mlua::Error::external("cmd.tab.send_key requires 'keys'"))?;
+        commands
+          .borrow_mut()
+          .push_back(RuntimeCommand::SendTabKey { id, keys });
         Ok(())
       })?,
     )?;
@@ -2768,6 +2812,7 @@ fn register_pre_attach_api(
           HeadlessRequest::TabCreate {
             workspace_id: Some(workspace_id),
             name: option_string(&options, "name")?,
+            command: option_string_array(&options, "command")?,
           },
           created_callbacks.register_optional(option_callback(&options)?),
         )
@@ -3941,6 +3986,7 @@ fn canonical_event_name(name: &str) -> Option<&'static str> {
     "TabSelected" => "TabSelected",
     "LeaderModeChanged" => "LeaderModeChanged",
     "TerminalInfoChanged" => "TerminalInfoChanged",
+    "TabProgramStatusChanged" => "TabProgramStatusChanged",
     "TabRenamed" => "TabRenamed",
     "TabIndexChanged" => "TabIndexChanged",
     "SessionRenamed" => "SessionRenamed",
@@ -3971,6 +4017,7 @@ fn event_scope_mask(name: &str) -> u8 {
     | "TabRenamed"
     | "TabIndexChanged"
     | "TerminalInfoChanged"
+    | "TabProgramStatusChanged"
     | "ProcessExited" => SESSION_SCOPE | WORKSPACE_SCOPE | TAB_SCOPE,
     "SessionRenamed" => SESSION_SCOPE,
     _ => 0,
@@ -4212,6 +4259,20 @@ fn option_string(options: &Table, key: &str) -> LuaResult<Option<String>> {
   options.get::<Option<String>>(key)
 }
 
+fn option_string_array(options: &Table, key: &str) -> LuaResult<Option<Vec<String>>> {
+  let Some(value) = options.get::<Option<Value>>(key)? else {
+    return Ok(None);
+  };
+  let Value::Table(table) = value else {
+    return Err(mlua::Error::external(format!("'{key}' must be an array of strings")));
+  };
+  let mut items = Vec::new();
+  for item in table.sequence_values::<String>() {
+    items.push(item?);
+  }
+  Ok(Some(items))
+}
+
 pub(crate) fn session_summary_to_lua(lua: &Lua, item: &HeadlessSession) -> LuaResult<Table> {
   let value = lua.create_table()?;
   value.set("id", item.id.as_str())?;
@@ -4239,7 +4300,27 @@ pub(crate) fn tab_summary_to_lua(lua: &Lua, item: &HeadlessTab) -> LuaResult<Tab
   value.set("process", item.process.as_deref())?;
   value.set("directory", item.directory.as_deref().map(|path| path.to_string_lossy()))?;
   value.set("exit_code", item.exit_code)?;
+  value.set("program_status", match &item.program_status {
+    Some(status) => Value::Table(program_status_to_lua(lua, status)?),
+    None => Value::Nil,
+  })?;
   value.set("selected", item.active)?;
+  Ok(value)
+}
+
+fn program_status_to_lua(lua: &Lua, status: &zmux::protocol::ProgramStatus) -> LuaResult<Table> {
+  use zmux::protocol::ProgramStatusState;
+  let value = lua.create_table()?;
+  value.set("state", match status.state {
+    ProgramStatusState::Idle => "idle",
+    ProgramStatusState::Working => "working",
+    ProgramStatusState::Done => "done",
+    ProgramStatusState::Blocked => "blocked",
+    ProgramStatusState::Error => "error",
+  })?;
+  value.set("app", status.app.as_deref())?;
+  value.set("kind", status.kind.as_deref())?;
+  value.set("message", status.message.as_deref())?;
   Ok(value)
 }
 
@@ -5177,6 +5258,7 @@ mod tests {
           selected: false,
           previous: false,
           exit_code: None,
+          program_status: None,
         },
         TabSnapshot {
           id: 20,
@@ -5187,6 +5269,7 @@ mod tests {
           selected: true,
           previous: false,
           exit_code: None,
+          program_status: None,
         },
       ],
       active_tab: Some(1),
@@ -5243,6 +5326,7 @@ mod tests {
         workspace_id: None,
         name: None,
         callback: None,
+        command: None,
       }]
     );
     let launch = config.lua.launch_state().expect("launch state");
@@ -5374,6 +5458,7 @@ mod tests {
         request: HeadlessRequest::TabCreate {
           workspace_id: Some("7".to_owned()),
           name: Some("shell".to_owned()),
+          command: None,
         },
         callback: None,
       },
@@ -5452,6 +5537,7 @@ mod tests {
               process: None,
               directory: None,
               exit_code: None,
+              program_status: None,
             })
             .collect(),
           active_tab_id: tab_ids[0],
@@ -5679,6 +5765,7 @@ mod tests {
       selected: true,
       previous: false,
       exit_code: None,
+      program_status: None,
     }];
     config.lua.sync_state(&snapshot).expect("sync snapshot");
     let callback = config.lua.event_handlers("ClientLoaded").remove(0);
@@ -5884,6 +5971,7 @@ mod tests {
       selected: true,
       previous: false,
       exit_code: None,
+      program_status: None,
     }];
     snapshot.active_tab = Some(0);
     config.lua.sync_state(&snapshot).expect("sync snapshot");
@@ -5916,6 +6004,7 @@ mod tests {
         process: Some(process.to_owned()),
         directory: None,
         exit_code: None,
+        program_status: None,
       }
     };
     state.session = Some(SessionSnapshot {
@@ -7001,6 +7090,7 @@ mod tests {
         selected: id == 1,
         previous: id == 2,
         exit_code: None,
+        program_status: None,
       })
       .collect();
     config.lua.sync_state(&snapshot).expect("sync snapshot");
@@ -7054,6 +7144,7 @@ mod tests {
             process: Some("shell-two".to_owned()),
             directory: None,
             exit_code: None,
+            program_status: None,
           }],
           active_tab_id: 20,
           previous_tab_id: None,
@@ -7070,6 +7161,7 @@ mod tests {
             process: Some("shell-one".to_owned()),
             directory: None,
             exit_code: None,
+            program_status: None,
           }],
           active_tab_id: 30,
           previous_tab_id: None,
@@ -7108,6 +7200,7 @@ mod tests {
         process: Some("shell".to_owned()),
         directory: None,
         exit_code: None,
+        program_status: None,
       }],
       active_tab_id: tab_id,
       previous_tab_id: None,
@@ -7666,6 +7759,7 @@ mod tests {
           process: Some("shell".to_owned()),
           directory: None,
           exit_code: None,
+          program_status: None,
         }],
         active_tab_id: 10,
         previous_tab_id: None,

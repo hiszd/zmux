@@ -10,6 +10,7 @@ Task-oriented documents for users:
 - [Lua configuration](guides/configuration.md) — config location, versioning, events, keys, reload, and logging.
 - [UI Elements](guides/ui-elements.md) — Bars, Layouts, styles, focus, keys, and dialogs.
 - [Headless scripting](guides/headless-scripting.md) — `zmux run`, command grammar, and output channels.
+- [Agents](guides/agents.md) — the agent skill, driving Tabs from the CLI/Lua, and program status.
 
 ## Reference
 

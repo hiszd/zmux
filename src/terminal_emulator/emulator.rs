@@ -136,6 +136,21 @@ pub struct EmulatorEvents {
   pub title: Option<String>,
   pub clipboard_stores: Vec<String>,
   pub clipboard_loads: Vec<(ClipboardLoadRequest, ClipboardFormatter)>,
+  /// Latest OSC 7501 program-status report (root record), if one arrived.
+  pub program_status: Option<ProgramStatusReport>,
+}
+
+/// One OSC 7501 program-status report for the terminal's root record.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct ProgramStatusReport {
+  /// `idle`, `working`, `done`, `blocked`, `error`, or `clear`.
+  pub state: String,
+  /// `app` key, when reported.
+  pub app: Option<String>,
+  /// `kind` key, when reported with `blocked`.
+  pub kind: Option<String>,
+  /// Decoded `msg` key, when reported.
+  pub message: Option<String>,
 }
 
 /// terminfo `Ms` capability value advertising OSC 52 clipboard forwarding:
@@ -145,6 +160,13 @@ const MS_CAPABILITY: &str = "\x1b]52;%p1%s;%p2%s\x07";
 const XTGETTCAP_START: &[u8] = b"\x1bP+q";
 /// XTVERSION query (`CSI > q`).
 const XTVERSION_QUERY: &[u8] = b"\x1b[>q";
+/// OSC 7501 (Program Status) report introducer.
+const PROGRAM_STATUS_START: &[u8] = b"\x1b]7501;";
+/// Feature-detection reply for OSC 7501 queries.
+const PROGRAM_STATUS_REPLY: &[u8] =
+  b"\x1b]7501;?:states=idle,working,done,blocked,error:kinds=permission,question,auth\x1b\\";
+/// Maximum OSC 7501 sequence size (whole sequence, per the protocol).
+const PROGRAM_STATUS_MAX: usize = 4096;
 
 pub struct TerminalEmulator {
   term: Term<EventProxy>,
@@ -156,6 +178,10 @@ pub struct TerminalEmulator {
   osc52_advertised: bool,
   /// Trailing bytes of a capability query split across `process` calls.
   query_buffer: Vec<u8>,
+  /// Trailing bytes of an OSC 7501 sequence split across `process` calls.
+  status_buffer: Vec<u8>,
+  /// Latest OSC 7501 report awaiting delivery in the next `EmulatorEvents`.
+  program_status: Option<ProgramStatusReport>,
 }
 
 impl TerminalEmulator {
@@ -177,6 +203,8 @@ impl TerminalEmulator {
       title: None,
       osc52_advertised: false,
       query_buffer: Vec::new(),
+      status_buffer: Vec::new(),
+      program_status: None,
     }
   }
 
@@ -186,6 +214,7 @@ impl TerminalEmulator {
     writer: &mut dyn Write,
   ) -> std::io::Result<EmulatorEvents> {
     self.handle_capability_queries(bytes, writer)?;
+    self.handle_program_status(bytes, writer);
     self.parser.advance(&mut self.term, bytes);
     let mut events = EmulatorEvents::default();
     for event in self.events.events.borrow_mut().drain(..) {
@@ -238,6 +267,9 @@ impl TerminalEmulator {
         | Event::ChildExit(_) => {}
       }
     }
+    if let Some(report) = self.program_status.take() {
+      events.program_status = Some(report);
+    }
     Ok(events)
   }
 
@@ -282,6 +314,65 @@ impl TerminalEmulator {
     buffer.drain(..buffer.len() - keep);
     self.query_buffer = buffer;
     Ok(())
+  }
+
+  /// Scans output for OSC 7501 (Program Status) sequences, which the
+  /// terminal parser does not surface as events. Only root-record reports
+  /// are kept; reports addressing a named record (`id` key) are ignored.
+  /// Feature-detection queries (`?`) are answered; malformed reports and
+  /// reports over the size limit are discarded whole, per the protocol.
+  fn handle_program_status(&mut self, bytes: &[u8], writer: &mut dyn Write) {
+    self.status_buffer.extend_from_slice(bytes);
+    let mut buffer = std::mem::take(&mut self.status_buffer);
+    loop {
+      let Some(start) = find_subslice(&buffer, PROGRAM_STATUS_START) else {
+        break;
+      };
+      let body_start = start + PROGRAM_STATUS_START.len();
+      // The body ends at ST (ESC \) or BEL; either may be split across calls.
+      let mut end = None;
+      let mut scan = body_start;
+      while scan < buffer.len() {
+        if buffer[scan] == 0x07 {
+          end = Some((scan, scan + 1));
+          break;
+        }
+        if buffer[scan] == 0x1b && scan + 1 < buffer.len() && buffer[scan + 1] == b'\\' {
+          end = Some((scan, scan + 2));
+          break;
+        }
+        scan += 1;
+      }
+      let Some((body_end, next)) = end else {
+        if buffer.len() - start > PROGRAM_STATUS_MAX {
+          buffer.drain(..start + PROGRAM_STATUS_MAX);
+          continue;
+        }
+        // Incomplete sequence; retain it for the next chunk.
+        buffer.drain(..start);
+        self.status_buffer = buffer;
+        return;
+      };
+      let body = buffer[body_start..body_end].to_vec();
+      buffer.drain(..next);
+      if body.as_slice() == b"?" {
+        let _ = writer.write_all(PROGRAM_STATUS_REPLY);
+        continue;
+      }
+      if body.len() + PROGRAM_STATUS_START.len() + 2 > PROGRAM_STATUS_MAX {
+        continue;
+      }
+      if let Some(report) = parse_program_status(&body) {
+        self.program_status = Some(report);
+      }
+    }
+    // Retain only a trailing partial introducer for the next chunk.
+    let keep = (1..PROGRAM_STATUS_START.len())
+      .rev()
+      .find(|&len| buffer.ends_with(&PROGRAM_STATUS_START[..len]))
+      .unwrap_or(0);
+    buffer.drain(..buffer.len() - keep);
+    self.status_buffer = buffer;
   }
 
   /// Builds the XTGETTCAP response (`DCS 1 + r <hex> ST`) for a hex-encoded
@@ -417,6 +508,51 @@ impl TerminalEmulator {
     lines.join("\n")
   }
 
+  /// Returns the terminal's text: scrollback followed by the visible
+  /// screen, one line per row. With `trim`, trailing blank lines are
+  /// removed; with `unwrap`, lines the terminal soft-wrapped are joined.
+  pub fn capture_text(&self, trim: bool, unwrap: bool) -> String {
+    use alacritty_terminal::grid::Dimensions as _;
+    let grid = self.term.grid();
+    let history = grid.history_size() as i32;
+    let screen = grid.screen_lines() as i32;
+    let columns = grid.columns();
+    let mut lines: Vec<String> = Vec::new();
+    let mut wrapped = false;
+    for index in -history..screen {
+      let row = &grid[alacritty_terminal::index::Line(index)];
+      let mut line = String::new();
+      for column in 0..columns {
+        let cell = &row[alacritty_terminal::index::Column(column)];
+        if !cell
+          .flags
+          .contains(alacritty_terminal::term::cell::Flags::WIDE_CHAR_SPACER)
+        {
+          line.push(cell.c);
+        }
+      }
+      let line = line.trim_end().to_owned();
+      let is_wrapped = row[alacritty_terminal::index::Column(columns - 1)]
+        .flags
+        .contains(alacritty_terminal::term::cell::Flags::WRAPLINE);
+      if wrapped && unwrap {
+        lines
+          .last_mut()
+          .expect("wrapped line follows a line")
+          .push_str(&line);
+      } else {
+        lines.push(line);
+      }
+      wrapped = is_wrapped;
+    }
+    if trim {
+      while lines.last().is_some_and(|line| line.is_empty()) {
+        lines.pop();
+      }
+    }
+    lines.join("\n")
+  }
+
   pub fn encode_paste(&self, text: &str) -> Vec<u8> {
     if self
       .term
@@ -432,6 +568,68 @@ impl TerminalEmulator {
       text.as_bytes().to_vec()
     }
   }
+}
+
+/// Parses an OSC 7501 report body (`key=value` pairs separated by `:`).
+///
+/// Returns `None` for reports that must be discarded whole: missing or
+/// unrecognized `state`, undecodable base64 `msg`, control characters in
+/// decoded text, or a named (`id`) record, which this implementation does
+/// not track. Unknown keys are ignored, per the protocol.
+fn parse_program_status(body: &[u8]) -> Option<ProgramStatusReport> {
+  use base64::Engine as _;
+  let mut state: Option<String> = None;
+  let mut app: Option<String> = None;
+  let mut kind: Option<String> = None;
+  let mut message: Option<String> = None;
+  for pair in body.split(|byte| *byte == b':') {
+    let Some(eq) = pair.iter().position(|byte| *byte == b'=') else {
+      continue;
+    };
+    let key = &pair[..eq];
+    let value = &pair[eq + 1..];
+    if key.is_empty() || !key.iter().all(|byte| byte.is_ascii_lowercase()) {
+      continue;
+    }
+    if !value
+      .iter()
+      .all(|byte| byte.is_ascii_alphanumeric() || b"_.,+/=-".contains(byte))
+    {
+      continue;
+    }
+    let value = std::str::from_utf8(value).ok()?.to_owned();
+    match key {
+      b"state" => state = Some(value),
+      b"app" => app = Some(value),
+      b"kind" => kind = Some(value),
+      b"msg" => {
+        let mut padded = value.clone().into_bytes();
+        while padded.len() % 4 != 0 {
+          padded.push(b'=');
+        }
+        let decoded = base64::engine::general_purpose::STANDARD
+          .decode(&padded)
+          .ok()?;
+        let text = String::from_utf8(decoded).ok()?;
+        if text.chars().any(char::is_control) {
+          return None;
+        }
+        message = Some(text);
+      }
+      b"id" => return None,
+      _ => {}
+    }
+  }
+  let state = state?;
+  if !matches!(state.as_str(), "idle" | "working" | "done" | "blocked" | "error" | "clear") {
+    return None;
+  }
+  Some(ProgramStatusReport {
+    state,
+    app,
+    kind,
+    message,
+  })
 }
 
 #[cfg(test)]
@@ -655,5 +853,89 @@ mod tests {
         .title,
       Some("editor".into())
     );
+  }
+
+  #[test]
+  fn capture_text_includes_screen_and_history() {
+    let mut terminal = TerminalEmulator::new(2, 20);
+    // Three lines in a two-row terminal: the first scrolls into history.
+    terminal
+      .process(b"first\r\nsecond\r\nthird", &mut Vec::new())
+      .expect("write three rows");
+    let text = terminal.capture_text(false, false);
+    assert!(text.contains("first"), "capture: {text:?}");
+    assert!(text.contains("third"), "capture: {text:?}");
+    let trimmed = terminal.capture_text(true, false);
+    assert!(!trimmed.ends_with('\n'));
+  }
+
+  #[test]
+  fn capture_text_unwraps_soft_wrapped_lines() {
+    let mut terminal = TerminalEmulator::new(4, 5);
+    terminal
+      .process(b"abcdefghij", &mut Vec::new())
+      .expect("write wrapped text");
+    let wrapped = terminal.capture_text(false, false);
+    assert!(wrapped.contains("abcde\nfghij"), "wrapped: {wrapped:?}");
+    let unwrapped = terminal.capture_text(false, true);
+    assert!(unwrapped.contains("abcdefghij"), "unwrapped: {unwrapped:?}");
+  }
+
+  #[test]
+  fn program_status_reports_are_parsed() {
+    let mut terminal = TerminalEmulator::new(4, 20);
+    let mut sink = Vec::new();
+    // state=blocked:kind=permission:app=terraform:msg=QXBwbHkgMyB0byBhZGQ=
+    let events = terminal
+      .process(
+        b"\x1b]7501;state=blocked:kind=permission:app=terraform:msg=QXBwbHkgMyB0byBhZGQ=\x1b\\",
+        &mut sink,
+      )
+      .expect("process report");
+    let report = events.program_status.expect("report");
+    assert_eq!(report.state, "blocked");
+    assert_eq!(report.kind.as_deref(), Some("permission"));
+    assert_eq!(report.app.as_deref(), Some("terraform"));
+    assert_eq!(report.message.as_deref(), Some("Apply 3 to add"));
+  }
+
+  #[test]
+  fn program_status_queries_are_answered_and_malformed_reports_ignored() {
+    let mut terminal = TerminalEmulator::new(4, 20);
+    let mut response = Vec::new();
+    terminal
+      .process(b"\x1b]7501;?\x07", &mut response)
+      .expect("process query");
+    assert!(response.starts_with(b"\x1b]7501;?"));
+    // Unknown state and named records are ignored.
+    for sequence in [
+      &b"\x1b]7501;state=sleeping\x07"[..],
+      b"\x1b]7501;state=working:id=build\x07",
+      b"\x1b]7501;app=nobody\x07",
+    ] {
+      let events = terminal
+        .process(sequence, &mut Vec::new())
+        .expect("process malformed report");
+      assert!(events.program_status.is_none());
+    }
+    // Clear is delivered so the Server can drop the record.
+    let events = terminal
+      .process(b"\x1b]7501;state=clear\x07", &mut Vec::new())
+      .expect("process clear");
+    assert_eq!(events.program_status.expect("clear").state, "clear");
+  }
+
+  #[test]
+  fn program_status_reports_split_across_chunks_are_parsed() {
+    let mut terminal = TerminalEmulator::new(4, 20);
+    let mut sink = Vec::new();
+    let first = terminal
+      .process(b"\x1b]7501;state=work", &mut sink)
+      .expect("first chunk");
+    assert!(first.program_status.is_none());
+    let second = terminal
+      .process(b"ing:app=make\x07", &mut sink)
+      .expect("second chunk");
+    assert_eq!(second.program_status.expect("report").state, "working");
   }
 }

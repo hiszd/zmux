@@ -12,6 +12,7 @@ Sessions survive Client detachment, and Lua owns bars, dialogs, key bindings, th
 - Versioned Lua configuration API, overridable Lua defaults, and typed LuaLS definitions.
 - Retained, client-local UI Elements: Bars, Drawers, Modals, Popovers, Bottom Panels, Toasts, Layouts, and Text nodes.
 - Headless Lua scripting against the Server without starting a TUI.
+- Agent driving: command Tabs with wait/capture/send, program status (OSC 7501), and an installable agent skill (`zmux skill setup`). See [Agents](docs/guides/agents.md).
 
 ## Requirements
 

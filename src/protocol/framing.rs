@@ -11,13 +11,45 @@ use serde::{
 };
 
 /// Wire protocol version required by connected Clients.
-pub const PROTOCOL_VERSION: u16 = 17;
+pub const PROTOCOL_VERSION: u16 = 18;
 /// Maximum payload size accepted for one framed IPC message.
 pub const MAX_FRAME_BYTES: usize = 64 * 1024 * 1024;
 /// Environment variable the Client sets (to `"1"`) in the PTY environment
 /// when it forwards clipboard writes to the outer terminal as OSC 52. The
 /// Server reads it to advertise OSC 52 support to terminal applications.
 pub const OSC52_FORWARDING_ENV: &str = "ZMUX_OSC52";
+/// Environment variable set in every Tab's PTY identifying its Session.
+pub const SESSION_ENV: &str = "ZMUX_SESSION";
+/// Environment variable set in every Tab's PTY identifying its Workspace.
+pub const WORKSPACE_ENV: &str = "ZMUX_WORKSPACE";
+/// Environment variable set in every Tab's PTY identifying its Tab.
+pub const TAB_ENV: &str = "ZMUX_TAB";
+/// Environment variable set in every Tab's PTY to the directory holding the
+/// server's `zmux` executable, so `zmux` commands work inside Tabs.
+pub const BIN_DIR_ENV: &str = "ZMUX_BIN_DIR";
+
+/// Program state reported by a program through OSC 7501 (Program Status).
+#[derive(Clone, Copy, Debug, Deserialize, PartialEq, Eq, Serialize)]
+pub enum ProgramStatusState {
+  Idle,
+  Working,
+  Done,
+  Blocked,
+  Error,
+}
+
+/// Program status reported through OSC 7501 for one Tab.
+#[derive(Clone, Debug, Deserialize, PartialEq, Eq, Serialize)]
+pub struct ProgramStatus {
+  /// Reported state.
+  pub state: ProgramStatusState,
+  /// Stable program identifier (`app` key), when reported.
+  pub app: Option<String>,
+  /// What the program is waiting for (`kind` key), when reported with `Blocked`.
+  pub kind: Option<String>,
+  /// Human-readable one-line message (`msg` key, base64-decoded), when reported.
+  pub message: Option<String>,
+}
 
 /// Terminal dimensions, expressed in character cells.
 #[derive(Clone, Copy, Debug, Default, Deserialize, PartialEq, Eq, Serialize)]
@@ -83,6 +115,8 @@ pub struct TabSnapshot {
   pub directory: Option<std::path::PathBuf>,
   /// Process exit code, or `None` while the process is running.
   pub exit_code: Option<u32>,
+  /// Program status reported through OSC 7501, when the program reports one.
+  pub program_status: Option<ProgramStatus>,
 }
 
 /// Server-authoritative state for one Session.
@@ -181,6 +215,9 @@ pub enum HeadlessRequest {
   TabCreate {
     workspace_id: Option<String>,
     name: Option<String>,
+    /// Command to run in the new Tab instead of a shell. `None` spawns a shell.
+    /// Command Tabs are retained after exit (bounded FIFO, see Server).
+    command: Option<Vec<String>>,
   },
   TabList {
     workspace_id: Option<String>,
@@ -202,9 +239,26 @@ pub enum HeadlessRequest {
     index: i64,
   },
   /// Queues raw text for the Tab's PTY; `\n` is delivered as Enter.
+  /// When `submit` is set, the text and Enter are queued as one unit.
   TabSend {
     id: Option<String>,
     text: String,
+    submit: bool,
+  },
+  /// Queues named key presses for the Tab's PTY.
+  TabSendKey {
+    id: Option<String>,
+    keys: Vec<String>,
+  },
+  /// Reads one Tab's details by id.
+  TabInspect {
+    id: Option<String>,
+  },
+  /// Reads a Tab's terminal text (screen and scrollback).
+  TabCapture {
+    id: Option<String>,
+    trim: bool,
+    unwrap: bool,
   },
   TabLast {
     workspace_id: Option<String>,
@@ -224,8 +278,25 @@ pub enum HeadlessResult {
   Sessions(Vec<HeadlessSession>),
   Workspaces(Vec<HeadlessWorkspace>),
   Tabs(Vec<HeadlessTab>),
+  /// One Tab's details.
+  Tab(HeadlessTab),
+  /// Terminal text captured from a Tab.
+  Captured(TerminalCapture),
   /// The operation changed nothing and carries a warning for stdout.
   Warning(String),
+}
+
+/// Terminal text captured from a Tab.
+#[derive(Clone, Debug, Deserialize, PartialEq, Eq, Serialize)]
+pub struct TerminalCapture {
+  /// Screen and scrollback text, one line per row.
+  pub text: String,
+  /// Terminal row count when captured.
+  pub rows: u16,
+  /// Terminal column count when captured.
+  pub columns: u16,
+  /// Process exit code, or `None` while the process is running.
+  pub exit_code: Option<u32>,
 }
 
 /// Summary of a Session returned to a headless client.
@@ -267,6 +338,8 @@ pub struct HeadlessTab {
   pub exit_code: Option<u32>,
   /// Whether this Tab is active in its Workspace.
   pub active: bool,
+  /// Program status reported through OSC 7501, when reported.
+  pub program_status: Option<ProgramStatus>,
 }
 
 /// Administrative operation sent to the Server process.
@@ -320,6 +393,8 @@ pub enum ClientRequest {
   NewTab {
     workspace_id: Option<u64>,
     name: Option<String>,
+    /// Command to run instead of a shell; command Tabs are retained after exit.
+    command: Option<Vec<String>>,
   },
   CloseTab {
     id: Option<u64>,
@@ -366,6 +441,11 @@ pub enum ClientRequest {
   SendTab {
     id: u64,
     text: String,
+  },
+  /// Queues named key presses for a Tab's PTY.
+  SendTabKey {
+    id: u64,
+    keys: Vec<String>,
   },
   /// Focus the previously focused Tab in the active Workspace.
   LastTab,

@@ -1024,6 +1024,7 @@ impl ClientSession {
             .active_workspace()
             .is_some_and(|workspace| workspace.previous_tab_id == Some(tab.id)),
           exit_code,
+          program_status: tab.program_status.clone(),
         }
       })
       .collect();
@@ -2175,6 +2176,19 @@ fn diff_session_state(old: &SessionSnapshot, new: &SessionSnapshot) -> Vec<UiEve
             ..UiEvent::default()
           });
         }
+        if previous.program_status != tab.program_status {
+          events.push(UiEvent {
+            name: "TabProgramStatusChanged".to_owned(),
+            session_number: Some(new.number.clone()),
+            session_id: Some(new.id),
+            workspace_id: Some(workspace.id),
+            workspace_index: Some(workspace_index + 1),
+            tab_id: Some(tab.id),
+            index: Some(tab.index),
+            program_status: tab.program_status.clone(),
+            ..UiEvent::default()
+          });
+        }
         if previous.exit_code.is_none() && tab.exit_code.is_some() {
           events.push(UiEvent {
             name: "ProcessExited".to_owned(),
@@ -3187,11 +3201,16 @@ fn execute_runtime_commands(
       RuntimeCommand::NewTab {
         workspace_id,
         name,
+        command,
         callback,
       } => send_tracked_request_with_callback(
         context,
         &mut effects,
-        ClientRequest::NewTab { workspace_id, name },
+        ClientRequest::NewTab {
+          workspace_id,
+          name,
+          command,
+        },
         callback,
       )?,
       RuntimeCommand::LastTab => {
@@ -3214,6 +3233,9 @@ fn execute_runtime_commands(
       }
       RuntimeCommand::SendTab { id, text } => {
         send_tracked_request(context, &mut effects, ClientRequest::SendTab { id, text })?
+      }
+      RuntimeCommand::SendTabKey { id, keys } => {
+        send_tracked_request(context, &mut effects, ClientRequest::SendTabKey { id, keys })?
       }
       RuntimeCommand::RenameSession { id, name } => {
         send_tracked_request(context, &mut effects, ClientRequest::RenameSession { id, name })?
@@ -3467,6 +3489,7 @@ mod tests {
           process: None,
           directory: None,
           exit_code: None,
+          program_status: None,
         }],
         active_tab_id: 3,
         previous_tab_id: None,
@@ -3544,6 +3567,7 @@ mod tests {
           process: process.map(str::to_owned),
           directory: directory.map(std::path::PathBuf::from),
           exit_code: None,
+          program_status: None,
         }],
         active_tab_id: 3,
         previous_tab_id: None,
@@ -3922,6 +3946,7 @@ mod tests {
     assert_eq!(commands, vec![RuntimeCommand::NewTab {
       workspace_id: None,
       name: None,
+      command: None,
       callback: None,
     }]);
   }
@@ -3974,6 +3999,7 @@ mod tests {
       workspace_id: None,
       name: None,
       callback: None,
+      command: None,
     }]);
   }
 
@@ -4013,6 +4039,7 @@ mod tests {
             process: Some("shell-one".to_owned()),
             directory: None,
             exit_code: None,
+            program_status: None,
           },
           TabSnapshot {
             id: 21,
@@ -4021,6 +4048,7 @@ mod tests {
             process: Some("shell-two".to_owned()),
             directory: None,
             exit_code: None,
+            program_status: None,
           },
         ],
         active_tab_id: 20,
@@ -4308,6 +4336,7 @@ mod tests {
             process: Some("first".to_owned()),
             directory: None,
             exit_code: None,
+            program_status: None,
           },
           TabSnapshot {
             id: 2,
@@ -4316,6 +4345,7 @@ mod tests {
             process: Some("second".to_owned()),
             directory: None,
             exit_code: None,
+            program_status: None,
           },
         ],
         active_tab_id: 1,
@@ -4427,6 +4457,7 @@ mod tests {
             process: Some("first".to_owned()),
             directory: None,
             exit_code: None,
+            program_status: None,
           },
           TabSnapshot {
             id: 2,
@@ -4435,6 +4466,7 @@ mod tests {
             process: Some("second".to_owned()),
             directory: None,
             exit_code: None,
+            program_status: None,
           },
         ],
         active_tab_id: 1,
@@ -4630,6 +4662,7 @@ mod tests {
           process: Some("shell".to_owned()),
           directory: None,
           exit_code: None,
+          program_status: None,
         }],
         active_tab_id: 1,
         previous_tab_id: None,
@@ -4756,6 +4789,7 @@ mod tests {
             process: Some("shell".to_owned()),
             directory: None,
             exit_code: None,
+            program_status: None,
           },
           TabSnapshot {
             id: 2,
@@ -4764,6 +4798,7 @@ mod tests {
             process: Some("shell-two".to_owned()),
             directory: None,
             exit_code: None,
+            program_status: None,
           },
         ],
         active_tab_id: 1,
@@ -4842,6 +4877,7 @@ mod tests {
       process: None,
       directory: None,
       exit_code: None,
+      program_status: None,
     };
     let session = |tabs: Vec<zmux::protocol::TabSnapshot>| SessionSnapshot {
       id: 1,
@@ -4888,6 +4924,7 @@ mod tests {
             process: Some("first".to_owned()),
             directory: None,
             exit_code: None,
+            program_status: None,
           },
           TabSnapshot {
             id: 2,
@@ -4896,6 +4933,7 @@ mod tests {
             process: Some("second".to_owned()),
             directory: None,
             exit_code: None,
+            program_status: None,
           },
         ],
         active_tab_id,

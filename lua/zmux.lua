@@ -29,6 +29,13 @@
 ---@field previous boolean Whether this tab is the one focused before the selected tab in its Workspace; false when that tab was removed.
 ---@field running boolean Whether the tab's shell process is still running.
 ---@field exit_code? integer Exit code when the process has exited.
+---@field program_status? ZmuxProgramStatus Program status reported through OSC 7501, when the program reports one.
+
+---@class ZmuxProgramStatus
+---@field state "idle"|"working"|"done"|"blocked"|"error" Reported program state.
+---@field app? string Stable program identifier (OSC 7501 `app`), when reported.
+---@field kind? string What a blocked program waits for (`permission`, `question`, or `auth`), when reported.
+---@field message? string Human-readable one-line message, when reported.
 
 ---@class ZmuxWorkspace
 ---@field id string Stable workspace identifier, as a decimal string.
@@ -83,6 +90,7 @@
 ---| "SessionRenamed"
 ---| "ProcessExited"
 ---| "TerminalResized"
+---| "TabProgramStatusChanged"
 
 ---@class ZmuxEvent
 ---@field name ZmuxEventName Event name.
@@ -100,6 +108,7 @@
 ---@field tab_name? string New Tab name, for TabRenamed.
 ---@field directory? string Foreground process working directory, when applicable.
 ---@field exit_code? integer Process exit code, when available.
+---@field program_status? ZmuxProgramStatus Program status for TabProgramStatusChanged, when available.
 ---@field rows? integer New terminal row count.
 ---@field columns? integer New terminal column count.
 ---@field active? boolean New leader-mode state, when applicable.
@@ -428,6 +437,7 @@
 ---@class ZmuxTabCreateOptions
 ---@field workspace? string Parent Workspace id; defaults to the active Workspace in TUI runtime.
 ---@field name? string Optional custom Tab name; omitted names leave the Tab unnamed.
+---@field command? string[] Command to run in the Tab instead of a shell (first item is the program). Command Tabs are retained after exit for inspection.
 ---@field callback? fun(id: string) Called with the new Tab id after success.
 
 ---@class ZmuxTabFocusOptions
@@ -452,6 +462,7 @@
 ---@field process? string Foreground process name, when known.
 ---@field directory? string Foreground process directory, when known.
 ---@field exit_code? integer Process exit code, omitted while running.
+---@field program_status? ZmuxProgramStatus Program status reported through OSC 7501, when reported.
 ---@field selected boolean Whether this Tab is active in its Workspace.
 
 ---@class ZmuxListOptions
@@ -516,7 +527,28 @@
 
 ---@class ZmuxTabSendOptions
 ---@field id? string Tab id; defaults to the active Tab in TUI runtime and is required headlessly.
----@field text string Raw text written to the Tab's PTY; each `\n` is sent as Enter. Calls that would push unwritten text past 255 characters across all Tabs are rejected.
+---@field text string Raw text written to the Tab's PTY; each `\n` is sent as Enter.
+---@field submit? boolean Paste the text and press Enter as one queued unit (one trailing newline is dropped first).
+
+---@class ZmuxTabSendKeyOptions
+---@field id? string Tab id; defaults to the active Tab in TUI runtime and is required headlessly.
+---@field keys string[] Named key presses (e.g. `enter`, `ctrl+c`, `shift+left`). Printable keys use a US layout.
+
+---@class ZmuxTabCaptureOptions
+---@field id string Tab id (required headlessly).
+---@field trim? boolean Remove trailing blank lines.
+---@field unwrap? boolean Join lines the terminal soft-wrapped.
+
+---@class ZmuxTerminalCapture
+---@field text string Screen and scrollback text, one line per row.
+---@field rows integer Terminal row count when captured.
+---@field columns integer Terminal column count when captured.
+---@field exit_code? integer Process exit code, omitted while running.
+
+---@class ZmuxTabWaitOptions
+---@field id string Tab id (required headlessly).
+---@field workspace string Workspace id (required headlessly; the Tab is found by polling the Workspace's Tabs).
+---@field timeout_ms? integer Give up after this many milliseconds; omit to wait forever. Raises on timeout.
 
 ---@class ZmuxTabUiApi
 ---@field edit fun() Open the default active Tab editor; replace this function to customize it.
@@ -528,6 +560,9 @@
 ---@field update fun(options: ZmuxTabUpdateOptions) Rename and/or move a Tab.
 ---@field remove fun(options?: ZmuxIdOptions) Remove a Tab; defaults to the active Tab in TUI runtime.
 ---@field send fun(options: ZmuxTabSendOptions) Queue raw text for a Tab's PTY without blocking; returns after queueing, not after the program reads it.
+---@field send_key fun(options: ZmuxTabSendKeyOptions) Queue named key presses for a Tab's PTY without blocking.
+---@field capture fun(options: ZmuxTabCaptureOptions): ZmuxTerminalCapture Return a Tab's terminal text. Headless only.
+---@field wait fun(options: ZmuxTabWaitOptions): { exit_code: integer } Block until a Tab's process exits and return its exit code. Headless only.
 ---@field next fun() Request focus of the next Tab.
 ---@field previous fun() Request focus of the previous Tab.
 ---@field last fun() Request focus of the Tab focused before the current one in this Workspace.
