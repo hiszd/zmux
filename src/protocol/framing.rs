@@ -11,7 +11,7 @@ use serde::{
 };
 
 /// Wire protocol version required by connected Clients.
-pub const PROTOCOL_VERSION: u16 = 18;
+pub const PROTOCOL_VERSION: u16 = 19;
 /// Maximum payload size accepted for one framed IPC message.
 pub const MAX_FRAME_BYTES: usize = 64 * 1024 * 1024;
 /// Environment variable the Client sets (to `"1"`) in the PTY environment
@@ -194,6 +194,9 @@ pub enum HeadlessRequest {
     session_id: Option<String>,
     name: Option<String>,
     working_directory: std::path::PathBuf,
+    /// Whether the new Workspace becomes the active one. Defaults to `false`
+    /// for headless and CLI callers so background work never steals focus.
+    focus: bool,
   },
   WorkspaceList {
     session_id: Option<String>,
@@ -218,6 +221,10 @@ pub enum HeadlessRequest {
     /// Command to run in the new Tab instead of a shell. `None` spawns a shell.
     /// Command Tabs are retained after exit (bounded FIFO, see Server).
     command: Option<Vec<String>>,
+    /// Whether the new Tab becomes active (and its Workspace active).
+    /// Defaults to `false` for headless and CLI callers so background work
+    /// never steals focus.
+    focus: bool,
   },
   TabList {
     workspace_id: Option<String>,
@@ -395,6 +402,8 @@ pub enum ClientRequest {
     name: Option<String>,
     /// Command to run instead of a shell; command Tabs are retained after exit.
     command: Option<Vec<String>>,
+    /// Whether the new Tab becomes active in its Workspace.
+    focus: bool,
   },
   CloseTab {
     id: Option<u64>,
@@ -405,6 +414,8 @@ pub enum ClientRequest {
     session_id: Option<u64>,
     working_directory: std::path::PathBuf,
     name: Option<String>,
+    /// Whether the new Workspace becomes the active one.
+    focus: bool,
   },
   EditWorkspace {
     id: Option<u64>,

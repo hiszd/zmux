@@ -207,6 +207,21 @@ impl Session {
   /// Returns [`SessionError::EmptyWorkspace`] if the Workspace has no Tabs, or
   /// [`SessionError::DuplicateWorkspace`] if its identifier is already present.
   pub fn add_workspace(&mut self, workspace: Workspace) -> Result<(), SessionError> {
+    self.add_workspace_with_focus(workspace, true)
+  }
+
+  /// Adds a Workspace, making it active only when `focus` is set (or when
+  /// there is no active Workspace yet, so the Session always has one).
+  ///
+  /// # Errors
+  ///
+  /// Returns [`SessionError::EmptyWorkspace`] if the Workspace has no Tabs, or
+  /// [`SessionError::DuplicateWorkspace`] if its identifier is already present.
+  pub fn add_workspace_with_focus(
+    &mut self,
+    workspace: Workspace,
+    focus: bool,
+  ) -> Result<(), SessionError> {
     if workspace.tabs.is_empty() {
       return Err(SessionError::EmptyWorkspace);
     }
@@ -217,7 +232,9 @@ impl Session {
     {
       return Err(SessionError::DuplicateWorkspace);
     }
-    self.set_active_workspace(workspace.id);
+    if focus || self.active_workspace.is_none() {
+      self.set_active_workspace(workspace.id);
+    }
     self.workspaces.push(workspace);
     Ok(())
   }
@@ -417,7 +434,13 @@ impl Workspace {
   }
 
   /// Adds and selects a Tab at the smallest unused positive index unless its identifier is already present.
-  pub fn add_tab(&mut self, tab_id: TabId) -> bool {
+  pub fn add_tab(&mut self, tab_id: TabId) -> bool { self.add_tab_with_focus(tab_id, true) }
+
+  /// Adds a Tab at the smallest unused positive index unless its identifier
+  /// is already present, selecting it only when `focus` is set (or when
+  /// there is no active Tab yet, so the Workspace always has one). A
+  /// background Tab leaves the active and previous Tabs untouched.
+  pub fn add_tab_with_focus(&mut self, tab_id: TabId, focus: bool) -> bool {
     if self.indices.contains_key(&tab_id) {
       return false;
     }
@@ -428,7 +451,9 @@ impl Workspace {
     self.indices.insert(tab_id, index);
     self.tabs.push(tab_id);
     self.sort_tabs();
-    self.set_active_tab(tab_id);
+    if focus || self.active_tab.is_none() {
+      self.set_active_tab(tab_id);
+    }
     true
   }
 
@@ -677,6 +702,32 @@ mod tests {
 
   // Developer approved: do not remove.
   #[test]
+  fn background_tab_preserves_active_and_previous_tab() {
+    let mut workspace = Workspace::new(WorkspaceId::new(3), PathBuf::from("/work"), None);
+    let first = TabId::new(10);
+    let second = TabId::new(11);
+    let background = TabId::new(12);
+
+    assert!(workspace.add_tab(first));
+    assert!(workspace.add_tab(second));
+    assert!(workspace.add_tab_with_focus(background, false));
+    assert_eq!(workspace.active_tab(), Some(second));
+    assert_eq!(workspace.previous_tab(), Some(first));
+    assert_eq!(workspace.index_of(background), Some(3));
+  }
+
+  // Developer approved: do not remove.
+  #[test]
+  fn background_tab_in_empty_workspace_becomes_active() {
+    let mut workspace = Workspace::new(WorkspaceId::new(3), PathBuf::from("/work"), None);
+    let only = TabId::new(10);
+
+    assert!(workspace.add_tab_with_focus(only, false));
+    assert_eq!(workspace.active_tab(), Some(only));
+  }
+
+  // Developer approved: do not remove.
+  #[test]
   fn closing_active_tab_selects_the_lower_index_on_a_tie() {
     let mut workspace = Workspace::new(WorkspaceId::new(4), PathBuf::from("/work"), None);
     let tabs = [TabId::new(20), TabId::new(21), TabId::new(22)];
@@ -827,6 +878,24 @@ mod tests {
 
     assert!(session.select_workspace(first_workspace_id));
     assert_eq!(session.active_tab(), Some(TabId::new(1)));
+  }
+
+  // Developer approved: do not remove.
+  #[test]
+  fn background_workspace_preserves_active_workspace() {
+    let first_workspace = workspace(1, &[1]);
+    let first_workspace_id = first_workspace.id();
+    let second_workspace = workspace(2, &[2]);
+    let mut session = Session::try_new(SessionName::new("7"), first_workspace)
+      .expect("a workspace with tabs can start a session");
+
+    assert!(
+      session
+        .add_workspace_with_focus(second_workspace, false)
+        .is_ok()
+    );
+    assert_eq!(session.active_workspace_id(), Some(first_workspace_id));
+    assert_eq!(session.previous_workspace_id(), None);
   }
 
   // Developer approved: do not remove.

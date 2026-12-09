@@ -26,6 +26,8 @@ Every domain command takes a single options table. Targets are explicit stable d
 
 Omitted `update` fields stay unchanged; `name = ""` clears a custom name. `cmd.session.focus` accepts `{ id = ... }` or `{ name = ... }`. Commands execute synchronously in FIFO order, and `list` returns a plain table directly.
 
+`cmd.tab.create` and `cmd.workspace.create` are background by default: they never change the active Workspace or Tab, so headless work cannot steal a user's focus. Pass `focus = true` to make the created Tab/Workspace active (the pre-existing behaviour), or focus it afterwards with `cmd.tab.focus`/`cmd.workspace.focus`.
+
 ```lua
 local session_id
 cmd.session.create({

@@ -123,11 +123,13 @@ pub fn create_tab(
   workspace_id: String,
   name: Option<String>,
   command: Option<Vec<String>>,
+  focus: bool,
 ) -> Result<String, Box<dyn std::error::Error>> {
   match send_request(endpoint, HeadlessRequest::TabCreate {
     workspace_id: Some(workspace_id),
     name,
     command,
+    focus,
   })? {
     HeadlessResult::Created(id) => Ok(id),
     other => Err(format!("unexpected server response: {other:?}").into()),
@@ -506,6 +508,7 @@ fn register_commands(
         session_id: Some(required_string(&options, "session")?),
         name: option_string(&options, "name")?,
         working_directory: PathBuf::from(required_string(&options, "working_directory")?),
+        focus: option_bool(&options, "focus")?,
       },
       option_callback(&options)?,
     ))
@@ -600,6 +603,7 @@ fn register_commands(
         workspace_id: Some(required_string(&options, "workspace")?),
         name: option_string(&options, "name")?,
         command: option_string_array(&options, "command")?,
+        focus: option_bool(&options, "focus")?,
       },
       option_callback(&options)?,
     ))

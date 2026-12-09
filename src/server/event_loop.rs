@@ -776,6 +776,7 @@ impl ServerState {
         workspace_id,
         name,
         command,
+        focus,
       } => {
         let (target, workspace) = match workspace_id {
           Some(id) => {
@@ -787,7 +788,7 @@ impl ServerState {
           None => (session_name.clone(), None),
         };
         self
-          .create_tab(&target, workspace, name, command)
+          .create_tab(&target, workspace, name, command, focus)
           .map(|tab_id| created = Some(tab_id.get().to_string()))
       }
       ClientRequest::CloseTab { id } => match id {
@@ -814,6 +815,7 @@ impl ServerState {
         session_id,
         working_directory,
         name,
+        focus,
       } => {
         let target = match session_id {
           Some(id) => self
@@ -822,7 +824,7 @@ impl ServerState {
           None => session_name.clone(),
         };
         self
-          .create_workspace(&target, working_directory, name)
+          .create_workspace(&target, working_directory, name, focus)
           .map(|workspace_id| created = Some(workspace_id.get().to_string()))
       }
       ClientRequest::EditWorkspace {
@@ -955,6 +957,7 @@ impl ServerState {
     workspace_id: Option<WorkspaceId>,
     name: Option<String>,
     command: Option<Vec<String>>,
+    focus: bool,
   ) -> Result<TabId, String> {
     if let Some(argv) = &command {
       if argv.is_empty() || argv[0].is_empty() {
@@ -1023,7 +1026,7 @@ impl ServerState {
         session
           .model
           .workspace_mut(workspace_id)
-          .map(|workspace| workspace.add_tab(id))
+          .map(|workspace| workspace.add_tab_with_focus(id, focus))
       })
       .unwrap_or(false);
     if !added {
@@ -1169,6 +1172,7 @@ impl ServerState {
     number: &str,
     working_directory: PathBuf,
     name: Option<String>,
+    focus: bool,
   ) -> Result<WorkspaceId, String> {
     if let Some(name) = &name {
       Self::validate_name(name)?;
@@ -1217,7 +1221,7 @@ impl ServerState {
       .ok_or_else(|| "Session no longer exists".to_owned())?;
     session
       .model
-      .add_workspace(workspace)
+      .add_workspace_with_focus(workspace, focus)
       .map_err(|error| error.to_string())?;
     let process = pane.foreground_process_name();
     let directory = pane.foreground_directory();
@@ -2439,6 +2443,7 @@ mod tests {
         workspace_id: None,
         name: None,
         command: None,
+        focus: true,
       },
     })
     .expect("create second Tab");
@@ -2493,6 +2498,7 @@ mod tests {
         workspace_id: None,
         name: None,
         command: None,
+        focus: true,
       },
     })
     .expect("create second Tab");
@@ -2580,6 +2586,7 @@ mod tests {
         workspace_id: None,
         name: None,
         command: None,
+        focus: true,
       },
     })
     .expect("create second Tab");
@@ -2753,6 +2760,7 @@ mod tests {
         session_id: None,
         working_directory: std::env::current_dir().expect("current directory"),
         name: Some("shared".to_owned()),
+        focus: true,
       },
     })
     .expect("create Workspace");
@@ -2858,6 +2866,7 @@ mod tests {
         session_id: None,
         working_directory: first_directory.clone(),
         name: None,
+        focus: true,
       },
     })
     .expect("create Workspace");
@@ -2912,6 +2921,7 @@ mod tests {
         workspace_id: None,
         name: None,
         command: None,
+        focus: true,
       },
     })
     .expect("create Tab after directory edit");
@@ -2942,6 +2952,7 @@ mod tests {
         session_id: None,
         working_directory: first_directory.clone(),
         name: None,
+        focus: true,
       },
     })
     .expect("create duplicate Workspace");
@@ -2962,6 +2973,7 @@ mod tests {
         session_id: None,
         working_directory: first_directory,
         name: None,
+        focus: true,
       },
     })
     .expect("create second duplicate Workspace");
@@ -3220,6 +3232,7 @@ mod tests {
         workspace_id: None,
         name: None,
         command: None,
+        focus: true,
       },
     })
     .expect("create second Tab");
@@ -3475,6 +3488,7 @@ mod tests {
         session_id: Some(session_id.clone()),
         name: None,
         working_directory: directory,
+        focus: true,
       }),
       Ok(HeadlessResult::Created(_))
     ));
@@ -3501,6 +3515,7 @@ mod tests {
         workspace_id: Some(project_workspace.clone()),
         name: Some("extra".to_owned()),
         command: None,
+        focus: true,
       })
     else {
       panic!("tab create should return the new Tab id");
@@ -3623,6 +3638,7 @@ mod tests {
         session_id: Some(session_id.clone()),
         name: Some("other".to_owned()),
         working_directory: directory,
+        focus: true,
       }),
       Ok(HeadlessResult::Created(_))
     ));
@@ -3657,6 +3673,7 @@ mod tests {
       workspace_id: Some(project.clone()),
       name: Some("second".to_owned()),
       command: None,
+      focus: true,
     }) else {
       panic!("tab create should return the new Tab id");
     };
@@ -3691,6 +3708,196 @@ mod tests {
     );
 
     assert_eq!(request(&mut client, 12, HeadlessRequest::StopServer), Ok(HeadlessResult::Accepted));
+    drop(client);
+    server
+      .join()
+      .expect("Server terminates after headless stop");
+  }
+
+  #[test]
+  fn headless_background_creates_do_not_steal_focus() {
+    let _spawn_guard = crate::shell::test_spawn_lock();
+    let endpoint =
+      Endpoint::try_new(Some(&format!("headless-background-test-{}", std::process::id())))
+        .expect("test endpoint");
+    let server_endpoint = endpoint.clone();
+    let server = thread::spawn(move || run(server_endpoint).expect("server loop"));
+    let mut client = connect_for_hello(&endpoint);
+    let directory = std::env::current_dir().expect("current directory");
+    write_frame(
+      &mut client,
+      &ClientMessage::HeadlessHello(HeadlessHello {
+        protocol_version: zmux::protocol::PROTOCOL_VERSION,
+        working_directory: directory.clone(),
+        shell: test_shell(),
+        environment: test_environment(),
+      }),
+    )
+    .expect("send headless hello");
+    let request =
+      |client: &mut interprocess::local_socket::prelude::LocalSocketStream, id, request| {
+        write_frame(client, &ClientMessage::HeadlessRequest { id, request })
+          .expect("send headless request");
+        match read_frame::<_, ServerMessage>(client).expect("read headless reply") {
+          ServerMessage::HeadlessReply {
+            id: reply_id,
+            result,
+          } if reply_id == id => result,
+          message => panic!("unexpected headless response: {message:?}"),
+        }
+      };
+    let Ok(HeadlessResult::Created(session_id)) =
+      request(&mut client, 1, HeadlessRequest::SessionCreate {
+        name: Some("background".to_owned()),
+        workspace_name: Some("project".to_owned()),
+      })
+    else {
+      panic!("session create should return the new Session id");
+    };
+    let Ok(HeadlessResult::Workspaces(workspaces)) =
+      request(&mut client, 2, HeadlessRequest::WorkspaceList {
+        session_id: Some(session_id.clone()),
+      })
+    else {
+      panic!("workspace list should return workspace data");
+    };
+    let project = workspaces[0].id.clone();
+    assert!(workspaces[0].active);
+    // Background WorkspaceCreate leaves the active Workspace alone.
+    let Ok(HeadlessResult::Created(other)) =
+      request(&mut client, 3, HeadlessRequest::WorkspaceCreate {
+        session_id: Some(session_id.clone()),
+        name: Some("other".to_owned()),
+        working_directory: directory.clone(),
+        focus: false,
+      })
+    else {
+      panic!("workspace create should return the new Workspace id");
+    };
+    let Ok(HeadlessResult::Workspaces(workspaces)) =
+      request(&mut client, 4, HeadlessRequest::WorkspaceList {
+        session_id: Some(session_id.clone()),
+      })
+    else {
+      panic!("workspace list should return workspace data");
+    };
+    assert!(
+      workspaces
+        .iter()
+        .find(|w| w.id == project)
+        .expect("project")
+        .active
+    );
+    assert!(
+      !workspaces
+        .iter()
+        .find(|w| w.id == other)
+        .expect("other")
+        .active
+    );
+    // Background TabCreate in a non-active Workspace neither switches
+    // Workspace nor activates the Tab within its Workspace.
+    let Ok(HeadlessResult::Created(background)) =
+      request(&mut client, 5, HeadlessRequest::TabCreate {
+        workspace_id: Some(other.clone()),
+        name: Some("background".to_owned()),
+        command: None,
+        focus: false,
+      })
+    else {
+      panic!("tab create should return the new Tab id");
+    };
+    let Ok(HeadlessResult::Tabs(tabs)) = request(&mut client, 6, HeadlessRequest::TabList {
+      workspace_id: Some(other.clone()),
+    }) else {
+      panic!("tab list should return tab data");
+    };
+    assert!(
+      !tabs
+        .iter()
+        .find(|t| t.id == background)
+        .expect("background")
+        .active
+    );
+    let Ok(HeadlessResult::Workspaces(workspaces)) =
+      request(&mut client, 7, HeadlessRequest::WorkspaceList {
+        session_id: Some(session_id.clone()),
+      })
+    else {
+      panic!("workspace list should return workspace data");
+    };
+    assert!(
+      workspaces
+        .iter()
+        .find(|w| w.id == project)
+        .expect("project")
+        .active
+    );
+    // Background TabCreate in the active Workspace leaves its active Tab alone.
+    let Ok(HeadlessResult::Tabs(before)) = request(&mut client, 8, HeadlessRequest::TabList {
+      workspace_id: Some(project.clone()),
+    }) else {
+      panic!("tab list should return tab data");
+    };
+    let active_before = before
+      .iter()
+      .find(|t| t.active)
+      .expect("active tab")
+      .id
+      .clone();
+    let Ok(HeadlessResult::Created(extra)) = request(&mut client, 9, HeadlessRequest::TabCreate {
+      workspace_id: Some(project.clone()),
+      name: Some("extra".to_owned()),
+      command: None,
+      focus: false,
+    }) else {
+      panic!("tab create should return the new Tab id");
+    };
+    let Ok(HeadlessResult::Tabs(tabs)) = request(&mut client, 10, HeadlessRequest::TabList {
+      workspace_id: Some(project.clone()),
+    }) else {
+      panic!("tab list should return tab data");
+    };
+    assert_eq!(tabs.iter().find(|t| t.active).expect("active tab").id, active_before);
+    assert!(!tabs.iter().find(|t| t.id == extra).expect("extra").active);
+    // focus: true restores the old foreground behaviour.
+    let Ok(HeadlessResult::Created(foreground)) =
+      request(&mut client, 11, HeadlessRequest::TabCreate {
+        workspace_id: Some(other.clone()),
+        name: Some("foreground".to_owned()),
+        command: None,
+        focus: true,
+      })
+    else {
+      panic!("tab create should return the new Tab id");
+    };
+    let Ok(HeadlessResult::Tabs(tabs)) = request(&mut client, 12, HeadlessRequest::TabList {
+      workspace_id: Some(other.clone()),
+    }) else {
+      panic!("tab list should return tab data");
+    };
+    assert!(
+      tabs
+        .iter()
+        .find(|t| t.id == foreground)
+        .expect("foreground")
+        .active
+    );
+    let Ok(HeadlessResult::Workspaces(workspaces)) =
+      request(&mut client, 13, HeadlessRequest::WorkspaceList {
+        session_id: Some(session_id),
+      })
+    else {
+      panic!("workspace list should return workspace data");
+    };
+    assert!(
+      workspaces
+        .iter()
+        .find(|w| w.id == other)
+        .expect("other")
+        .active
+    );
+    assert_eq!(request(&mut client, 14, HeadlessRequest::StopServer), Ok(HeadlessResult::Accepted));
     drop(client);
     server
       .join()
@@ -3777,6 +3984,7 @@ mod tests {
           workspace_id: Some(workspace_id.clone()),
           name: Some(format!("cmd{index}")),
           command: Some(vec!["sh".to_owned(), "-c".to_owned(), "exit 0".to_owned()]),
+          focus: false,
         })
       else {
         panic!("command tab create should return the Tab id");
@@ -3913,7 +4121,8 @@ impl ServerState {
         session_id,
         name,
         working_directory,
-      } => self.headless_create_workspace(session_id, name, working_directory),
+        focus,
+      } => self.headless_create_workspace(session_id, name, working_directory, focus),
       HeadlessRequest::WorkspaceList { session_id } => self.headless_workspace_list(session_id),
       HeadlessRequest::WorkspaceRename { id, name } => self.headless_workspace_rename(id, name),
       HeadlessRequest::WorkspaceSetCwd {
@@ -3927,7 +4136,8 @@ impl ServerState {
         workspace_id,
         name,
         command,
-      } => self.headless_create_tab(workspace_id, name, command),
+        focus,
+      } => self.headless_create_tab(workspace_id, name, command, focus),
       HeadlessRequest::TabList { workspace_id } => self.headless_tab_list(workspace_id),
       HeadlessRequest::TabRename { id, name } => self.headless_tab_rename(id, name),
       HeadlessRequest::TabFocus {
@@ -4022,6 +4232,7 @@ impl ServerState {
     session_id: Option<String>,
     name: Option<String>,
     directory: PathBuf,
+    focus: bool,
   ) -> Result<HeadlessResult, String> {
     let session_id = Self::parse_runtime_target(session_id, "Session")?;
     let session = self
@@ -4030,7 +4241,7 @@ impl ServerState {
     if let Some(name) = &name {
       Self::validate_name(name)?;
     }
-    let workspace_id = self.create_workspace(&session, directory, name)?;
+    let workspace_id = self.create_workspace(&session, directory, name, focus)?;
     Ok(HeadlessResult::Created(workspace_id.get().to_string()))
   }
 
@@ -4216,18 +4427,28 @@ impl ServerState {
     workspace_id: Option<String>,
     name: Option<String>,
     command: Option<Vec<String>>,
+    focus: bool,
   ) -> Result<HeadlessResult, String> {
     let workspace_id = Self::parse_runtime_target(workspace_id, "Workspace")?;
     let (session_id, id) = self
       .workspace_location(workspace_id)
       .ok_or("Workspace does not exist")?;
-    self
-      .session_mut(&session_id)
-      .ok_or("Session does not exist")?
-      .model
-      .select_workspace(id);
-    let tab_id =
-      self.create_tab(&session_id, None, name.filter(|name| !name.is_empty()), command)?;
+    if focus {
+      self
+        .session_mut(&session_id)
+        .ok_or("Session does not exist")?
+        .model
+        .select_workspace(id);
+    }
+    // Pass the target Workspace explicitly: background creation must not
+    // rely on selecting it (which would steal focus) to find it.
+    let tab_id = self.create_tab(
+      &session_id,
+      Some(id),
+      name.filter(|name| !name.is_empty()),
+      command,
+      focus,
+    )?;
     Ok(HeadlessResult::Created(tab_id.get().to_string()))
   }
 

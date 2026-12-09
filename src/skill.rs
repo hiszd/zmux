@@ -100,6 +100,10 @@ retained so you can read its output and exit code:
   shell parsing; use `sh -c '...'` for pipes). Without `-- COMMAND` it
   opens a shell. Command Tabs are retained after exit, FIFO, up to 10
   exited Tabs per Workspace; running Tabs are never evicted.
+- Headless and CLI creates are background by default: they never change
+  the active Workspace or Tab. Pass `--focus` (CLI) or `focus = true`
+  (Lua) to make the new Tab/Workspace active, or use `tab focus` /
+  `cmd.tab.focus` afterwards.
 - `zmux tab wait TAB` blocks until the process exits and exits with the
   process's status. `--for 10m` gives up after 10 minutes (exit 1).
 - `zmux tab capture TAB` prints the Tab's screen and scrollback as
@@ -130,7 +134,8 @@ Server's own polling cadence.
   print(capture.text)
 
 cmd.tab.send/cmd.tab.send_key mirror the CLI. cmd.tab.list returns
-exit_code only for exited Tabs.
+exit_code only for exited Tabs. cmd.tab.create/cmd.workspace.create
+do not change focus unless `focus = true` is given.
 
 ## Program status (OSC 7501)
 

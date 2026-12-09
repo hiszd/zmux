@@ -74,6 +74,7 @@ enum Command {
     workspace: String,
     name: Option<String>,
     command: Option<Vec<String>>,
+    focus: bool,
     json: bool,
   },
   TabCapture {
@@ -360,10 +361,11 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
       workspace,
       name,
       command,
+      focus,
       json,
     } => {
       ensure_server(&endpoint)?;
-      let id = headless::create_tab(&endpoint, workspace, name, command)?;
+      let id = headless::create_tab(&endpoint, workspace, name, command, focus)?;
       if json {
         println!("{{\"id\": {:?}}}", id);
       } else {
@@ -810,6 +812,7 @@ fn parse_args(arguments: impl Iterator<Item = String>) -> Result<CliOptions, io:
           })?;
           let mut name = None;
           let mut json = false;
+          let mut focus = false;
           let mut command: Option<Vec<String>> = None;
           while let Some(argument) = arguments.next() {
             match argument.as_str() {
@@ -830,6 +833,7 @@ fn parse_args(arguments: impl Iterator<Item = String>) -> Result<CliOptions, io:
                 })?)
               }
               "--json" => json = true,
+              "--focus" => focus = true,
               "--socket" => {
                 socket_instance = arguments.next().ok_or_else(|| {
                   io::Error::new(io::ErrorKind::InvalidInput, "--socket requires a name")
@@ -846,6 +850,7 @@ fn parse_args(arguments: impl Iterator<Item = String>) -> Result<CliOptions, io:
             workspace,
             name,
             command,
+            focus,
             json,
           }
         }
@@ -1104,7 +1109,9 @@ fn print_help() {
   println!("             use --attach=QUERY or -a=QUERY when QUERY starts with '-'");
   println!("  zmux workspace list SESSION [--socket NAME]");
   println!("  zmux tab list WORKSPACE [--json] [--socket NAME]");
-  println!("  zmux tab create WORKSPACE [--name NAME] [-- COMMAND...] [--json] [--socket NAME]");
+  println!(
+    "  zmux tab create WORKSPACE [--name NAME] [--focus] [-- COMMAND...] [--json] [--socket NAME]"
+  );
   println!("  zmux tab capture TAB [--trim] [--unwrap] [--json] [--socket NAME]");
   println!("  zmux tab send TAB TEXT [--submit] [--socket NAME]");
   println!("  zmux tab send-key TAB KEY... [--socket NAME]");
@@ -1228,6 +1235,8 @@ Commands:
 
 Names cannot contain ":". Omitted optional update fields stay unchanged;
 name = "" clears a custom name. cmd.session.update requires both id and name.
+Tab and Workspace creation is background by default (focus is unchanged);
+pass focus = true to make the created Tab/Workspace active.
 
 Example:
   -- setup.lua

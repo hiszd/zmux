@@ -588,10 +588,12 @@ fn run_pre_attach_server_request(
       session_id: Some(name),
       name: workspace_name,
       working_directory,
+      focus,
     } => zmux::protocol::HeadlessRequest::WorkspaceCreate {
       session_id: Some(resolve_session_target(endpoint, &name)?),
       name: workspace_name,
       working_directory,
+      focus,
     },
     other => other,
   };
@@ -3139,6 +3141,7 @@ fn execute_runtime_commands(
         session_id,
         working_directory,
         name,
+        focus,
         callback,
       } => send_tracked_request_with_callback(
         context,
@@ -3147,6 +3150,7 @@ fn execute_runtime_commands(
           session_id,
           working_directory,
           name,
+          focus,
         },
         callback,
       )?,
@@ -3212,6 +3216,7 @@ fn execute_runtime_commands(
         workspace_id,
         name,
         command,
+        focus,
         callback,
       } => send_tracked_request_with_callback(
         context,
@@ -3220,6 +3225,7 @@ fn execute_runtime_commands(
           workspace_id,
           name,
           command,
+          focus,
         },
         callback,
       )?,
@@ -3699,6 +3705,7 @@ mod tests {
           session_id: None,
           working_directory: "/work/new".into(),
           name: None,
+          focus: true,
           callback: None,
         },
         RuntimeCommand::UpdateWorkspace {
@@ -3719,6 +3726,7 @@ mod tests {
           session_id: None,
           working_directory: "/work/new".into(),
           name: None,
+          focus: true,
         },
       },
       ClientMessage::Request {
@@ -3957,6 +3965,7 @@ mod tests {
       workspace_id: None,
       name: None,
       command: None,
+      focus: true,
       callback: None,
     }]);
   }
@@ -4010,6 +4019,7 @@ mod tests {
       name: None,
       callback: None,
       command: None,
+      focus: true,
     }]);
   }
 

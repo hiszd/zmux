@@ -198,6 +198,7 @@ pub enum RuntimeCommand {
     session_id: Option<u64>,
     working_directory: PathBuf,
     name: Option<String>,
+    focus: bool,
     callback: Option<u64>,
   },
   UpdateWorkspace {
@@ -215,6 +216,7 @@ pub enum RuntimeCommand {
     workspace_id: Option<u64>,
     name: Option<String>,
     command: Option<Vec<String>>,
+    focus: bool,
     callback: Option<u64>,
   },
   LastTab,
@@ -2171,6 +2173,7 @@ fn load_config_with_source_path(
             session_id: option_id(&options, "session")?,
             working_directory: working_directory.into(),
             name: option_string(&options, "name")?,
+            focus: option_focus(&options, true)?,
             callback: created_callbacks.register_optional(option_callback(&options)?),
           });
         Ok(())
@@ -2286,6 +2289,7 @@ fn load_config_with_source_path(
           workspace_id: option_id(&options, "workspace")?,
           name: option_string(&options, "name")?,
           command: option_string_array(&options, "command")?,
+          focus: option_focus(&options, true)?,
           callback: created_callbacks.register_optional(option_callback(&options)?),
         });
         Ok(())
@@ -2727,6 +2731,7 @@ fn register_pre_attach_api(
             session_id: session_id,
             name: option_string(&options, "name")?,
             working_directory: PathBuf::from(directory),
+            focus: option_focus(&options, false)?,
           },
           created_callbacks.register_optional(option_callback(&options)?),
         )
@@ -2813,6 +2818,7 @@ fn register_pre_attach_api(
             workspace_id: Some(workspace_id),
             name: option_string(&options, "name")?,
             command: option_string_array(&options, "command")?,
+            focus: option_focus(&options, false)?,
           },
           created_callbacks.register_optional(option_callback(&options)?),
         )
@@ -4259,6 +4265,10 @@ fn option_string(options: &Table, key: &str) -> LuaResult<Option<String>> {
   options.get::<Option<String>>(key)
 }
 
+fn option_focus(options: &Table, default: bool) -> LuaResult<bool> {
+  Ok(options.get::<Option<bool>>("focus")?.unwrap_or(default))
+}
+
 fn option_string_array(options: &Table, key: &str) -> LuaResult<Option<Vec<String>>> {
   let Some(value) = options.get::<Option<Value>>(key)? else {
     return Ok(None);
@@ -5327,6 +5337,7 @@ mod tests {
         name: None,
         callback: None,
         command: None,
+        focus: true,
       }]
     );
     let launch = config.lua.launch_state().expect("launch state");
@@ -5451,6 +5462,7 @@ mod tests {
           session_id: Some("renamed".to_owned()),
           name: Some("second".to_owned()),
           working_directory: "/work/second".into(),
+          focus: false,
         },
         callback: None,
       },
@@ -5459,6 +5471,7 @@ mod tests {
           workspace_id: Some("7".to_owned()),
           name: Some("shell".to_owned()),
           command: None,
+          focus: false,
         },
         callback: None,
       },
@@ -7668,6 +7681,7 @@ mod tests {
         session_id: None,
         working_directory: "/work/frontend".into(),
         name: None,
+        focus: true,
         callback: None,
       },
       RuntimeCommand::Redraw,
@@ -7705,6 +7719,7 @@ mod tests {
         session_id: None,
         working_directory: "/work/new".into(),
         name: None,
+        focus: true,
         callback: None,
       }]
     );
